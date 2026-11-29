@@ -126,7 +126,7 @@ export function Header({ onToggleSidebar, onOpenSearch }: HeaderProps) {
       <button
         onClick={onOpenSearch}
         aria-label="Search products, invoices, orders and customers"
-        className="group flex h-10 w-10 shrink-0 items-center justify-center gap-2.5 rounded-full border border-transparent bg-muted/60 text-left transition-colors hover:bg-primary-50/70 sm:w-auto sm:max-w-md sm:flex-1 sm:justify-start sm:px-4"
+        className="group flex h-10 w-10 shrink-0 cursor-text items-center justify-center gap-2.5 rounded-full border border-transparent bg-muted/60 text-left transition-colors hover:bg-primary-50/70 sm:w-auto sm:max-w-md sm:flex-1 sm:justify-start sm:px-4"
       >
         <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
         <span className="hidden truncate text-[13px] text-muted-foreground/80 sm:inline">
@@ -325,7 +325,7 @@ export function Header({ onToggleSidebar, onOpenSearch }: HeaderProps) {
           <DropdownMenuContent align="end" className="w-56">
             <DropdownMenuLabel>{currentUser?.name} · {currentUser?.role}</DropdownMenuLabel>
             <DropdownMenuSeparator />
-            <DropdownMenuItem disabled className="cursor-default text-[11px] text-muted-foreground">
+            <DropdownMenuItem disabled className="cursor-not-allowed text-[11px] text-muted-foreground">
               {overrideCount > 0 ? `${overrideCount} module override(s) applied` : 'Uses role permissions'}
             </DropdownMenuItem>
             <DropdownMenuItem onClick={() => refresh()}>

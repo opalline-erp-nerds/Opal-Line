@@ -2165,11 +2165,7 @@ export default function SalesOrdersPage() {
                         : 'Create the order on Shopify with the selected payment status'}
                     </p>
                   </div>
-                  <Switch
-                    checked={syncToShopify}
-                    onCheckedChange={setSyncToShopify}
-                    className="sync-shopify-switch"
-                  />
+                  <Switch checked={syncToShopify} onCheckedChange={setSyncToShopify} />
                 </div>
 
                 {formError ? (

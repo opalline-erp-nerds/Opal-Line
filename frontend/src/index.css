@@ -193,6 +193,74 @@
     font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
   }
 
+  /* Global cursor affordances, so every clickable control — buttons, links,
+     icons, dropdowns, tabs and nav items — shows a hand without each
+     component having to declare it. Utilities still win, and non-interactive
+     content keeps the browser default. */
+  :where(
+    a[href],
+    area[href],
+    button,
+    select,
+    summary,
+    label[for],
+    [role='button'],
+    [role='link'],
+    [role='tab'],
+    [role='menuitem'],
+    [role='menuitemcheckbox'],
+    [role='menuitemradio'],
+    [role='option'],
+    [role='switch'],
+    [role='checkbox'],
+    [role='radio'],
+    [role='combobox'],
+    [aria-haspopup],
+    [tabindex]:not([tabindex='-1']),
+    input[type='checkbox'],
+    input[type='radio'],
+    input[type='file'],
+    input[type='color'],
+    input[type='range'],
+    input[type='button'],
+    input[type='submit'],
+    input[type='reset'],
+    input[type='image']
+  ):where(:not(:disabled):not([aria-disabled='true']):not([data-disabled])) {
+    cursor: pointer;
+  }
+
+  /* Text-entry controls keep the I-beam cursor. */
+  :where(
+    input:not([type='button']):not([type='submit']):not([type='reset']):not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):not([type='color']),
+    textarea,
+    [contenteditable='true']
+  ):not(:disabled) {
+    cursor: text;
+  }
+
+  /* Disabled controls are not clickable: show not-allowed. Placed last so it
+     wins over the pointer/text rules above. */
+  :where(
+    button,
+    select,
+    input,
+    textarea,
+    a[href],
+    [role='button'],
+    [role='tab'],
+    [role='menuitem'],
+    [role='option'],
+    [role='switch'],
+    [role='checkbox'],
+    [role='radio'],
+    [role='combobox'],
+    [aria-haspopup],
+    [tabindex]
+  ):is(:disabled, [aria-disabled='true'], [data-disabled]) {
+    cursor: not-allowed;
+  }
+
   ::-webkit-scrollbar {
     width: 10px;
     height: 10px;
@@ -706,23 +774,47 @@
   }
 }
 
-/* "Sync to Shopify" toggle in the Create Manual Order modal only.
- * Scoped by .sync-shopify-switch, so no other switch or button changes:
- *   ON  -> emerald track, white knob
+/* Toggle switches, everywhere:
+ *   ON  -> the existing Opal Line green (#008b68) track and border, white knob
  *   OFF -> light-grey track, slate-grey knob
  * Sits in the utilities layer after the global green "active state" rule so it
- * wins there; size, shape, position, border and shadow are untouched. */
+ * wins there; size, shape, position and layout are untouched. The colour is the
+ * one already used by the app's toggle switches — no new green is introduced. */
 @layer utilities {
-  .sync-shopify-switch.sync-shopify-switch[data-state='checked'] {
+  [role='switch'][data-state='checked'] {
     background-color: #008b68 !important;
+    border-color: #008b68 !important;
   }
-  .sync-shopify-switch[data-state='checked'] > span {
+  [role='switch'][data-state='checked'] > span {
     background-color: #ffffff !important;
   }
-  .sync-shopify-switch.sync-shopify-switch[data-state='unchecked'] {
+  [role='switch'][data-state='unchecked'] {
     background-color: #d1d5db !important;
   }
-  .sync-shopify-switch[data-state='unchecked'] > span {
+  [role='switch'][data-state='unchecked'] > span {
     background-color: #64748b !important;
   }
+}
+
+/* Search fields, everywhere — global search, table search, filters and
+ * module-specific search boxes — must show the I-beam cursor so the field
+ * reads as typeable. Text inputs already get this from the base rule above,
+ * but search fields can sit inside clickable ancestors (buttons, labels,
+ * combobox triggers) that would otherwise hand down the pointer cursor.
+ * Declared outside the layers so no utility or inherited cursor overrides it;
+ * disabled fields still keep the not-allowed cursor. */
+input[type='search'],
+input[placeholder*='search' i],
+input[aria-label*='search' i],
+[role='searchbox'],
+[role='search'] input {
+  cursor: text;
+}
+
+input[type='search']:disabled,
+input[placeholder*='search' i]:disabled,
+input[aria-label*='search' i]:disabled,
+[role='searchbox'][aria-disabled='true'],
+[role='search'] input:disabled {
+  cursor: not-allowed;
 }
