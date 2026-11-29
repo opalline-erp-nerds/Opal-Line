@@ -15,6 +15,8 @@ import {
   creditAmountFor,
   addReturnedQty,
   lineKey,
+  returnIdentityKey,
+  planReturnRestock,
   returnJournalAmounts,
   returnTotals,
 } from './invoiceReturn'
@@ -129,6 +131,46 @@ test('stored return_items parsing tolerates legacy single-object payloads and ju
   assert.deepEqual(parseStoredReturnItems([{ sku: 'B', qty: '2' }, { sku: 'C', qty: 0 }]), [{ sku: 'b', qty: 2 }])
   assert.deepEqual(parseStoredReturnItems(null), [])
   assert.deepEqual(parseStoredReturnItems([null, undefined, 'junk']), [])
+})
+
+test('variant identity survives a renamed or blank SKU; SKU remains the legacy fallback', () => {
+  assert.equal(returnIdentityKey('RENAMED', 'red'), 'variant:red')
+  assert.equal(returnIdentityKey('', 'red'), 'variant:red')
+  assert.equal(returnIdentityKey('OLD-RED', null), 'old-red')
+  assert.deepEqual(
+    parseStoredReturnItems([{ sku: 'RENAMED', variantId: 'red', qty: 1 }]),
+    [{ sku: 'renamed', qty: 1, variantId: 'red' }],
+  )
+
+  const invoice = [
+    { sku: 'OLD-RED', variantId: 'red', qty: 2, locationId: 'LOC-DEFAULT' },
+    { sku: 'OLD-WHITE', variantId: 'white', qty: 5, locationId: 'LOC-COUNTER' },
+  ]
+  assert.deepEqual(
+    planReturnRestock(invoice, 'RENAMED', 2, { variantId: 'red' }),
+    [{ qty: 2, locationId: 'LOC-DEFAULT' }],
+    'the stored variant wins even when the SKU no longer matches',
+  )
+  assert.deepEqual(
+    planReturnRestock(invoice, '', 2, { variantId: 'red' }),
+    [{ qty: 2, locationId: 'LOC-DEFAULT' }],
+    'a blank SKU is fine when the variant is authoritative',
+  )
+  assert.deepEqual(
+    planReturnRestock([{ sku: 'OLD-RED', variantId: null, qty: 2 }], 'RENAMED', 1, { variantId: 'red' }),
+    [{ qty: 1, locationId: null }],
+    'a NULL-variant row is only a fallback when no exact variant row exists',
+  )
+})
+
+test('variant lines with a blank SKU are still returnable and keyed by variant', () => {
+  const lines = summarizeReturnLines([{ sku: '', variantId: 'red', qty: 2, amount: 200 }], none)
+  assert.equal(lines.length, 1)
+  assert.equal(lines[0]!.variantId, 'red')
+  assert.equal(lines[0]!.remaining, 2)
+  const parsed = parseReturnRequest([{ variantId: 'red', qty: 1 }], lines)
+  assert.equal(parsed.error, undefined, 'an explicit variant request needs no SKU')
+  assert.equal(parsed.items?.[0]?.variantId, 'red')
 })
 
 // A credit note reverses what the customer actually owes, not just the ex-GST

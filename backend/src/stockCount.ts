@@ -30,6 +30,24 @@ export const STOCK_COUNT_MAX_ITEMS = 500
  *  - values are floored to whole units
  *  - at most STOCK_COUNT_MAX_ITEMS rows are accepted, extras are reported as errors
  */
+/**
+ * Ownership check for variant counts. `owners` maps a variant id to the product
+ * that owns it; a missing or different owner means the caller tried to count
+ * one product's stock through another product's variant.
+ */
+export function stockCountVariantMismatch(
+  rows: StockCountRow[],
+  owners: Map<string, string | null>,
+): string | null {
+  for (const row of rows) {
+    if (!row.variantId) continue
+    if (owners.get(row.variantId) !== row.id) {
+      return `${row.id}: variant ${row.variantId} does not belong to this product`
+    }
+  }
+  return null
+}
+
 export function buildStockCountRows(raw: unknown): StockCountParseResult {
   const rows: StockCountRow[] = []
   const errors: string[] = []

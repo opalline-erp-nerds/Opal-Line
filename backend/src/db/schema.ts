@@ -819,6 +819,9 @@ export const shipments = pgTable('shipments', {
   createdAt: ts('created_at'),
 }, (table) => ({
   orderIdIdx: index('shipments_order_id_idx').on(table.orderId),
+  // One shipment per order. Created by bootstrap/migration with dedupe first;
+  // the application's dispatch upsert relies on this as its final backstop.
+  orderIdUniqueIdx: uniqueIndex('shipments_order_id_unique_idx').on(table.orderId),
 }))
 
 export const notificationLog = pgTable('notification_log', {

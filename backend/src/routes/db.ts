@@ -11,7 +11,7 @@ import {
 } from '../scanCode'
 import { findProductsBySku, generateUniqueSku, productCodeSettings } from '../lib/skuIdentity'
 import { isGenericSku, migrationWarnings, planSkuMigration, type SkuReferences } from '../lib/skuMigration'
-import { DEFAULT_LOCATION_ID, applyStockMovement, assertStockAvailable, availableAtLocation, ensureDefaultLocation, InsufficientStockError, levelAt, resolveMovementLocation, setStockTotalTo, type StockSkuResolution, type Tx } from '../stock'
+import { DEFAULT_LOCATION_ID, applyStockMovement, assertStockAvailable, availableAtLocation, ensureDefaultLocation, InsufficientStockError, resolveMovementLocation, setStockTotalTo, type StockSkuResolution, type Tx } from '../stock'
 import { collectedByInvoice, invoiceOutstanding } from '../outstanding'
 import { applyInvoiceReturn, aggregateReturnedBySku, nextInvoiceStatus, summarizeReturnLines } from '../invoiceReturn'
 import { computeUserPermissions, isSuperAdminUser, requirePermission, roleGrantsAnyModule } from '../rbac'
@@ -48,7 +48,7 @@ import {
   pieceRateTaxableAmount,
   weightTaxableAmount,
 } from '../variantPricing'
-import { buildStockCountRows, stockCountDelta, stockAtLocation } from '../stockCount'
+import { buildStockCountRows, stockCountDelta, stockCountVariantMismatch, stockAtLocation } from '../stockCount'
 import { splitQtyAcrossVariants } from '../lib/variantSplit'
 import { pushInventoryToShopify, getLatestSilverRate, isDefaultVariantRow } from '../shopify'
 import { queueProductOutbound } from '../shopifyOutbound'
@@ -1239,6 +1239,23 @@ dbRouter.post('/inventory/stock-count', requirePermission('inventory', 'edit'), 
     if (!locationId) return res.status(400).json({ error: `Unknown location "${locationRaw}"` })
 
     const { rows, errors } = buildStockCountRows(counts)
+
+    // A variant count may only move the variant owned by the submitted product.
+    // Reject the whole payload BEFORE movements are posted: otherwise a foreign
+    // variant silently credits/debits a different product's ledger bucket.
+    const variantIds = [...new Set(rows.flatMap((c) => (c.variantId ? [c.variantId] : [])))]
+    if (variantIds.length > 0) {
+      const owners = new Map(
+        (await db!
+          .select({ id: s.productVariants.id, productId: s.productVariants.productId })
+          .from(s.productVariants)
+          .where(inArray(s.productVariants.id, variantIds)))
+          .map((v) => [v.id, v.productId] as const),
+      )
+      const mismatch = stockCountVariantMismatch(rows, owners)
+      if (mismatch) return res.status(400).json({ error: mismatch })
+    }
+
     let applied = 0
     for (const c of rows) {
       try {
@@ -1252,11 +1269,16 @@ dbRouter.post('/inventory/stock-count', requirePermission('inventory', 'edit'), 
           continue
         }
         // What is on hand AT the counted location: for a variant count, that
-        // variant's row; otherwise every variant's row summed. Reading a single
-        // stock_levels row (which is what this did) counted only ONE variant of
-        // a multi-variant product and so "corrected" the others.
+        // variant's row; otherwise every variant's row summed. A product that
+        // has never been ledgered still owns products.stock at the default
+        // store, so use the canonical adopted share instead of raw levelAt —
+        // otherwise the first count double-counts the opening balance.
         const variantId = c.variantId ?? null
-        const current = await levelAt(db!, product.id, locationId, variantId)
+        const current = await availableAtLocation(db!, {
+          productId: product.id,
+          ledgerSku: String(product.sku ?? ''),
+          ...(variantId ? { variantId } : {}),
+        }, locationId)
         const delta = stockCountDelta(current, c.counted, mode)
         if (delta === 0) {
           applied++
@@ -4970,6 +4992,7 @@ dbRouter.post('/purchase-returns', requirePermission('purchase', 'create'), asyn
     )
     res.status(201).json({ ...stripHash(result.row), lines, linesSaved: result.saved.lines, reversedSkus: result.saved.reversed })
   } catch (err) {
+    if (respondInsufficientStock(res, err)) return // the transaction already rolled back
     const msg = err instanceof Error ? err.message : 'Unknown error'
     logger.error({ err }, 'purchase return create failed')
     const isDuplicate = /unique|duplicate key/i.test(`${msg} ${(err as { cause?: unknown })?.cause instanceof Error ? (err as Error & { cause: Error }).cause.message : ''}`)
@@ -5014,6 +5037,7 @@ dbRouter.patch('/purchase-returns/:id', requirePermission('purchase', 'edit'), a
     void import('../accounting/hooks').then(({ queuePurchaseReturnJournal }) => queuePurchaseReturnJournal(updated.id, req.userId ?? null)).catch((err) => logger.warn({ err, returnId: updated.id }, 'Failed to sync purchase return journal'))
     res.json({ ...stripHash(updated), stockMoved: moved })
   } catch (err) {
+    if (respondInsufficientStock(res, err)) return // the transaction already rolled back
     const msg = err instanceof Error ? err.message : 'Unknown error'
     logger.error({ err }, 'purchase return update failed')
     res.status(500).json({ error: msg })
@@ -5924,8 +5948,14 @@ async function transferWithin(
   // sales then serialize on the same row instead of both trusting a stale balance.
   await tx.select({ id: s.products.id }).from(s.products).where(eq(s.products.id, product.id)).for('update')
   // Availability is the SOURCE's balance for THIS variant (the product's total
-  // at that location for a variant-less product-level transfer).
-  const available = await levelAt(tx, product.id, from, variantId)
+  // at that location for a variant-less product-level transfer). At the default
+  // store a never-ledgered product's products.stock is adoptable, so raw
+  // levelAt would wrongly report zero and block a legitimate first transfer.
+  const available = await availableAtLocation(tx, {
+    productId: product.id,
+    ledgerSku: sku,
+    ...(variantId ? { variantId } : {}),
+  }, from)
   if (available < qty) {
     const what = variantId ? ' of this variant' : ''
     throw Object.assign(
@@ -6025,7 +6055,10 @@ dbRouter.post('/inventory/transfers/:id/dispatch', requirePermission('inventory'
       // re-guessing from the parent product.
       const target = await resolveTransferStock(tx, transfer)
       if (!target) throw Object.assign(new Error(`Unknown SKU ${sku}`), { status: 400 })
-      const available = await levelAt(tx, target.productId, from, target.variantId)
+      const available = await availableAtLocation(tx, {
+        ...target,
+        variantId: target.variantId ?? undefined,
+      }, from)
       if (available < Number(transfer.qty ?? 0)) {
         throw Object.assign(new Error(`Only ${available} in stock at ${transfer.from}, tried to move ${transfer.qty}`), { status: 400 })
       }
@@ -6824,22 +6857,14 @@ dbRouter.patch('/products/:id/stock', requirePermission('inventory', 'edit'), as
     }
 
     const locationId = await resolveMovementLocation(requestedLocation)
-    // What is on hand AT this location — every variant's row summed, or the
-    // one variant's own row. Reading a single stock_levels row counted only
-    // one variant of a multi-variant product.
-    let current = await levelAt(db!, product.id, locationId, variantId)
-    if (current === 0) {
-      const [anywhere] = await db!
-        .select({ locationId: s.stockLevels.locationId })
-        .from(s.stockLevels)
-        .where(eq(s.stockLevels.productId, product.id))
-        .limit(1)
-      if (!anywhere && locationId === DEFAULT_LOCATION_ID) {
-        current = variantId
-          ? stockAtLocation((await db!.select({ stock: s.productVariants.stock }).from(s.productVariants).where(eq(s.productVariants.id, variantId)).limit(1))[0]?.stock)
-          : stockAtLocation(product.stock)
-      }
-    }
+    // Read the canonical adopted share, not the product_variants.stock mirror:
+    // the mirror can be stale, and a never-ledgered multi-variant product's
+    // opening stock is split by preLedgerShares, not by those mirror values.
+    const current = await availableAtLocation(db!, {
+      productId: product.id,
+      ledgerSku: sku,
+      ...(variantId ? { variantId } : {}),
+    }, locationId)
 
     const delta = target - current
     if (delta === 0) {

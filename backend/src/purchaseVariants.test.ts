@@ -27,7 +27,7 @@ test(
     process.env.DATABASE_URL = testUrl as string
 
     const { db, schema } = await import('./db/client')
-    const { applyStockMovement, ensureDefaultLocation, levelAt, stockAt, variantStockTotal } = await import('./stock')
+    const { applyStockMovement, ensureDefaultLocation, InsufficientStockError, levelAt, stockAt, variantStockTotal } = await import('./stock')
     const {
       ensurePurchaseInvoiceForOrder,
       normalizePurchaseItems,
@@ -48,6 +48,7 @@ test(
     const orderId = `${marker}-po`
     const invoiceId = `${marker}-pi`
     const returnId = `${marker}-pr`
+    const overReturnId = `${marker}-pr-over`
     /** Id of the invoice `ensurePurchaseInvoiceForOrder` minted for the PO. */
     let autoInvoiceId = ''
 
@@ -223,6 +224,60 @@ test(
         .limit(1)
       assert.equal(returnMovement?.variantId, redId, 'the return movement names the variant')
       assert.equal(Number(returnMovement?.qty), -1, 'the return movement is a deduction')
+
+      // ── 4. An over-return is refused before any stock leaves ───────────────
+      await db!.insert(schema.purchaseReturns).values({
+        id: overReturnId,
+        number: `${marker}-PR-OVER`,
+        supplier: 'Variant Supplier',
+        status: 'received',
+        date: new Date().toISOString(),
+      })
+      const movementCountBefore = (await db!
+        .select({ id: schema.stockMovements.id })
+        .from(schema.stockMovements)
+        .where(eq(schema.stockMovements.productId, productId))).length
+      await assert.rejects(
+        db!.transaction((tx) =>
+          saveReturnLines(
+            tx as never,
+            overReturnId,
+            normalizeReturnLines([{
+              product: 'Variant Toy - red',
+              sku: redSku,
+              productId,
+              variantId: redId,
+              qty: 6,
+              weight: 0,
+              rate: 0,
+              amount: 9000,
+            }]),
+            { reverseStock: true, locationId },
+          ),
+        ),
+        (err: unknown) =>
+          err instanceof InsufficientStockError &&
+          err.products[0]?.available === 5 &&
+          err.products[0]?.requested === 6 &&
+          err.products[0]?.shortage === 1 &&
+          err.products[0]?.variantId === redId,
+        'a return larger than the variant bucket must raise a structured 409 error',
+      )
+      assert.equal(await variantStock(redId), 5, 'a rejected return leaves the variant untouched')
+      assert.equal(await variantStock(whiteId), 3, 'a rejected return leaves the sibling untouched')
+      assert.equal(await levelAt(db!, productId, locationId, redId), 5, 'the ledger bucket is unchanged')
+      assert.equal(
+        (await db!.select({ id: schema.stockMovements.id }).from(schema.stockMovements)
+          .where(eq(schema.stockMovements.productId, productId))).length,
+        movementCountBefore,
+        'no purchase_return_out movement survives the rollback',
+      )
+      assert.equal(
+        (await db!.select({ id: schema.purchaseReturnItems.id }).from(schema.purchaseReturnItems)
+          .where(eq(schema.purchaseReturnItems.returnId, overReturnId))).length,
+        0,
+        'no return line survives the rollback',
+      )
     } finally {
       // Remove everything this test created, children first.
       await db!.delete(schema.stockMovements).where(eq(schema.stockMovements.productId, productId))
@@ -237,6 +292,8 @@ test(
       await db!.delete(schema.purchaseOrders).where(eq(schema.purchaseOrders.id, orderId))
       await db!.delete(schema.purchaseReturnItems).where(eq(schema.purchaseReturnItems.returnId, returnId))
       await db!.delete(schema.purchaseReturns).where(eq(schema.purchaseReturns.id, returnId))
+      await db!.delete(schema.purchaseReturnItems).where(eq(schema.purchaseReturnItems.returnId, overReturnId))
+      await db!.delete(schema.purchaseReturns).where(eq(schema.purchaseReturns.id, overReturnId))
       await db!.delete(schema.productVariants).where(eq(schema.productVariants.productId, productId))
       await db!.delete(schema.products).where(eq(schema.products.id, productId))
     }

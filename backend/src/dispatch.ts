@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { eq } from 'drizzle-orm'
+import { and, eq, ne } from 'drizzle-orm'
 import { db } from './db/client'
 import * as s from './db/schema'
 import { logger } from './logger'
@@ -88,17 +88,6 @@ export async function dispatchOrder(
   const id = String(orderId ?? '').trim()
   if (!id) throw new DispatchError('orderId is required')
 
-  const [order] = await db.select().from(s.salesOrders).where(eq(s.salesOrders.id, id)).limit(1)
-  if (!order) throw new DispatchError('Order not found', 404)
-  if (order.status === 'cancelled') {
-    throw new DispatchError('Cancelled orders cannot be dispatched')
-  }
-
-  const [existing] = await db.select().from(s.shipments).where(eq(s.shipments.orderId, id)).limit(1)
-  if (existing?.status === 'delivered') {
-    throw new DispatchError('This order has already been delivered — it cannot be dispatched again')
-  }
-
   /** Upsert contract so a partial correction (e.g. a corrected AWB sent
    * alone) never erases the rest of the shipment: a key ABSENT from the
    * input keeps the stored value; a PRESENT key always wins, with an empty
@@ -109,38 +98,84 @@ export async function dispatchOrder(
     const str = String(incoming ?? '').trim()
     return str || null
   }
-  const courier = keepIfAbsent(existing?.courier ?? null, input?.courier)
-  const trackingNumber = keepIfAbsent(existing?.trackingNumber ?? null, input?.trackingNumber)
-  const notes = keepIfAbsent(existing?.notes ?? null, input?.notes)
-  const expected =
-    input === undefined || input.expectedDelivery === undefined
-      ? existing?.expectedDelivery
-        ? String(existing.expectedDelivery).slice(0, 10)
-        : null
-      : input.expectedDelivery
-        ? String(input.expectedDelivery).slice(0, 10) || null
-        : null
-  const values = {
-    orderRef: order.internalId ?? order.shopifyId ?? id,
-    customer: order.customer,
-    courier,
-    trackingNumber,
-    status: 'dispatched',
-    dispatchedAt: new Date().toISOString(),
-    expectedDelivery: expected,
-    notes,
-  }
 
-  // One transaction: the shipment, the fulfilled order and the timeline
-  // event all land or none does.
-  let updatedOrderStatus: string | null = null
-  let updatedOrderRow: typeof s.salesOrders.$inferSelect | null = null
-  await db.transaction(async (tx) => {
-    if (existing) {
-      await tx.update(s.shipments).set(values).where(eq(s.shipments.id, existing.id))
-    } else {
-      await tx.insert(s.shipments).values({ id: randomUUID(), orderId: id, ...values })
+  // Everything that decides WHICH shipment exists runs inside one transaction.
+  // Locking the order row serialises concurrent dispatches; the unique index on
+  // shipments.order_id is the final backstop if a legacy row escaped the lock.
+  const outcome = await db.transaction(async (tx) => {
+    const [order] = await tx
+      .select()
+      .from(s.salesOrders)
+      .where(eq(s.salesOrders.id, id))
+      .limit(1)
+      .for('update')
+    if (!order) throw new DispatchError('Order not found', 404)
+    if (order.status === 'cancelled') {
+      throw new DispatchError('Cancelled orders cannot be dispatched')
     }
+
+    const [existing] = await tx
+      .select()
+      .from(s.shipments)
+      .where(eq(s.shipments.orderId, id))
+      .limit(1)
+      .for('update')
+    if (existing?.status === 'delivered') {
+      throw new DispatchError('This order has already been delivered — it cannot be dispatched again')
+    }
+
+    const courier = keepIfAbsent(existing?.courier ?? null, input?.courier)
+    const trackingNumber = keepIfAbsent(existing?.trackingNumber ?? null, input?.trackingNumber)
+    const notes = keepIfAbsent(existing?.notes ?? null, input?.notes)
+    const expected =
+      input === undefined || input.expectedDelivery === undefined
+        ? existing?.expectedDelivery
+          ? String(existing.expectedDelivery).slice(0, 10)
+          : null
+        : input.expectedDelivery
+          ? String(input.expectedDelivery).slice(0, 10) || null
+          : null
+    const values = {
+      orderRef: order.internalId ?? order.shopifyId ?? id,
+      customer: order.customer,
+      courier,
+      trackingNumber,
+      status: 'dispatched',
+      dispatchedAt: new Date().toISOString(),
+      expectedDelivery: expected,
+      notes,
+    }
+
+    let shipment: typeof s.shipments.$inferSelect | undefined
+    if (existing) {
+      const [row] = await tx
+        .update(s.shipments)
+        .set(values)
+        .where(eq(s.shipments.id, existing.id))
+        .returning()
+      shipment = row
+    } else {
+      // Insert-if-absent is enforced by the unique index too: if another writer
+      // won the race before our order lock, update THEIR row instead of
+      // throwing or creating a second shipment.
+      const [inserted] = await tx
+        .insert(s.shipments)
+        .values({ id: randomUUID(), orderId: id, ...values })
+        .onConflictDoNothing({ target: s.shipments.orderId })
+        .returning()
+      if (inserted) {
+        shipment = inserted
+      } else {
+        const [row] = await tx
+          .update(s.shipments)
+          .set(values)
+          .where(eq(s.shipments.orderId, id))
+          .returning()
+        shipment = row
+      }
+    }
+    if (!shipment) throw new DispatchError('Shipment could not be saved', 500)
+
     // Keep order fulfilment in sync.
     const [updated] = await tx
       .update(s.salesOrders)
@@ -150,10 +185,7 @@ export async function dispatchOrder(
       })
       .where(eq(s.salesOrders.id, id))
       .returning()
-    if (updated) {
-      updatedOrderRow = updated
-      updatedOrderStatus = String(updated.status ?? order.status)
-    }
+    const finalOrder = updated ?? order
     await eventInTx(
       tx,
       id,
@@ -161,6 +193,14 @@ export async function dispatchOrder(
       `Dispatched via ${courier ?? 'courier'}${trackingNumber ? ` — tracking ${trackingNumber}` : ''}`,
       actor.userId ?? 'system',
     )
+    return {
+      shipment,
+      finalOrder,
+      courier,
+      trackingNumber,
+      created: !existing,
+      updated: Boolean(existing),
+    }
   })
 
   // Dispatch means the goods went out — the sales invoice is raised
@@ -168,26 +208,27 @@ export async function dispatchOrder(
   // after the transaction because it performs its own inserts and rolls
   // back independently.
   let invoiceNumber: string | null = null
-  const finalOrder: typeof s.salesOrders.$inferSelect | null = updatedOrderRow
-  if (finalOrder) {
-    try {
-      const { autoInvoiceFulfilledOrder } = await import('./routes/db')
-      invoiceNumber = await autoInvoiceFulfilledOrder(finalOrder, actor)
-    } catch (err) {
-      logger.error({ err, orderId: id }, 'dispatch auto-invoice failed')
-    }
+  try {
+    const { autoInvoiceFulfilledOrder } = await import('./routes/db')
+    invoiceNumber = await autoInvoiceFulfilledOrder(outcome.finalOrder, actor)
+  } catch (err) {
+    logger.error({ err, orderId: id }, 'dispatch auto-invoice failed')
   }
 
   // Customer notification with tracking details (best-effort, never blocks).
   void import('./statusNotifications')
-    .then((m) => m.notifyOrderFulfilled({ ...order, trackingId: trackingNumber, carrier: courier }))
+    .then((m) => m.notifyOrderFulfilled({
+      ...outcome.finalOrder,
+      trackingId: outcome.trackingNumber,
+      carrier: outcome.courier,
+    }))
     .catch(() => undefined)
 
   return {
-    shipmentId: existing?.id ?? '',
-    orderStatus: updatedOrderStatus || order.status || '',
-    created: !existing,
-    updated: Boolean(existing),
+    shipmentId: outcome.shipment.id,
+    orderStatus: String(outcome.finalOrder.status ?? ''),
+    created: outcome.created,
+    updated: outcome.updated,
     invoiceNumber,
   }
 }
@@ -205,38 +246,55 @@ export async function confirmShipmentDelivered(
   const id = String(shipmentId ?? '').trim()
   if (!id) throw new DispatchError('shipment id is required')
 
-  const [ship] = await db.select().from(s.shipments).where(eq(s.shipments.id, id)).limit(1)
-  if (!ship) throw new DispatchError('Shipment not found', 404)
-  if (ship.status === 'delivered') {
-    return { shipment: ship, alreadyDelivered: true }
-  }
+  const outcome = await db.transaction(async (tx) => {
+    const [ship] = await tx
+      .select()
+      .from(s.shipments)
+      .where(eq(s.shipments.id, id))
+      .limit(1)
+      .for('update')
+    if (!ship) throw new DispatchError('Shipment not found', 404)
+    if (ship.status === 'delivered') {
+      return { shipment: ship, alreadyDelivered: true, notify: false }
+    }
 
-  const [updated] = await db
-    .update(s.shipments)
-    .set({ status: 'delivered', deliveredAt: new Date().toISOString() })
-    .where(eq(s.shipments.id, id))
-    .returning()
+    // Compare-and-set: only the caller that actually flips the row owns the
+    // event and the notification. A concurrent confirmation sees an empty
+    // returning() and becomes a no-op instead of duplicating both.
+    const [updated] = await tx
+      .update(s.shipments)
+      .set({ status: 'delivered', deliveredAt: new Date().toISOString() })
+      .where(and(eq(s.shipments.id, id), ne(s.shipments.status, 'delivered')))
+      .returning()
+    if (!updated) {
+      const [current] = await tx.select().from(s.shipments).where(eq(s.shipments.id, id)).limit(1)
+      return { shipment: current ?? ship, alreadyDelivered: true, notify: false }
+    }
 
-  await db.insert(s.orderEvents).values({
-    id: randomUUID(),
-    orderId: ship.orderId,
-    event: 'Delivered',
-    details: `Delivery confirmed${ship.trackingNumber ? ` (tracking ${ship.trackingNumber})` : ''}`,
-    actor: actor.userId ?? 'system',
-    createdAt: new Date().toISOString(),
+    await tx.insert(s.orderEvents).values({
+      id: randomUUID(),
+      orderId: updated.orderId,
+      event: 'Delivered',
+      details: `Delivery confirmed${updated.trackingNumber ? ` (tracking ${updated.trackingNumber})` : ''}`,
+      actor: actor.userId ?? 'system',
+      createdAt: new Date().toISOString(),
+    })
+    return { shipment: updated, alreadyDelivered: false, notify: true }
   })
 
-  // Customer notification (fire-and-forget).
-  void import('./statusNotifications')
-    .then((m) => m.notifyOrderDelivered({
-      internalId: ship.orderRef,
-      customer: ship.customer,
-      trackingId: ship.trackingNumber,
-      courier: ship.courier,
-    }))
-    .catch(() => undefined)
+  if (outcome.notify) {
+    // Customer notification (fire-and-forget, only on the real transition).
+    void import('./statusNotifications')
+      .then((m) => m.notifyOrderDelivered({
+        internalId: outcome.shipment.orderRef,
+        customer: outcome.shipment.customer,
+        trackingId: outcome.shipment.trackingNumber,
+        courier: outcome.shipment.courier,
+      }))
+      .catch(() => undefined)
+  }
 
-  return { shipment: updated ?? ship, alreadyDelivered: false }
+  return { shipment: outcome.shipment, alreadyDelivered: outcome.alreadyDelivered }
 }
 
 /** Whether an order still needs to go out (the rule the UI and API agree on). */
