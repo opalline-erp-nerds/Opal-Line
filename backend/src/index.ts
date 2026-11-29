@@ -128,7 +128,7 @@ function getCsrfSecret(): string {
 }
 const CSRF_SECRET = getCsrfSecret()
 const CSRF_COOKIE = 'XSRF-TOKEN'
-const CSRF_HEADER = 'x-csrf-token'
+
 
 function generateCsrfToken(sessionId: string): string {
   const timestamp = Date.now().toString()
