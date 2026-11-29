@@ -1,6 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { ApiError, formatApiError, requestText, resetCsrfToken } from './core'
+
+import {
+  ApiError,
+  formatApiError,
+  resetCsrfToken,
+  requestText,
+} from './core'
 
 // The booking→invoice stock guard answers with the structured 409 this
 // formatter expands. The toast a user sees on a blocked conversion is built
