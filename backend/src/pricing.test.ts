@@ -118,6 +118,48 @@ describe('normalizeInvoiceItems (invoice line pricing)', () => {
     // 3% GST puts exactly the ₹400 add-on back on top of the base.
     assert.equal(quotations.computeTotals([row], 3, 0).grandTotal, 1430)
   })
+
+  test('line tax is recomputed server-side and a tampered client tax is ignored', () => {
+    const rows = dbRoutes.normalizeInvoiceItems(
+      [{ product: 'Chain', sku: 'TAX-1', weight: 2, silverRate: 300, makingCharge: 0, tax: 999999 }],
+      300,
+      3,
+    )
+    assert.equal(rows[0].amount, 600)
+    assert.equal(rows[0].tax, 18, 'tax = round2(amount × header GST rate), never the client value')
+  })
+
+  test('a non-3% invoice backs its add-on out at its own rate and taxes the line the same way', () => {
+    const [row] = dbRoutes.normalizeInvoiceItems(
+      [{ product: 'Ring', sku: 'R-ADD5', qty: 2, weight: 10, silverRate: 100, makingCharge: 0, priceAdjustment: 315, tax: 9999 }],
+      100,
+      5,
+    )
+    // ₹315 incl. 5% GST = ₹300 taxable per add-on unit; 2 units = ₹600.
+    assert.equal(row.amount, 1600)
+    assert.equal(row.tax, 80)
+  })
+
+  test('a piece-rate line backs out its fixed rate at 3% and only its add-on at the invoice rate', () => {
+    const rows = dbRoutes.applyPieceRateItems(
+      [{ product: 'Bangle', sku: 'BLG-12', qty: 2, amount: 0, tax: 9999 }],
+      new Map([['blg-12', { fixed: 450, addOn: 224 }]]),
+      12,
+    )
+    // ₹450 × 2 ÷ 1.03 = ₹873.79 of catalogue value; ₹224 × 2 incl. 12% GST
+    // = ₹400 of add-on. The client-supplied tax is always recomputed.
+    assert.equal(rows[0].amount, 1273.79)
+    assert.equal(rows[0].tax, 152.85)
+  })
+
+  test('a non-3% quotation backs its add-on out at the quotation rate', () => {
+    const [row] = quotations.normalizeQuotationItems([
+      { product: 'Ring', sku: 'Q-ADD12', qty: 1, weight: 10, silverRate: 100, makingCharge: 0, priceAdjustment: 336 },
+    ], 12)
+    // ₹336 incl. 12% GST = ₹300 taxable, so the ₹1200 base + ₹300 = ₹1500.
+    assert.equal(row.amount, 1300)
+    assert.equal(quotations.computeTotals([row], 12, 0).grandTotal, 1456)
+  })
 })
 
 describe('applyPieceRateItems (piece-rate invoice lines)', () => {

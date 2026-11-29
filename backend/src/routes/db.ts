@@ -40,7 +40,7 @@ import {
   toAgingIso,
   type AgingBucketKey,
 } from '../lib/stockAging'
-import { invoiceTotals } from '../invoiceTotals'
+import { gstOn, invoiceTotals } from '../invoiceTotals'
 import { normalizeInvoicePayment, normalizeInvoicePaymentPatch } from '../invoicePayment'
 import { fixedPieceRateFor } from '../orderPricing'
 import {
@@ -1667,7 +1667,7 @@ function respondInsufficientStock(res: Response, err: unknown, location?: { id: 
   return true
 }
 
-export function normalizeInvoiceItems(raw: unknown, defaultSilverRate?: number): Array<Record<string, unknown>> {
+export function normalizeInvoiceItems(raw: unknown, defaultSilverRate?: number, gstRate = 3): Array<Record<string, unknown>> {
   if (!Array.isArray(raw)) return []
   return raw
     .map((it) => {
@@ -1705,18 +1705,20 @@ export function normalizeInvoiceItems(raw: unknown, defaultSilverRate?: number):
       const effectiveSilverRate = managedRate > 0 ? managedRate : providedSilverRate
       row.silverRate = effectiveSilverRate
       row.makingCharge = num(item.makingCharge, 0)
-      row.tax = num(item.tax, 0)
+      // `tax` is money, never client input. Delete the whitelisted copy first —
+      // a tampered payload carrying tax=9999 must not reach sales_invoice_items.
+      delete row.tax
       const weight = num(item.weight, 0)
       const makingChargePerGram = num(item.makingCharge, 0)
       if (weight > 0 && effectiveSilverRate > 0) {
-        // Correct formula: amount = weight × (silverRate + makingChargePerGram)
-        // + the add-on's share of the taxable value (addOn × qty ÷ 1.03). This
-        // matches computeSellingPrice's ex-GST base and keeps the customer's
-        // final payable exactly base + add-on once GST is re-added by totals.
-        row.amount = weightTaxableAmount(weight, effectiveSilverRate, makingChargePerGram, addOn, row.qty)
+        // amount = weight × (silverRate + makingChargePerGram) + the add-on's
+        // share of the taxable value at THIS invoice's GST rate.
+        row.amount = weightTaxableAmount(weight, effectiveSilverRate, makingChargePerGram, addOn, row.qty, gstRate)
       } else {
         row.amount = num(item.amount, 0)
       }
+      // Same formula as orderPricing.ts: line tax = taxable amount × rate.
+      row.tax = gstOn(num(row.amount, 0), gstRate)
       return row
     })
     .filter((it) => String(it.sku) !== '' || String(it.product) !== '')
@@ -1734,11 +1736,13 @@ export interface PieceRateResolution {
  * A Piece Rate Product bills at its fixed rate × qty: the silver-rate
  * calculation (weight × rate + making charge) does not apply. The add-on is
  * GST-INCLUSIVE and rides on the same fixed price, so the taxable amount is
- * `(fixed + addOn) × qty ÷ 1.03`; header totals add the 3% back.
+ * `(fixed + addOn) × qty ÷ (1 + rate/100)`; header totals add GST back at the
+ * same rate.
  */
 export function applyPieceRateItems<T extends Record<string, unknown>>(
   items: T[],
   ratesBySku: Map<string, PieceRateResolution>,
+  gstRate = 3,
 ): Array<T & { priceAdjustment?: number | null }> {
   if (ratesBySku.size === 0) return items as Array<T & { priceAdjustment?: number | null }>
   return items.map((it) => {
@@ -1746,12 +1750,14 @@ export function applyPieceRateItems<T extends Record<string, unknown>>(
     if (!resolution || !(resolution.fixed > 0)) return it
     const qty = Math.max(1, Math.floor(num(it.qty, 1)))
     const addOn = round2(resolution.addOn)
+    const amount = pieceRateTaxableAmount(resolution.fixed, addOn, qty, gstRate)
     return {
       ...it,
       silverRate: 0,
       makingCharge: 0,
       priceAdjustment: addOn > 0 ? addOn : null,
-      amount: pieceRateTaxableAmount(resolution.fixed, addOn, qty),
+      amount,
+      tax: gstOn(amount, gstRate),
     } as T & { priceAdjustment?: number | null }
   })
 }
@@ -1823,6 +1829,7 @@ export function pieceRateMapFor(
 export async function applyPieceRateInvoiceItems<T extends Record<string, unknown>>(
   items: T[],
   client: any = db,
+  gstRate = 3,
 ): Promise<T[]> {
   if (items.length === 0 || !client) return items
   const skus = [...new Set(items.map((it) => String(it.sku ?? '').trim()).filter(Boolean))]
@@ -1865,7 +1872,7 @@ export async function applyPieceRateInvoiceItems<T extends Record<string, unknow
         ? or(inArray(s.products.sku, skus), inArray(s.products.id, parentIds))
         : inArray(s.products.sku, skus),
     )
-  return applyPieceRateItems(items, pieceRateMapFor(skus, rows, variants))
+  return applyPieceRateItems(items, pieceRateMapFor(skus, rows, variants), gstRate)
 }
 
 // Duplicate an existing invoice into a fresh draft (same items/customer, new number, no payment)
@@ -1956,7 +1963,10 @@ dbRouter.post('/invoices', requirePermission('sales', 'create'), async (req, res
     }
     const silverRate = latestRate.rate
 
-    const items = await applyPieceRateInvoiceItems(normalizeInvoiceItems(body.items, silverRate))
+    // Resolve the header rate BEFORE pricing lines: it drives both the
+    // GST-inclusive add-on back-out and every authoritative line tax.
+    const gst = num(body.gst, 3)
+    const items = await applyPieceRateInvoiceItems(normalizeInvoiceItems(body.items, silverRate, gst), db, gst)
     const clean = sanitize(body, s.salesInvoices)
     delete clean.id
     delete clean.items
@@ -1972,7 +1982,6 @@ dbRouter.post('/invoices', requirePermission('sales', 'create'), async (req, res
     if (!clean.date) clean.date = new Date().toISOString()
 
     const hasItems = items.length > 0
-    const gst = num(body.gst, 3)
     const subtotal = hasItems ? round2(items.reduce((a, it) => a + num(it.amount, 0), 0)) : num(clean.subtotal, 0)
     const discount = num(body.discount, 0)
     // Canonical totals: GST on the subtotal, discount off the grand total.
@@ -1982,7 +1991,7 @@ dbRouter.post('/invoices', requirePermission('sales', 'create'), async (req, res
     // Keep the header components equal to the subtotal even when a variant
     // add-on (or a fixed piece rate) is folded into the line amount.
     const components = hasItems
-      ? invoiceComponentTotals(items)
+      ? invoiceComponentTotals(items, gst)
       : { silverValue: num(clean.silverValue, 0), makingCharge: num(clean.makingCharge, 0) }
     const silverValue = components.silverValue
     const makingCharge = components.makingCharge
@@ -2077,7 +2086,9 @@ dbRouter.patch('/invoices/:id', requirePermission('sales', 'edit'), async (req, 
       // the locked row lets a refund/status change update the state without
       // erasing a real method or gateway id that was saved earlier.
       Object.assign(clean, normalizeInvoicePaymentPatch(body, existing))
-      const items = await applyPieceRateInvoiceItems(normalizeInvoiceItems(body.items, silverRate), tx)
+      // Same rate for the add-on back-out, the line taxes and the header.
+      const gst = num(body.gst, num(existing.gst, 3))
+      const items = await applyPieceRateInvoiceItems(normalizeInvoiceItems(body.items, silverRate, gst), tx, gst)
       if (items.length > 0) {
         // First, restore old stock — each line back to THE STORE IT WAS
         // FULFILLED FROM (Phase 4); historical items (NULL location) restore
@@ -2128,11 +2139,10 @@ dbRouter.patch('/invoices/:id', requirePermission('sales', 'edit'), async (req, 
           })
           await applyStockDelta(tx, String(it.sku ?? ''), -num(it.qty, 0), loc, String(it.variantId ?? '') || null)
         }
-        const gst = num(body.gst, num(existing.gst, 3))
         const subtotal = round2(items.reduce((a, it) => a + num(it.amount, 0), 0))
         const discount = num(body.discount, num(existing.discount, 0))
         const { gstAmount, grandTotal } = invoiceTotals(subtotal, gst, discount)
-        const components = invoiceComponentTotals(items)
+        const components = invoiceComponentTotals(items, gst)
         const silverValue = components.silverValue
         const makingCharge = components.makingCharge
         clean.subtotal = subtotal

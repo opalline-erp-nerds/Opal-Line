@@ -29,6 +29,7 @@ import { eq } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 import * as schema from './db/schema'
 import type { Tx } from './stock'
+import { gstOn } from './invoiceTotals'
 
 /** The invoice-line fields the return logic needs. */
 export interface InvoiceLineLike {
@@ -75,6 +76,68 @@ function round2(n: number): number {
 /** Case-insensitive SKU key — invoice items and return payloads may differ in case. */
 export function lineKey(sku: unknown): string {
   return String(sku ?? '').trim().toLowerCase()
+}
+
+/** The invoice header fields needed to turn returned pieces into a credit note. */
+export interface ReturnInvoiceLike {
+  subtotal?: unknown
+  discount?: unknown
+  gst?: unknown
+  gstAmount?: unknown
+  tdsAmount?: unknown
+  grandTotal?: unknown
+}
+
+export interface ReturnTotals {
+  /** Ex-GST value of the pieces returned (net revenue before discount). */
+  taxable: number
+  /** Proportional GST liability being reversed. */
+  gst: number
+  discount: number
+  tds: number
+  /** Credit-note value: ex-GST line amount + its GST, less discount/TDS. */
+  amount: number
+}
+
+/**
+ * A credit note reverses the customer's PAID value, not just the ex-GST line
+ * amount. GST is taken from the stored invoice `gstAmount` pro-rata (so a full
+ * return reverses every paisa of it), falling back to the invoice rate for
+ * legacy headers that have no stored GST. Discount and TDS are reversed on the
+ * same basis, which makes a full return credit exactly `grandTotal - tds`.
+ */
+export function returnTotals(exGstReturned: number, invoice: ReturnInvoiceLike): ReturnTotals {
+  const taxable = round2(num(exGstReturned))
+  const invoiceTaxable = round2(num(invoice.subtotal))
+  const ratio = invoiceTaxable > 0 ? Math.min(1, Math.max(0, taxable / invoiceTaxable)) : 1
+  const full = ratio >= 0.9999
+  const storedGst = num(invoice.gstAmount)
+  const gst = full
+    ? round2(storedGst || gstOn(invoiceTaxable || taxable, num(invoice.gst, 3)))
+    : storedGst > 0
+      ? round2(storedGst * ratio)
+      : gstOn(taxable, num(invoice.gst, 3))
+  const discount = round2(num(invoice.discount) * ratio)
+  const tds = round2(num(invoice.tdsAmount) * ratio)
+  return { taxable, gst, discount, tds, amount: round2(taxable + gst - discount - tds) }
+}
+
+/**
+ * Journal amounts for one credit note. The return entry mirrors the invoice
+ * posting (Dr Receivable `grandTotal - tds`, Dr TDS, Cr Revenue `subtotal -
+ * discount`, Cr GST Output), so all three books land back at zero.
+ */
+export function returnJournalAmounts(creditAmount: number, invoice: ReturnInvoiceLike) {
+  const amount = round2(num(creditAmount))
+  const invoiceReceivable = round2(num(invoice.grandTotal) - num(invoice.tdsAmount))
+  const ratio = invoiceReceivable > 0 ? Math.min(1, Math.max(0, amount / invoiceReceivable)) : 1
+  const storedGst = num(invoice.gstAmount)
+  const gst = round2(storedGst > 0
+    ? storedGst * ratio
+    : gstOn(round2(num(invoice.subtotal) * ratio), num(invoice.gst, 3)))
+  const tds = round2(num(invoice.tdsAmount) * ratio)
+  // Revenue is the balancing figure: Dr Revenue + Dr GST = Cr Receivable + Cr TDS.
+  return { amount, gst, tds, revenue: round2(amount + tds - gst) }
 }
 
 const RETURN_STATUSES_EXCLUDED = new Set(['cancelled'])
@@ -539,7 +602,12 @@ export async function applyInvoiceReturn(
     ? returnItems.map((it) => ({ ...it, restockPlan: plansBySku.get(lineKey(it.sku)) ?? [] }))
     : returnItems
 
-  const amount = round2(returnItems.reduce((a, it) => a + it.amount, 0))
+  // Credit note = the returned ex-GST line value PLUS its proportional GST
+  // (less the same proportion of discount/TDS). A full return therefore
+  // credits the invoice's whole net receivable.
+  const exGst = round2(returnItems.reduce((a, it) => a + it.amount, 0))
+  const credit = returnTotals(exGst, invoice)
+  const amount = credit.amount
   const now = new Date()
   const ym = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`
   let number = `CR${ym}-${Math.floor(100000 + Math.random() * 900000)}`
@@ -566,12 +634,17 @@ export async function applyInvoiceReturn(
   }).returning()
 
   // Accounting trail: negative payment against the invoice (the credit note).
+  // The credit-note amount excludes TDS (the customer withheld it), but the
+  // return reverses that liability too. Adding it back here makes a full
+  // return satisfy the invoice's ENTIRE gross balance in Dues/Receivables;
+  // the stored credit note itself stays at `grandTotal - tds`.
+  const creditTrailAmount = -round2(amount + credit.tds)
   await tx.insert(schema.payments).values({
     id: randomUUID(),
     ref: number,
     invoice: invoice.number ?? null,
     customer: invoice.customer ?? null,
-    amount: -amount,
+    amount: creditTrailAmount,
     method: 'Credit Note',
     gateway: 'return',
     status: 'refunded',
