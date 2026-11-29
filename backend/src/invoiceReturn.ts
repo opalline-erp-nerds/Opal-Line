@@ -35,6 +35,8 @@ import { gstOn } from './invoiceTotals'
 export interface InvoiceLineLike {
   product?: string | null
   sku?: string | null
+  /** The exact variant billed. Authoritative for restocking when present. */
+  variantId?: string | null
   qty?: number | null
   amount?: number | null
 }
@@ -48,12 +50,15 @@ export interface StoredReturnLike {
 /** One entry of a stored return_items jsonb payload (or a legacy {sku, qty}). */
 interface StoredReturnItemLike {
   sku?: unknown
+  variantId?: unknown
   qty?: unknown
 }
 
 /** What the UI needs per invoice line to show sold / returned / remaining. */
 export interface ReturnLineSummary {
   sku: string
+  /** Null for legacy lines whose invoice item had no stored variant. */
+  variantId: string | null
   product: string
   sold: number
   returned: number
@@ -76,6 +81,19 @@ function round2(n: number): number {
 /** Case-insensitive SKU key — invoice items and return payloads may differ in case. */
 export function lineKey(sku: unknown): string {
   return String(sku ?? '').trim().toLowerCase()
+}
+
+/**
+ * Identity used for return quantities and restock plans.
+ *
+ * A line with a stored variant is identified by that variant, NOT by the SKU
+ * printed on the document: SKUs get renamed, reused or left blank, and two
+ * variants can legitimately share one. Legacy lines (variantId NULL) keep the
+ * old case-insensitive SKU key, so historical payloads behave exactly as before.
+ */
+export function returnIdentityKey(sku: unknown, variantId?: unknown): string {
+  const variant = String(variantId ?? '').trim()
+  return variant ? `variant:${variant}` : lineKey(sku)
 }
 
 /** The invoice header fields needed to turn returned pieces into a credit note. */
@@ -143,7 +161,7 @@ export function returnJournalAmounts(creditAmount: number, invoice: ReturnInvoic
 const RETURN_STATUSES_EXCLUDED = new Set(['cancelled'])
 
 /** Parse one stored sales_returns.return_items jsonb payload into {sku, qty} rows. */
-export function parseStoredReturnItems(raw: unknown): Array<{ sku: string; qty: number }> {
+export function parseStoredReturnItems(raw: unknown): Array<{ sku: string; qty: number; variantId?: string }> {
   if (!raw) return []
   let arr: unknown = raw
   // Tolerate a payload shaped {items:[…]} as well as a plain list of rows.
@@ -151,14 +169,19 @@ export function parseStoredReturnItems(raw: unknown): Array<{ sku: string; qty: 
     const items = (raw as Record<string, unknown>).items
     arr = Array.isArray(items) ? items : [raw]
   }
-  const out: Array<{ sku: string; qty: number }> = []
+  const out: Array<{ sku: string; qty: number; variantId?: string }> = []
   for (const entry of arr as unknown[]) {
     if (!entry || typeof entry !== 'object') continue
     const it = entry as StoredReturnItemLike
     const sku = String(it.sku ?? '').trim()
+    const variantId = String(it.variantId ?? '').trim()
     const qty = Math.floor(num(it.qty))
-    if (!sku || qty <= 0) continue
-    out.push({ sku: lineKey(sku), qty })
+    if ((!sku && !variantId) || qty <= 0) continue
+    out.push({
+      sku: lineKey(sku),
+      qty,
+      ...(variantId ? { variantId } : {}),
+    })
   }
   return out
 }
@@ -172,16 +195,17 @@ export function aggregateReturnedBySku(rows: Array<StoredReturnLike | null | und
   const returned = new Map<string, number>()
   for (const row of rows) {
     if (!row || RETURN_STATUSES_EXCLUDED.has(String(row.status ?? '').toLowerCase())) continue
-    for (const { sku, qty } of parseStoredReturnItems(row.returnItems)) {
-      returned.set(sku, (returned.get(sku) ?? 0) + qty)
+    for (const { sku, qty, variantId } of parseStoredReturnItems(row.returnItems)) {
+      const key = returnIdentityKey(sku, variantId)
+      returned.set(key, (returned.get(key) ?? 0) + qty)
     }
   }
   return returned
 }
 
 /** Merge a freshly processed return into an existing rollup. */
-export function addReturnedQty(returned: Map<string, number>, sku: string, qty: number): void {
-  const key = lineKey(sku)
+export function addReturnedQty(returned: Map<string, number>, sku: string, qty: number, variantId?: string | null): void {
+  const key = returnIdentityKey(sku, variantId)
   if (!key || qty <= 0) return
   returned.set(key, (returned.get(key) ?? 0) + qty)
 }
@@ -205,10 +229,12 @@ export function addReturnedQty(returned: Map<string, number>, sku: string, qty: 
  * the same stores.
  */
 export function planReturnRestock(
-  invoiceItems: Array<{ sku?: string | null; qty?: number | null; locationId?: string | null }>,
+  invoiceItems: Array<{ sku?: string | null; variantId?: string | null; qty?: number | null; locationId?: string | null }>,
   sku: string,
   qty: number,
   opts: {
+    /** Stored variant identity. When set, SKU is only a legacy fallback. */
+    variantId?: string | null
     explicitLocationId?: string | null
     fallbackLocationId?: string | null
     /**
@@ -225,8 +251,24 @@ export function planReturnRestock(
   if (opts.explicitLocationId) return [{ qty: amount, locationId: opts.explicitLocationId }]
   const fallback = opts.fallbackLocationId ?? null
   const key = lineKey(sku)
+  const wantedVariant = String(opts.variantId ?? '').trim()
+  // A renamed or blank SKU must not redirect the restock: the stored variant
+  // wins. A NULL-variant historical row is consulted only when no row carries
+  // that exact variant, and then only if its SKU still matches.
+  const hasExactVariant = Boolean(wantedVariant) && invoiceItems.some(
+    (row) => String(row.variantId ?? '').trim() === wantedVariant,
+  )
   const skuItems = invoiceItems
-    .filter((row) => lineKey(String(row.sku ?? '')) === key)
+    .filter((row) => {
+      const rowVariant = String(row.variantId ?? '').trim()
+      if (wantedVariant) {
+        if (rowVariant === wantedVariant) return true
+        return !hasExactVariant && !rowVariant && lineKey(row.sku) === key
+      }
+      // No stored variant on the return = legacy SKU-only behaviour: a SKU
+      // match (variant or product row) is deliberately still allowed.
+      return lineKey(row.sku) === key
+    })
     // Deterministic order (by store id): the first return fills the first
     // store and every later return continues in the same order — combined
     // with the prior-capacity check below, each store stays within what it
@@ -289,7 +331,7 @@ export function priorRestockLegs(
       ? received
       : Array.isArray(row.returnItems) ? (row.returnItems as Array<Record<string, unknown>>) : []
     for (const entry of entries) {
-      const key = lineKey(String(entry?.sku ?? ''))
+      const key = returnIdentityKey(String(entry?.sku ?? ''), entry?.variantId)
       const qty = Math.max(0, Math.floor(num(entry?.qty)))
       if (!key || qty <= 0) continue
       const planned = Array.isArray(entry?.restockPlan)
@@ -320,28 +362,43 @@ export function summarizeReturnLines(
   invoiceLines: Array<InvoiceLineLike | null | undefined>,
   returnedBySku: Map<string, number>,
 ): ReturnLineSummary[] {
-  const grouped = new Map<string, { sku: string; product: string; sold: number; amount: number }>()
+  const grouped = new Map<string, {
+    sku: string
+    product: string
+    sold: number
+    amount: number
+    variantIds: Set<string>
+  }>()
   for (const line of invoiceLines) {
     if (!line) continue
     const sku = String(line.sku ?? '').trim()
-    // Lines without a SKU were never stock-tracked and cannot be returned.
-    if (!sku) continue
+    const variantId = String(line.variantId ?? '').trim()
+    // A stored variant is enough to return a legacy row whose SKU was blank.
+    if (!sku && !variantId) continue
     const sold = Math.max(1, Math.floor(num(line.qty, 1)))
     const amount = num(line.amount, 0)
-    const key = lineKey(sku)
+    const key = returnIdentityKey(sku, variantId)
     const existing = grouped.get(key)
     if (existing) {
       existing.sold += sold
       existing.amount += amount
+      if (variantId) existing.variantIds.add(variantId)
     } else {
-      grouped.set(key, { sku, product: String(line.product ?? '').trim(), sold, amount })
+      grouped.set(key, {
+        sku,
+        product: String(line.product ?? '').trim(),
+        sold,
+        amount,
+        variantIds: new Set(variantId ? [variantId] : []),
+      })
     }
   }
   const out: ReturnLineSummary[] = []
-  for (const g of grouped.values()) {
-    const prev = returnedBySku.get(lineKey(g.sku)) ?? 0
+  for (const [key, g] of grouped) {
+    const prev = returnedBySku.get(key) ?? 0
     out.push({
       sku: g.sku,
+      variantId: g.variantIds.size === 1 ? [...g.variantIds][0]! : null,
       product: g.product,
       sold: g.sold,
       returned: Math.min(prev, g.sold),
@@ -371,7 +428,7 @@ export function nextInvoiceStatus(lines: Array<ReturnLineSummary>): InvoiceRetur
 export function creditAmountFor(returnedQtys: Map<string, number>, lines: Array<ReturnLineSummary>): number {
   let total = 0
   for (const line of lines) {
-    const qty = Math.min(returnedQtys.get(lineKey(line.sku)) ?? 0, line.remaining)
+    const qty = Math.min(returnedQtys.get(returnIdentityKey(line.sku, line.variantId)) ?? 0, line.remaining)
     if (qty <= 0) continue
     total += Math.round(line.unitAmount * qty * 100) / 100
   }
@@ -384,7 +441,7 @@ export interface ParsedReturnRequest {
   /** Requested quantity per SKU key (case-insensitive), aggregated across entries. */
   qtyBySku?: Map<string, number>
   /** Non-zero request lines aligned to invoice lines, with their credit value. */
-  items?: Array<{ sku: string; product: string; qty: number; amount: number }>
+  items?: Array<{ sku: string; product: string; qty: number; amount: number; variantId?: string }>
 }
 
 /**
@@ -400,54 +457,62 @@ export function parseReturnRequest(
 ): ParsedReturnRequest {
   if (lines.length === 0) return { error: 'Invoice has no line items to return' }
 
-  const entries: Array<{ sku: string; qty: number }> = []
+  const entries: Array<{ sku: string; qty: number; variantId: string | null }> = []
   if (Array.isArray(rawItems) && rawItems.length > 0) {
     for (const entry of rawItems) {
       const it = (entry && typeof entry === 'object' ? entry : {}) as StoredReturnItemLike
       const sku = String(it.sku ?? '').trim()
-      if (!sku) continue
+      const variantId = String(it.variantId ?? '').trim() || null
+      if (!sku && !variantId) continue
       const qtyRaw = num(it.qty)
       // A piece cannot be returned in fractions; 1.5 silently floored to 1
       // would neither honour nor reject the request.
       if (!Number.isFinite(qtyRaw) || !Number.isInteger(qtyRaw) || qtyRaw <= 0) {
-        return { error: `Return quantity must be a positive whole number for SKU ${sku}` }
+        return { error: `Return quantity must be a positive whole number for SKU ${sku || variantId}` }
       }
-      const qty = qtyRaw
-      entries.push({ sku, qty })
+      entries.push({ sku, qty: qtyRaw, variantId })
     }
     if (entries.length === 0) return { error: 'No matching items to return (SKU + qty required)' }
   } else {
     // Whole-invoice return: everything still returnable, nothing returned twice.
-    for (const line of lines) if (line.remaining > 0) entries.push({ sku: line.sku, qty: line.remaining })
+    for (const line of lines) {
+      if (line.remaining > 0) entries.push({ sku: line.sku, qty: line.remaining, variantId: line.variantId })
+    }
     if (entries.length === 0) return { error: 'Nothing left to return on this invoice' }
   }
 
-  // Aggregate duplicate entries for the same SKU (two rows returning 2 = 4).
+  // Aggregate duplicate entries for the same line (two rows returning 2 = 4).
   const qtyBySku = new Map<string, number>()
-  for (const { sku, qty } of entries) {
-    const key = lineKey(sku)
+  for (const { sku, qty, variantId } of entries) {
+    const key = returnIdentityKey(sku, variantId)
     qtyBySku.set(key, (qtyBySku.get(key) ?? 0) + qty)
   }
 
-  const byKey = new Map(lines.map((l) => [lineKey(l.sku), l]))
+  const byKey = new Map(lines.map((l) => [returnIdentityKey(l.sku, l.variantId), l]))
   for (const [key, qty] of qtyBySku) {
     const line = byKey.get(key)
     if (!line) return { error: `SKU "${key}" is not a line on this invoice` }
     if (line.remaining <= 0) {
-      return { error: `All ${line.sold} of ${line.sku} have already been returned — nothing remains to return` }
+      return { error: `All ${line.sold} of ${line.sku || key} have already been returned — nothing remains to return` }
     }
     if (qty > line.remaining) {
       return {
-        error: `Cannot return ${qty} of ${line.sku} — sold ${line.sold}, ${line.returned} already returned, ${line.remaining} remaining`,
+        error: `Cannot return ${qty} of ${line.sku || key} — sold ${line.sold}, ${line.returned} already returned, ${line.remaining} remaining`,
       }
     }
   }
 
   const items = lines
-    .filter((line) => (qtyBySku.get(lineKey(line.sku)) ?? 0) > 0)
+    .filter((line) => (qtyBySku.get(returnIdentityKey(line.sku, line.variantId)) ?? 0) > 0)
     .map((line) => {
-      const qty = Math.min(qtyBySku.get(lineKey(line.sku)) ?? 0, line.remaining)
-      return { sku: line.sku, product: line.product, qty, amount: Math.round(line.unitAmount * qty * 100) / 100 }
+      const qty = Math.min(qtyBySku.get(returnIdentityKey(line.sku, line.variantId)) ?? 0, line.remaining)
+      return {
+        sku: line.sku,
+        ...(line.variantId ? { variantId: line.variantId } : {}),
+        product: line.product,
+        qty,
+        amount: Math.round(line.unitAmount * qty * 100) / 100,
+      }
     })
     .filter((it) => it.qty > 0)
 
@@ -560,6 +625,27 @@ export async function applyInvoiceReturn(
   const returnItems = parsed.items!
   if (!returnItems) return { ok: false, status: 400, error: 'No matching items to return (SKU + qty required)' }
 
+  // A stored variant is authoritative even when the document's SKU was renamed
+  // or left blank. applyStockMovement ignores SKU resolution for such a line,
+  // but still needs a non-empty ledger SKU for its movement row — take it from
+  // the variant's parent product.
+  const variantIds = [...new Set(returnItems.flatMap((it) => (it.variantId ? [it.variantId] : [])))]
+  const ledgerSkus = new Map<string, string>()
+  for (const variantId of variantIds) {
+    const [variant] = await tx
+      .select({ productId: schema.productVariants.productId })
+      .from(schema.productVariants)
+      .where(eq(schema.productVariants.id, variantId))
+      .limit(1)
+    if (!variant) continue
+    const [parent] = await tx
+      .select({ sku: schema.products.sku })
+      .from(schema.products)
+      .where(eq(schema.products.id, variant.productId))
+      .limit(1)
+    if (parent?.sku) ledgerSkus.set(variantId, String(parent.sku))
+  }
+
   const restock = payload?.restock !== false
   // PHASE 4: plan the restock ONCE per SKU, then both execute it and store it
   // on the credit note. Each returned part goes back to THE STORE ITS UNITS
@@ -571,9 +657,13 @@ export async function applyInvoiceReturn(
   const priorBySku = priorRestockLegs(priorRows, null)
   const plansBySku = new Map<string, Array<{ qty: number; locationId?: string | null }>>()
   for (const it of returnItems) {
+    const key = returnIdentityKey(it.sku, it.variantId)
     plansBySku.set(
-      lineKey(it.sku),
-      planReturnRestock(invItems, it.sku, it.qty, { prior: priorBySku.get(lineKey(it.sku)) ?? [] }),
+      key,
+      planReturnRestock(invItems, it.sku, it.qty, {
+        variantId: it.variantId ?? null,
+        prior: priorBySku.get(key) ?? priorBySku.get(lineKey(it.sku)) ?? [],
+      }),
     )
   }
   if (restock) {
@@ -582,9 +672,10 @@ export async function applyInvoiceReturn(
     // consistent rollup — the old direct UPDATE drifted the ledger.
     const { applyStockMovement } = await import('./stock')
     for (const it of returnItems) {
-      for (const leg of plansBySku.get(lineKey(it.sku)) ?? []) {
+      for (const leg of plansBySku.get(returnIdentityKey(it.sku, it.variantId)) ?? []) {
         await applyStockMovement({
-          sku: it.sku,
+          sku: it.variantId ? (ledgerSkus.get(it.variantId) ?? it.sku) : it.sku,
+          ...(it.variantId ? { variantId: it.variantId } : {}),
           qty: leg.qty,
           type: 'sale_return_in',
           refType: 'invoice',
@@ -599,7 +690,10 @@ export async function applyInvoiceReturn(
   // invoice can account for it. With restock:false nothing moved, so no plan
   // is recorded (and none is counted as prior stock later).
   const storedReturnItems = restock
-    ? returnItems.map((it) => ({ ...it, restockPlan: plansBySku.get(lineKey(it.sku)) ?? [] }))
+    ? returnItems.map((it) => ({
+        ...it,
+        restockPlan: plansBySku.get(returnIdentityKey(it.sku, it.variantId)) ?? [],
+      }))
     : returnItems
 
   // Credit note = the returned ex-GST line value PLUS its proportional GST

@@ -2,7 +2,15 @@ import { randomUUID } from 'node:crypto'
 import { and, asc, desc, eq, ne } from 'drizzle-orm'
 import { db } from './db/client'
 import * as schema from './db/schema'
-import { applyStockMovement, resolveMovementLocation } from './stock'
+import {
+  applyStockMovement,
+  availableAtLocation,
+  InsufficientStockError,
+  resolveMovementLocation,
+  resolveStockSku,
+  type InsufficientStockDetail,
+  type StockSkuResolution,
+} from './stock'
 import { logger } from './logger'
 
 /**
@@ -508,6 +516,109 @@ export async function getReturnLines(returnId: string) {
     .where(eq(schema.purchaseReturnItems.returnId, returnId))
 }
 
+/** The minimal line shape the return stock guard needs. */
+interface ReturnStockLine {
+  sku: unknown
+  product?: unknown
+  qty: unknown
+  productId?: unknown
+  variantId?: unknown
+}
+
+/**
+ * A return can only send back metal the destination store actually received.
+ *
+ * `purchase_return_out` is a real deduction, not a clamp, so the guard has to
+ * run BEFORE the movement. Line `variantId` is authoritative (a renamed SKU
+ * must not redirect the deduction to today's catalogue); SKU lookup stays the
+ * legacy fallback for old lines that have no stored variant. Demand is
+ * aggregated per product/variant/location so two lines cannot each pass on the
+ * same last unit.
+ */
+async function assertReturnStockAvailable(
+  client: DbClient | Tx,
+  lines: ReturnStockLine[],
+  requestedLocationId?: string | null,
+): Promise<void> {
+  const locationId = await resolveMovementLocation(requestedLocationId, client as never)
+  const buckets = new Map<string, {
+    resolved: StockSkuResolution
+    name: string
+    requested: number
+  }>()
+
+  for (const line of lines) {
+    const sku = String(line.sku ?? '').trim()
+    const qty = Math.floor(Number(line.qty ?? 0))
+    if (!sku || qty <= 0) continue
+
+    let resolved: StockSkuResolution | null = null
+    const variantId = String(line.variantId ?? '').trim()
+    if (variantId) {
+      // Resolve the stored variant to its PARENT: movements are always journaled
+      // under the product SKU, with variantId pinning the exact bucket.
+      const [variant] = await client
+        .select({ id: schema.productVariants.id, productId: schema.productVariants.productId })
+        .from(schema.productVariants)
+        .where(eq(schema.productVariants.id, variantId))
+        .limit(1)
+      if (variant) {
+        const [parent] = await client
+          .select({ id: schema.products.id, sku: schema.products.sku })
+          .from(schema.products)
+          .where(eq(schema.products.id, variant.productId))
+          .limit(1)
+          .for('update')
+        if (parent?.sku) {
+          const [locked] = await client
+            .select({ id: schema.productVariants.id })
+            .from(schema.productVariants)
+            .where(eq(schema.productVariants.id, variant.id))
+            .limit(1)
+            .for('update')
+          if (locked) resolved = { productId: parent.id, ledgerSku: parent.sku, variantId: locked.id }
+        }
+      }
+    }
+    if (!resolved) resolved = await resolveStockSku(client as never, sku)
+    if (!resolved) continue // unknown SKUs keep the existing skip-and-warn behaviour
+
+    const key = `${resolved.productId}|${resolved.variantId ?? ''}|${locationId}`
+    const bucket = buckets.get(key)
+    if (bucket) bucket.requested += qty
+    else buckets.set(key, {
+      resolved,
+      name: String(line.product ?? '').trim() || sku,
+      requested: qty,
+    })
+  }
+  if (buckets.size === 0) return
+
+  const [loc] = await client
+    .select({ name: schema.inventoryLocations.name })
+    .from(schema.inventoryLocations)
+    .where(eq(schema.inventoryLocations.id, locationId))
+    .limit(1)
+
+  const short: InsufficientStockDetail[] = []
+  for (const { resolved, name, requested } of buckets.values()) {
+    const available = await availableAtLocation(client as never, resolved, locationId)
+    if (requested <= available) continue
+    short.push({
+      sku: resolved.ledgerSku,
+      name,
+      available,
+      requested,
+      shortage: requested - available,
+      productId: resolved.productId,
+      variantId: resolved.variantId ?? null,
+      locationId,
+      ...(loc?.name ? { location: loc.name } : {}),
+    })
+  }
+  if (short.length > 0) throw new InsufficientStockError(short)
+}
+
 /**
  * Save a return's lines and, when it is being *received*, take that stock back
  * out. A pending or approved return is just paperwork — nothing moves until the
@@ -519,6 +630,11 @@ export async function saveReturnLines(
   lines: PurchaseReturnLineInput[],
   opts: { reverseStock: boolean; locationId?: string | null },
 ): Promise<{ lines: number; reversed: number }> {
+  // Preflight the WHOLE return inside the caller's transaction: a throw here
+  // rolls back the header and every line, so no partial return can survive.
+  if (opts.reverseStock) {
+    await assertReturnStockAvailable(tx as never, lines, opts.locationId ?? null)
+  }
   let written = 0
   let reversed = 0
   for (const l of lines) {
@@ -590,6 +706,18 @@ export async function reverseReturnStock(returnId: string, tx?: Tx): Promise<num
     .where(eq(schema.purchaseReturns.id, returnId))
     .limit(1)
   const locationId = ret?.invoiceId ? await invoiceLocation(client, String(ret.invoiceId)) : null
+  // The PATCH path takes stock back out too; it needs the same guard as POST.
+  await assertReturnStockAvailable(
+    client as never,
+    lines.map((l) => ({
+      sku: String(l.sku ?? ''),
+      product: l.product as string | null,
+      qty: Number(l.qty ?? 0),
+      productId: l.productId as string | null,
+      variantId: l.variantId as string | null,
+    })),
+    locationId,
+  )
   let reversed = 0
   for (const l of lines) {
     const sku = String(l.sku ?? '')

@@ -193,6 +193,18 @@ test('upgrade restores the full purchase schema on a pre-purchase database', asy
          values ('upgrade-legacy-trf', 'ST-LEGACY-UPGRADE', 'Main Store', 'Vanished Warehouse', 'UPGRADE-SKU', 1, 'in-transit', now())`,
       )
 
+      // Emulate a legacy install where the shipment upsert was not atomic and
+      // two rows were written for one order. Drop the fresh-install index
+      // first; the upgrade must dedupe and then recreate the backstop without
+      // aborting the boot.
+      await sql.unsafe(`drop index if exists shipments_order_id_unique_idx`)
+      await sql.unsafe(`
+        insert into shipments (id, order_id, status, dispatched_at, delivered_at, created_at)
+        values ('SHIP-A-OLD', 'dup-a', 'delivered', now() - interval '2 days', now() - interval '1 day', now() - interval '2 days'),
+               ('SHIP-A-NEW', 'dup-a', 'dispatched', now(), null, now()),
+               ('SHIP-B-OLD', 'dup-b', 'dispatched', now() - interval '1 day', null, now() - interval '1 day'),
+               ('SHIP-B-NEW', 'dup-b', 'dispatched', now(), null, now())`)
+
       assert.deepEqual(
         await purchaseTables(sql),
         [],
@@ -202,6 +214,29 @@ test('upgrade restores the full purchase schema on a pre-purchase database', asy
       resetBootstrapForTests()
       const upgraded = await bootstrapDatabase()
       assert.equal(upgraded.ran, true)
+
+      // Duplicate shipments are collapsed deterministically: delivered beats
+      // dispatched even when it is older, and the latest row wins a tie.
+      const survivors = await sql.unsafe(
+        `select id, order_id from shipments where order_id in ('dup-a', 'dup-b') order by order_id`,
+      )
+      assert.deepEqual(
+        survivors.map((r) => r.id),
+        ['SHIP-A-OLD', 'SHIP-B-NEW'],
+        'the upgrade keeps the delivered row and otherwise the most recent one',
+      )
+      const [shipmentIndex] = await sql.unsafe(
+        `select indexdef from pg_indexes
+          where schemaname = 'public' and indexname = 'shipments_order_id_unique_idx'`,
+      )
+      assert.ok(shipmentIndex, 'upgrade must recreate the one-shipment-per-order index')
+      await sql.unsafe(`insert into shipments (id, order_id, status) values ('SHIP-C-1', 'dup-c', 'dispatched')`)
+      await assert.rejects(
+        () => sql.unsafe(`insert into shipments (id, order_id, status) values ('SHIP-C-2', 'dup-c', 'dispatched')`),
+        (err: unknown) => /duplicate key|unique/i.test(err instanceof Error ? err.message : String(err)),
+        'a second raw row for one order is rejected by the restored index',
+      )
+      await sql.unsafe(`delete from shipments where order_id in ('dup-a', 'dup-b', 'dup-c')`)
 
       // The parent tables must exist…
       assert.deepEqual(
