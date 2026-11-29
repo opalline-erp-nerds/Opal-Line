@@ -7,6 +7,7 @@ import { requirePermission } from '../rbac'
 import { recordActivity } from '../activity'
 import { actorFromRequest } from '../activity'
 import { applyPieceRateInvoiceItems, num, round2 } from './db'
+import { gstOn } from '../invoiceTotals'
 import { invoiceComponentTotals, weightTaxableAmount } from '../variantPricing'
 import { normalizeInvoicePayment } from '../invoicePayment'
 import { routeParam } from '../lib/routeParams'
@@ -113,7 +114,7 @@ async function nextQuotationNumber(): Promise<string> {
   throw new Error('Could not generate a unique quotation number')
 }
 
-export function normalizeQuotationItems(raw: unknown): Array<Record<string, unknown>> {
+export function normalizeQuotationItems(raw: unknown, gstRate = 3): Array<Record<string, unknown>> {
   if (!Array.isArray(raw)) return []
   return raw
     .map((it) => {
@@ -122,12 +123,12 @@ export function normalizeQuotationItems(raw: unknown): Array<Record<string, unkn
       const silverRate = num(item.silverRate, 0)
       const makingChargePerGram = num(item.makingCharge, 0)
       const qty = Math.max(1, Math.floor(num(item.qty, 1)))
-      // The add-on is GST-inclusive; back it out of the taxable line value so
-      // the 3% added by computeTotals gives the customer base + add-on once.
+      // The add-on is GST-inclusive; back it out at the quotation's own rate so
+      // computeTotals gives the customer base + add-on exactly once.
       const addOn = round2(num(item.priceAdjustment, 0))
       const amount =
         weight > 0 && silverRate > 0
-          ? weightTaxableAmount(weight, silverRate, makingChargePerGram, addOn, qty)
+          ? weightTaxableAmount(weight, silverRate, makingChargePerGram, addOn, qty, gstRate)
           : num(item.amount, 0)
       return {
         product: String(item.product ?? item.title ?? '').trim(),
@@ -145,7 +146,7 @@ export function normalizeQuotationItems(raw: unknown): Array<Record<string, unkn
 
 export function computeTotals(items: Array<Record<string, unknown>>, gstRate: number, discount: number) {
   const subtotal = round2(items.reduce((a, it) => a + num(it.amount, 0), 0))
-  const gstAmount = round2((subtotal * gstRate) / 100)
+  const gstAmount = gstOn(subtotal, gstRate)
   const grandTotal = round2(subtotal + gstAmount - discount)
   return { subtotal, gstAmount, grandTotal }
 }
@@ -249,9 +250,9 @@ export function registerQuotationRoutes(router: RouteRegistrar) {
     if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
     try {
       const body = (req.body ?? {}) as Record<string, unknown>
-      const items = await applyPieceRateInvoiceItems(normalizeQuotationItems(body.items), db)
-      if (items.length === 0) { res.status(400).json({ error: 'At least one line item is required' }); return }
       const gstRate = num(body.gst, 3)
+      const items = await applyPieceRateInvoiceItems(normalizeQuotationItems(body.items, gstRate), db, gstRate)
+      if (items.length === 0) { res.status(400).json({ error: 'At least one line item is required' }); return }
       const discount = num(body.discount, 0)
       const { subtotal, gstAmount, grandTotal } = computeTotals(items, gstRate, discount)
       const number = await nextQuotationNumber()
@@ -291,8 +292,8 @@ export function registerQuotationRoutes(router: RouteRegistrar) {
       if (existing.convertedInvoice) { res.status(400).json({ error: 'Quotation already converted to an invoice' }); return }
 
       const clean = sanitizeCustomer(body)
-      const items = await applyPieceRateInvoiceItems(normalizeQuotationItems(body.items), db)
       const gstRate = num(body.gst, num(existing.gst, 3))
+      const items = await applyPieceRateInvoiceItems(normalizeQuotationItems(body.items, gstRate), db, gstRate)
       const discount = num(body.discount, num(existing.discount, 0))
       let totals = {
         subtotal: num(existing.subtotal, 0),
@@ -467,6 +468,12 @@ export function registerQuotationRoutes(router: RouteRegistrar) {
       const items = await db.select().from(s.quotationItems).where(eq(s.quotationItems.quotationId, quote.id))
       if (items.length === 0) { res.status(400).json({ error: 'Quotation has no line items' }); return }
 
+      // Resolve the quotation's GST rate first: it drives both the add-on
+      // back-out and the authoritative tax on every converted invoice line.
+      const [settingsRow] = await db.select().from(s.settings).where(eq(s.settings.id, 'app')).limit(1)
+      const gstRate = num(quote.gst, Number(settingsRow?.gstRate ?? 3))
+      const prefix = settingsRow?.invoicePrefix?.trim() || 'INV-'
+
       // Build invoice items (same shape as manual invoice items)
       const invoiceItems = await applyPieceRateInvoiceItems(
         items.map((it) => ({
@@ -481,13 +488,14 @@ export function registerQuotationRoutes(router: RouteRegistrar) {
           amount: it.amount ?? 0,
         })),
         db,
+        gstRate,
       )
+      // Stored quotation items are already ex-GST; line tax is derived here,
+      // never trusted from the source document.
+      for (const it of invoiceItems) it.tax = gstOn(num(it.amount, 0), gstRate)
 
       // Reuse the manual invoice numbering + creation logic by inserting directly
       const { default: crypto } = await import('node:crypto')
-      const [settingsRow] = await db.select().from(s.settings).where(eq(s.settings.id, 'app')).limit(1)
-      const gstRate = num(quote.gst, Number(settingsRow?.gstRate ?? 3))
-      const prefix = settingsRow?.invoicePrefix?.trim() || 'INV-'
       const now = new Date()
       const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`
       let invoiceNumber = ''
@@ -499,10 +507,10 @@ export function registerQuotationRoutes(router: RouteRegistrar) {
       if (!invoiceNumber) { res.status(500).json({ error: 'Could not generate invoice number' }); return }
 
       const subtotal = round2(invoiceItems.reduce((a, it) => a + (it.amount ?? 0), 0))
-      const gstAmount = round2((subtotal * gstRate) / 100)
+      const gstAmount = gstOn(subtotal, gstRate)
       const discount = num(quote.discount, 0)
       const grandTotal = round2(subtotal + gstAmount - discount)
-      const components = invoiceComponentTotals(invoiceItems)
+      const components = invoiceComponentTotals(invoiceItems, gstRate)
 
       const invoiceId = crypto.randomUUID()
       await db.transaction(async (tx) => {

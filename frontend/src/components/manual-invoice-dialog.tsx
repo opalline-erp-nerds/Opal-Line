@@ -294,6 +294,9 @@ export function ManualInvoiceDialog({
         gst: Number(form.gst) || 0,
         discount: Number(form.discount) || 0,
         date: new Date().toISOString(),
+        // Intentionally no per-line `tax`: the server derives it from each
+        // line's taxable amount and the header GST rate above. A stale/tampered
+        // client value can never reach sales_invoice_items.
         items: usable.map((l) => {
           const qty = Math.max(1, Math.floor(Number(l.qty) || 1))
           const piece = isPieceRateLine(l)

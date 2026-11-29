@@ -4,11 +4,16 @@
  * The add-on is a GST-INCLUSIVE amount on top of the GST-inclusive selling
  * price. It must therefore be backed out of the taxable value exactly once:
  *
- *   weight-rated line: taxable = weight × (silver + making) + addOn × qty ÷ 1.03
- *   piece-rate line:   taxable = (fixed + addOn) × qty ÷ 1.03
+ *   weight-rated line: taxable = weight × (silver + making) + addOn × qty ÷ (1 + rate/100)
+ *   piece-rate line:   fixed × qty ÷ 1.03 + addOn × qty ÷ (1 + rate/100)
  *
- * Header totals then put GST back with `invoiceTotals` (3% on the subtotal,
- * discount off the grand total). Never add the add-on to a stored per-unit
+ * The document's rate applies ONLY to the add-on: it is a customer-chosen
+ * GST-inclusive top-up and a 5/12/18% invoice must put back exactly what it
+ * removed. The fixed ₹/pc of a Piece Rate Product is stored 3%-inclusive and
+ * is always backed out at 3% — repricing it at the header rate silently
+ * inflates the catalogue price. 3% is also the fallback for legacy callers
+ * with no document rate. Header totals then put GST back with `invoiceTotals`
+ * (discount off the grand total). Never add the add-on to a stored per-unit
  * `price` a second time: that price already contains it.
  */
 import { roundMoney } from './invoiceTotals'
@@ -45,7 +50,10 @@ export function weightTaxableAmount(
   )
 }
 
-/** Taxable total for a Piece Rate line: fixed + add-on is GST-inclusive. */
+/**
+ * Taxable total for a Piece Rate line. The catalogue's fixed ₹/pc is always
+ * 3%-inclusive; only the customer-chosen add-on follows the document's rate.
+ */
 export function pieceRateTaxableAmount(
   fixedRate: unknown,
   addOn: unknown,
@@ -53,7 +61,13 @@ export function pieceRateTaxableAmount(
   gstRate: number = SALES_GST_RATE,
 ): number {
   const count = Math.max(0, Math.floor(number(qty)))
-  return roundMoney(((number(fixedRate) + roundMoney(number(addOn))) * count) / (1 + gstRate / 100))
+  const fixed = roundMoney((number(fixedRate) * count) / 1.03)
+  const addOnTaxable = taxableAddOn(addOn, count, gstRate)
+  // Keep the historical single-rounding result when the rates agree (the
+  // common 3% case), so existing documents stay byte-for-byte identical.
+  return gstRate === SALES_GST_RATE
+    ? roundMoney((number(fixedRate) + roundMoney(number(addOn))) * count / 1.03)
+    : roundMoney(fixed + addOnTaxable)
 }
 
 /**
