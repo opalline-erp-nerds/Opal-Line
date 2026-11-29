@@ -424,12 +424,19 @@ export default function SalesOrdersPage() {
     printTemplatesApi.getDefault('pick-list').then((r) => setPickConfig(mergePrintConfig(r.config))).catch(() => {})
   }, [])
 
+  
   const buildOrderPrintDoc = (o: SalesOrder): PrintDoc => {
     const items = o.lineItems ?? []
-    const subtotal = items.reduce((a, li) => a + (li.price ?? 0) * (li.quantity ?? 0), 0) || o.value
+    const subtotal =
+      items.reduce(
+        (a, li) => a + (li.price ?? 0) * (li.quantity ?? 0),
+        0,
+      ) || o.value
+
     const billing = (o.billingAddress ?? {}) as Record<string, string>
     const shipping = (o.shippingAddress ?? {}) as Record<string, string>
     const addr = shipping.address1 || billing.address1 || ''
+
     return {
       number: o.shopifyId,
       shopifyOrder: o.shopifyId,
@@ -448,21 +455,47 @@ export default function SalesOrdersPage() {
       paymentMethod: o.payment,
       paymentStatus: o.fulfillment,
       date: o.date,
-      items: items.map((li) => ({
-        product: li.title,
-        sku: li.sku ?? '',
-        hsn: '',
-        qty: li.quantity,
-        weight: 0,
-        silverRate: li.price,
-        makingCharge: 0,
-        tax: 0,
-        amount: (li.price ?? 0) * (li.quantity ?? 0),
-        // Product photo for fulfilment docs (packing slip / pick list).
-        image: products.find((p) => p.sku === (li.sku ?? ''))?.image ?? undefined,
-      })),
+      items: items.map((li) => {
+        const sku = (li.sku ?? '').trim().toLowerCase()
+
+        const productById = products.find(
+          (p) => li.productId && p.id === li.productId,
+        )
+
+        const productBySku = products.find(
+          (p) =>
+            sku &&
+            (
+              p.sku.trim().toLowerCase() === sku ||
+              (p.variants ?? []).some(
+                (variant) => variant.sku.trim().toLowerCase() === sku,
+              )
+            ),
+        )
+
+        const image =
+          productById?.image ||
+          productById?.images?.find(Boolean) ||
+          productBySku?.image ||
+          productBySku?.images?.find(Boolean) ||
+          undefined
+
+        return {
+          product: li.title,
+          sku: li.sku ?? '',
+          hsn: '',
+          qty: li.quantity,
+          weight: 0,
+          silverRate: li.price,
+          makingCharge: 0,
+          tax: 0,
+          amount: (li.price ?? 0) * (li.quantity ?? 0),
+          image,
+        }
+      }),
     }
   }
+
 
   const printOrder = (o: SalesOrder) => {
     printDocument(buildOrderPrintDoc(o), mergePrintConfig(printConfig), {

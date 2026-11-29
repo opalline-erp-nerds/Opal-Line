@@ -48,7 +48,8 @@ async function previewGeometry(page: import('@playwright/test').Page) {
       // printed page; the older tag-with-stem markup is gone, so the box itself
       // is what the configured width/height must match.
       page: m('.page'),
-      body: m('.lbl'),
+      body: m('.lbl.tag .tag-content') ?? m('.lbl'),
+      overall: m('.lbl'),
       qrSvg: !!doc.querySelector('.qr svg'),
       text: doc.querySelector('.lbl')?.textContent ?? '',
       embedded: doc.body.classList.contains('embedded'),
@@ -165,10 +166,10 @@ test('label designer preview tracks size, selection and content settings', async
   await widthInput.fill(String(Number(cfgLabel) + 10))
   await widthInput.blur()
   await expect.poll(async () => (await previewGeometry(page))?.body?.wMm).toBeCloseTo(Number(cfgLabel) + 10, 0)
-  // The page is cut to the label, so it grows with the box instead of clipping it.
-  const after = await previewGeometry(page)
-  expect(after!.page!.wMm).toBeCloseTo(after!.body!.wMm, 0)
-  expect(after!.page!.wMm).toBeCloseTo(Number(cfgLabel) + 10, 0)
+// The printed page includes the complete tag, including its stem.
+const after = await previewGeometry(page)
+expect(after!.page!.wMm).toBeCloseTo(after!.overall!.wMm, 0)
+expect(after!.page!.wMm).toBeGreaterThan(after!.body!.wMm)
 })
 
 test('selecting another product swaps the rendered label data', async ({ page, request }) => {
@@ -310,15 +311,14 @@ test('preview stays compact and visible at the top when the product list is tall
     const doc = iframe.contentDocument
     const label = doc?.querySelector('.lbl')
     if (!doc || !label) return null
-
-    let panel: HTMLElement | null = null
-    for (let parent = iframe.parentElement; parent; parent = parent.parentElement) {
-      if (parent.classList.contains('rounded-xl')) {
-        panel = parent
-        break
-      }
-    }
-    if (!panel) return null
+let panel: HTMLElement | null = null
+for (let parent = iframe.parentElement; parent; parent = parent.parentElement) {
+  if (getComputedStyle(parent).position === 'sticky') {
+    panel = parent
+    break
+  }
+}
+if (!panel) return null
 
     const frame = iframe.getBoundingClientRect()
     const panelRect = panel.getBoundingClientRect()

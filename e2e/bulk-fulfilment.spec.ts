@@ -1,24 +1,82 @@
 import { expect, test } from '@playwright/test'
+import { csrfApi } from './fixtures'
 
 test.describe('bulk fulfilment printing and pipeline moves', () => {
-  test('bulk print packing slips renders one document per selected order with thumbnails', async ({ page }) => {
-    test.setTimeout(90_000)
-    // Capture the generated documents: printDocument writes the built HTML
-    // into a window opened via window.open. Stubbing it avoids racing the
-    // auto-print close while still asserting the real markup. Must be
-    // registered BEFORE the goto so the stub is installed at document-start.
+
+test('bulk print packing slips renders one document per selected order with thumbnails', async ({ page, request }) => {
+  test.setTimeout(90_000)
+
+  const client = await csrfApi(request)
+  const stamp = Date.now()
+  const sku = `E2E-BULK-${stamp}`
+  const productName = `E2E Bulk Print Product ${stamp}`
+  const customerPrefix = `E2E Bulk Print ${stamp}`
+
+  let productId = ''
+  const orderIds: string[] = []
+
+  try {
+    const productResponse = await client.post('/api/v1/db/products', {
+      name: productName,
+      sku,
+      category: 'Rings',
+      status: 'active',
+      shopifyStatus: 'not-listed',
+      netWeight: 10,
+      makingCharge: 20,
+      sellingPrice: 1000,
+      silverRate: 92.8,
+      gst: 3,
+      hsn: '71131130',
+      purity: 92.5,
+      stock: 0,
+      image: 'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="1" height="1"%3E%3C/svg%3E',
+      createdAt: new Date().toISOString(),
+    })
+
+    expect(productResponse.status(), `create product fixture: ${await productResponse.text()}`).toBe(201)
+    const product = await productResponse.json() as { id: string }
+    productId = product.id
+
+    for (let i = 1; i <= 2; i++) {
+      const orderResponse = await client.post('/api/v1/db/sales-orders', {
+        shopifyId: `#E2E-BULK-${stamp}-${i}`,
+        customer: `${customerPrefix} ${i}`,
+        value: 1000,
+        payment: 'pending',
+        fulfillment: 'unfulfilled',
+        status: 'unfulfilled',
+        date: new Date().toISOString(),
+        items: 1,
+        tags: 'e2e-bulk-fulfilment',
+        lineItems: [{
+          title: productName,
+          sku,
+          productId,
+          quantity: 1,
+          price: 1000,
+        }],
+      })
+
+      expect(orderResponse.status(), `create order ${i}: ${await orderResponse.text()}`).toBe(201)
+      const order = await orderResponse.json() as { id: string }
+      orderIds.push(order.id)
+    }
+
     await page.addInitScript(() => {
       const realOpen = window.open.bind(window)
-      ;(window as unknown as { open: (url?: string | URL, target?: string, features?: string) => Window | null }).open = ((url?: string | URL, target?: string, features?: string) => {
+      ;(window as unknown as {
+        open: (url?: string | URL, target?: string, features?: string) => Window | null
+      }).open = (() => {
         const fake = {
           closed: false,
           opener: null,
           document: {
             open: () => fake.document,
             write: (html: string) => {
-              ;(window as unknown as { __printedDocs?: string[] }).__printedDocs =
-                (window as unknown as { __printedDocs?: string[] }).__printedDocs ?? []
-              ;(window as unknown as { __printedDocs: string[] }).__printedDocs.push(html)
+              const win = window as unknown as { __printedDocs?: string[] }
+              win.__printedDocs = win.__printedDocs ?? []
+              win.__printedDocs.push(html)
             },
             close: () => {},
           },
@@ -29,62 +87,67 @@ test.describe('bulk fulfilment printing and pipeline moves', () => {
         return fake as unknown as Window
       }) as typeof window.open
       void realOpen
-      void url
-      void target
-      void features
+    })
+
+    page.on('console', (msg) => {
+      if (msg.type() === 'warning' || msg.type() === 'error') {
+        console.log('[BROWSER]', msg.type(), msg.text())
+      }
+    })
+
+    page.on('pageerror', (error) => {
+      console.log('[PAGE ERROR]', error.message)
+      console.log('[PAGE ERROR STACK]', error.stack)
     })
 
     await page.goto('/sales/orders')
     await expect(page.getByRole('heading', { level: 1 }).first()).toBeVisible({ timeout: 20000 })
 
-    // Bulk print needs two orders with items. On a freshly bootstrapped
-    // database (installed desktop app, CI) the table only shows its
-    // empty-state row — skip instead of failing on missing checkboxes.
-    if ((await page.locator('table tbody tr input[type="checkbox"]').count()) < 2) {
-      test.skip(true, 'no sales orders in this database (fresh install)')
-      return
-    }
-
-    // Pick rows whose orders actually have line items (itemless orders are
-    // skipped by the bulk printer).
-    const rows = page
+    const fixtureRows = page
       .locator('table tbody tr')
-      .filter({ hasNot: page.getByText(/0 item/) })
-    await expect(rows.first()).toBeVisible({ timeout: 20000 })
+      .filter({ hasText: customerPrefix })
 
-    await rows.nth(0).locator('input[type="checkbox"]').check()
-    await rows.nth(1).locator('input[type="checkbox"]').check()
+    await expect(fixtureRows).toHaveCount(2, { timeout: 20000 })
+
+    await fixtureRows.nth(0).locator('input[type="checkbox"]').check()
+    await fixtureRows.nth(1).locator('input[type="checkbox"]').check()
+
     await expect(page.getByText('2 selected')).toBeVisible()
+
     await page.getByRole('button', { name: /Print Packing Slips/i }).click()
     await page.waitForTimeout(1500)
 
-    const printed = await page.evaluate(() => (window as unknown as { __printedDocs?: string[] }).__printedDocs ?? [])
-    expect(printed.length, 'one packing slip per selected order with items').toBe(2)
+    const printed = await page.evaluate(
+      () => (window as unknown as { __printedDocs?: string[] }).__printedDocs ?? [],
+    )
+
+    expect(printed.length, 'one packing slip per selected order').toBe(2)
+
     for (const html of printed) {
       expect(html).toContain('PACKING SLIP')
       expect(html).toContain('Deliver To')
       expect(html).toContain('Packed By')
+      expect(html).toContain(sku)
+      expect(html).toContain('<img')
     }
-    // Thumbnails are only possible for the products ON these slips, so the
-    // check is scoped to the SKUs each document actually contains. (Testing
-    // the whole catalogue would fail whenever the two printed orders happen to
-    // hold products without photos.)
-    const imagedSkus = await page.evaluate(async () => {
-      const res = await fetch('/api/v1/db/products?limit=200')
-      if (!res.ok) return [] as string[]
-      const body = await res.json() as { data?: Array<{ sku?: string | null; image?: string | null }> }
-      return (body.data ?? [])
-        .filter((p) => typeof p.image === 'string' && p.image.length > 0 && p.sku)
-        .map((p) => String(p.sku))
-    })
-    const slipsWithImagedItem = printed.filter((html) => imagedSkus.some((sku) => html.includes(sku)))
-    if (slipsWithImagedItem.length > 0) {
-      expect(
-        slipsWithImagedItem.some((html) => html.includes('<img')),
-        'thumbnail img rendered for imaged products',
-      ).toBe(true)
+  } finally {
+    for (const id of orderIds) {
+      try {
+        await client.del(`/api/v1/db/sales-orders/${id}`)
+      } catch {
+        // Best-effort cleanup.
+      }
     }
-  })
+
+    if (productId) {
+      try {
+        await client.del(`/api/v1/db/products/${productId}`)
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  }
+})
 
   test('order pipeline supports checkbox selection and bulk move toolbar', async ({ page }) => {
     test.setTimeout(90_000)
