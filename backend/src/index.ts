@@ -185,6 +185,7 @@ const csrfProtection = (req: express.Request, res: express.Response, next: expre
   if (PUBLIC_AUTH_PATHS.has(req.path)) {
     return next()
   }
+  const token = (req.headers['x-csrf-token'] as string | undefined) || req.body?.csrfToken
   if (!token || !verifyCsrfToken(token)) {
     return res.status(403).json({ error: 'Invalid CSRF token' })
   }
