@@ -241,7 +241,7 @@ test(
       assert.equal(invoicesAfter.length, 1, 'one invoice, never two')
 
       // ── 4. Blank Shopify SKU: immutable variant id still resolves the bucket,
-      //        and a cancellation after the payload was applied still restocks ──
+      //        and a cancellation payload restocks once (replays are no-ops) ──
       mockOrders = [restOrder(variantSku, 2), restOrder('', 3, blankSkuOrderName)]
       const blankImport = await shopify.importShopifyOrders()
       assert.equal(blankImport.errors.length, 0, blankImport.errors.join('; '))
@@ -270,19 +270,39 @@ test(
       const cancelledEvent = await applyShopifyOrderPayload(cancelledPayload, { actor: 'shopify' })
       assert.equal(cancelledEvent.ok, true, cancelledEvent.error ?? '')
       assert.ok(cancelledEvent.changed?.includes('cancelled'), 'the payload applied the cancelled state')
-      const { cancelLocalOrderOnce } = await import('./shopifyOrderActions')
-      const restored = await cancelLocalOrderOnce(blankRow.id)
-      assert.equal(restored.itemsRestored, 3, 'the restock runs even though the payload already marked it cancelled')
+      // The pipeline restores stock BEFORE marking the row cancelled, so the
+      // restock belongs to the payload itself — not to a later manual cancel.
+      const restockMovements = await db
+        .select()
+        .from(schema.stockMovements)
+        .where(and(
+          eq(schema.stockMovements.refId, blankSkuOrderName),
+          eq(schema.stockMovements.refType, 'shopify_order_cancel'),
+          eq(schema.stockMovements.type, 'sale_return_in'),
+        ))
+      assert.equal(restockMovements.length, 1, 'the cancellation payload restocks exactly once')
       const [variantAfterCancel] = await db.select().from(schema.productVariants).where(eq(schema.productVariants.id, variantId))
       assert.equal(variantAfterCancel.stock, 8, 'the same variant bucket is restored')
       const [parentAfterCancel] = await db.select().from(schema.products).where(eq(schema.products.id, productId))
       assert.equal(parentAfterCancel.stock, 12, 'the parent rollup is restored')
       const [otherAfterCancel] = await db.select().from(schema.productVariants).where(eq(schema.productVariants.id, otherVariantId))
       assert.equal(otherAfterCancel.stock, 4, 'the restock returns to the sold variant, not split across variants')
-      const replay = await cancelLocalOrderOnce(blankRow.id)
-      assert.equal(replay.itemsRestored, 0, 'a second cancellation never restocks twice')
-      const [variantAfterReplay] = await db.select().from(schema.productVariants).where(eq(schema.productVariants.id, variantId))
-      assert.equal(variantAfterReplay.stock, 8)
+
+      const { cancelLocalOrderOnce } = await import('./shopifyOrderActions')
+      const duplicate = await cancelLocalOrderOnce(blankRow.id)
+      assert.equal(duplicate.skipped, true, 'a second cancellation is skipped')
+      assert.equal(duplicate.itemsRestored, 0, 'a second cancellation never restocks twice')
+      const restockMovementsAfterDuplicate = await db
+        .select()
+        .from(schema.stockMovements)
+        .where(and(
+          eq(schema.stockMovements.refId, blankSkuOrderName),
+          eq(schema.stockMovements.refType, 'shopify_order_cancel'),
+          eq(schema.stockMovements.type, 'sale_return_in'),
+        ))
+      assert.equal(restockMovementsAfterDuplicate.length, 1, 'the replay adds no movement')
+      const [variantAfterDuplicate] = await db.select().from(schema.productVariants).where(eq(schema.productVariants.id, variantId))
+      assert.equal(variantAfterDuplicate.stock, 8, 'the replay leaves stock untouched')
     } finally {
       globalThis.fetch = originalFetch
       await quashes(db.delete(schema.stockMovements).where(eq(schema.stockMovements.refId, orderName)))

@@ -162,7 +162,16 @@ test(
       await db!.delete(schema.stockMovements).where(inArray(schema.stockMovements.id, movements.map((m) => m.id))).catch(() => undefined)
       await db!.delete(schema.products).where(inArray(schema.products.id, products.map((p) => p.id))).catch(() => undefined)
       await db!.delete(schema.users).where(inArray(schema.users.id, [userId])).catch(() => undefined)
-      server?.close()
+      // On Windows the shared postgres pool must not be torn down while the
+      // HTTP server's handle is still closing: doing so trips UV_HANDLE_CLOSING
+      // in the full-suite run. Close keep-alive sockets first, then wait for
+      // the server's close callback before ending the pool.
+      if (server) {
+        await new Promise<void>((resolve) => {
+          server!.close(() => resolve())
+          server!.closeAllConnections?.()
+        })
+      }
       await getRawClient()?.end({ timeout: 5 })
     }
   },

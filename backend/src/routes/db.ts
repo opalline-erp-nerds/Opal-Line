@@ -3023,7 +3023,7 @@ dbRouter.get('/invoices/:id/return-status', requirePermission('sales', 'view'), 
     const priorRows = await db!.select({ status: s.salesReturns.status, returnItems: s.salesReturns.returnItems, amount: s.salesReturns.amount })
       .from(s.salesReturns)
       .where(eq(s.salesReturns.invoiceId, invoice.id))
-    const returned = aggregateReturnedBySku(priorRows)
+    const returned = aggregateReturnedBySku(priorRows, invItems)
     const lines = summarizeReturnLines(invItems, returned)
     // Amount credited so far = sum of every non-cancelled credit note's payload.
     const totalReturnedAmount = Math.round(priorRows

@@ -96,6 +96,36 @@ export function returnIdentityKey(sku: unknown, variantId?: unknown): string {
   return variant ? `variant:${variant}` : lineKey(sku)
 }
 
+/**
+ * Resolve a request's identity against the lines actually on the document.
+ *
+ * Clients (and older saved payloads) still send a SKU alone, even when that
+ * invoice line is keyed by its immutable variant id. A unique SKU match adopts
+ * that line's variant identity, so SKU-only requests keep working for variant
+ * lines. An explicit variant always wins; a SKU shared by several variants is
+ * ambiguous and must be narrowed by the caller with a variant id.
+ */
+export function resolveReturnIdentity(
+  sku: unknown,
+  variantId: unknown,
+  lines: Array<{ sku?: unknown; variantId?: unknown }>,
+): { key: string; ambiguous: boolean } {
+  const explicit = String(variantId ?? '').trim()
+  if (explicit) return { key: returnIdentityKey('', explicit), ambiguous: false }
+
+  const key = lineKey(sku)
+  if (!key) return { key, ambiguous: false }
+  const matches = lines.filter((line) => lineKey(line.sku) === key)
+  if (matches.length === 0) return { key, ambiguous: false }
+
+  const variants = new Set(
+    matches.map((line) => String(line.variantId ?? '').trim()).filter(Boolean),
+  )
+  if (variants.size === 0) return { key, ambiguous: false }
+  if (variants.size === 1) return { key: returnIdentityKey('', [...variants][0]), ambiguous: false }
+  return { key, ambiguous: true }
+}
+
 /** The invoice header fields needed to turn returned pieces into a credit note. */
 export interface ReturnInvoiceLike {
   subtotal?: unknown
@@ -191,12 +221,18 @@ export function parseStoredReturnItems(raw: unknown): Array<{ sku: string; qty: 
  * persisted returns. Cancelled returns are excluded — they never merged
  * inventory in, so they must not consume returnable quantity either.
  */
-export function aggregateReturnedBySku(rows: Array<StoredReturnLike | null | undefined>): Map<string, number> {
+export function aggregateReturnedBySku(
+  rows: Array<StoredReturnLike | null | undefined>,
+  lines: Array<{ sku?: unknown; variantId?: unknown }> = [],
+): Map<string, number> {
   const returned = new Map<string, number>()
   for (const row of rows) {
     if (!row || RETURN_STATUSES_EXCLUDED.has(String(row.status ?? '').toLowerCase())) continue
     for (const { sku, qty, variantId } of parseStoredReturnItems(row.returnItems)) {
-      const key = returnIdentityKey(sku, variantId)
+      // Legacy rows name only the SKU; resolve it to the variant-keyed line
+      // when there is one, exactly as a fresh request would.
+      const { key, ambiguous } = resolveReturnIdentity(sku, variantId, lines)
+      if (ambiguous) continue
       returned.set(key, (returned.get(key) ?? 0) + qty)
     }
   }
@@ -484,8 +520,11 @@ export function parseReturnRequest(
   // Aggregate duplicate entries for the same line (two rows returning 2 = 4).
   const qtyBySku = new Map<string, number>()
   for (const { sku, qty, variantId } of entries) {
-    const key = returnIdentityKey(sku, variantId)
-    qtyBySku.set(key, (qtyBySku.get(key) ?? 0) + qty)
+    const resolved = resolveReturnIdentity(sku, variantId, lines)
+    if (resolved.ambiguous) {
+      return { error: `SKU "${sku}" matches more than one variant — include variantId` }
+    }
+    qtyBySku.set(resolved.key, (qtyBySku.get(resolved.key) ?? 0) + qty)
   }
 
   const byKey = new Map(lines.map((l) => [returnIdentityKey(l.sku, l.variantId), l]))
@@ -578,7 +617,7 @@ export async function applyInvoiceReturn(
     })
     .from(schema.salesReturns)
     .where(eq(schema.salesReturns.invoiceId, invoice.id as string))
-  const alreadyReturned = aggregateReturnedBySku(priorRows)
+  const alreadyReturned = aggregateReturnedBySku(priorRows, invItems)
   const lines = summarizeReturnLines(invItems, alreadyReturned)
 
   // Idempotency: the same submission (save, retry, second POST of the same

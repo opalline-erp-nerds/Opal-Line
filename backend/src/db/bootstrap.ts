@@ -2413,6 +2413,8 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
     }
     await ensureSupplierUniqueIndexes(sql)
     await ensureShipmentUniqueIndex(sql)
+    // Invoices raised by the pre-hotfix order path omitted payment_status.
+    await backfillNullInvoicePaymentStatus(sql)
     await sql.unsafe(`ALTER TABLE sales_orders ADD COLUMN IF NOT EXISTS customer_shopify_id text`).catch(() => undefined)
     await sql.unsafe(`CREATE INDEX IF NOT EXISTS sales_orders_customer_shopify_id_idx ON sales_orders (customer_shopify_id)`).catch(() => undefined)
     await sql.unsafe(`CREATE INDEX IF NOT EXISTS sales_orders_customer_email_idx ON sales_orders (customer_email)`).catch(() => undefined)
@@ -2549,4 +2551,79 @@ async function ensureShipmentUniqueIndex(sql: postgres.Sql): Promise<void> {
     .catch((err) =>
       logger.warn({ err: (err as Error)?.message }, 'Bootstrap: could not create shipments_order_id_unique_idx'),
     )
+}
+
+/**
+ * Repair invoices written by the order-to-invoice path that omitted
+ * `payment_status`: NULL is not "unknown but settled", it is unpaid. The same
+ * canonical normalizer used on every write decides the stored state (and the
+ * method/id), so a legacy row matches a freshly raised invoice. Only NULL rows
+ * are touched, batches are re-read until none remain, and a failure is logged
+ * and retried on the next boot rather than blocking startup.
+ */
+async function backfillNullInvoicePaymentStatus(sql: postgres.Sql): Promise<void> {
+  const [state] = await sql<{ ready: boolean }[]>`
+    SELECT to_regclass('public.sales_invoices') IS NOT NULL AS ready`
+    .catch(() => [] as { ready: boolean }[])
+  if (!state?.ready) return
+
+  // Dynamic import keeps this bootstrap module out of the invoice write-path
+  // dependency graph; invoicePayment.ts is pure and has no imports of its own.
+  const { normalizeInvoicePayment } = await import('../invoicePayment')
+  let repaired = 0
+  for (;;) {
+    const rows = await sql<{
+      id: string
+      paymentMethod: string | null
+      paymentId: string | null
+      status: string | null
+    }[]>`
+      SELECT id,
+             payment_method AS "paymentMethod",
+             payment_id AS "paymentId",
+             status
+        FROM sales_invoices
+       WHERE payment_status IS NULL
+       LIMIT 500`
+      .catch((err) => {
+        logger.warn({ err: (err as Error)?.message }, 'Bootstrap: could not read invoices with NULL payment_status')
+        return [] as Array<{ id: string; paymentMethod: string | null; paymentId: string | null; status: string | null }>
+      })
+    if (rows.length === 0) break
+
+    let failed = false
+    for (const row of rows) {
+      const normalized = normalizeInvoicePayment({
+        paymentMethod: row.paymentMethod,
+        paymentStatus: null,
+        paymentId: row.paymentId,
+        status: row.status,
+      })
+      const updated = await sql`
+        UPDATE sales_invoices
+           SET payment_status = ${normalized.paymentStatus},
+               payment_method = ${normalized.paymentMethod},
+               payment_id = ${normalized.paymentId},
+               status = coalesce(${normalized.status ?? null}::text, status)
+         WHERE id = ${row.id} AND payment_status IS NULL`
+        .catch((err) => {
+          logger.warn(
+            { err: (err as Error)?.message, invoiceId: row.id },
+            'Bootstrap: invoice payment backfill failed',
+          )
+          return null
+        })
+      if (!updated) {
+        failed = true
+        break
+      }
+      repaired++
+    }
+    // A failed UPDATE leaves the same rows selected forever. Stop this boot
+    // and let the next startup retry instead of spinning.
+    if (failed) break
+  }
+  if (repaired > 0) {
+    logger.info({ invoices: repaired }, 'Bootstrap: backfilled NULL invoice payment statuses')
+  }
 }
