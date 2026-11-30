@@ -624,6 +624,11 @@ dbRouter.post('/products/labels/zpl', requirePermission('inventory', 'view'), as
       showWeight: req.body?.showWeight !== false,
       showQR: req.body?.showQR !== false && req.body?.qr !== 'false',
       showBrand: req.body?.showBrand !== false,
+      // Both the JSON booleans from the label page and the legacy query-style
+      // string values are accepted; an omitted field defaults to shown.
+      showName: req.body?.showName !== false && req.body?.name !== 'false',
+      showSku: req.body?.showSku !== false && req.body?.sku !== 'false',
+      showCategory: req.body?.showCategory !== false && req.body?.category !== 'false',
       ...(brandName ? { brand: brandName } : {}),
     })
     const zpl = renderZpl(products, opts)
@@ -3829,17 +3834,98 @@ dbRouter.get('/orders/:id/events', requirePermission('sales', 'view'), async (re
   }
 })
 
+// A text value that can actually identify a row: null for blank/whitespace so
+// it can never be used as a `customer = ''` join key.
+const nonBlankText = (value: unknown): string | null => {
+  if (value === null || value === undefined) return null
+  const text = String(value).trim()
+  return text === '' ? null : text
+}
+
 // ─── Customer 360: everything about one customer in a single call ───────────
-dbRouter.get('/customers/:name/summary', requirePermission('sales', 'view'), async (req, res) => {
+dbRouter.get('/customers/:id/summary', requirePermission('sales', 'view'), async (req, res) => {
   if (!requireDb(res)) return
   try {
-    const customer = routeParam(req.params.name)
-    const [orders, invoices, dues, pays] = await Promise.all([
-      db!.select().from(s.salesOrders).where(eq(s.salesOrders.customer, customer)).orderBy(desc(s.salesOrders.date)).limit(25),
-      db!.select().from(s.salesInvoices).where(eq(s.salesInvoices.customer, customer)).orderBy(desc(s.salesInvoices.date)).limit(25),
-      db!.select().from(s.salesInvoices).where(sql`${s.salesInvoices.customer} = ${customer} and ${s.salesInvoices.paymentStatus} is distinct from 'paid' and ${s.salesInvoices.status} is distinct from 'cancelled' and ${s.salesInvoices.status} is distinct from 'refunded'`),
-      db!.select().from(s.payments).where(eq(s.payments.customer, customer)).orderBy(desc(s.payments.date)).limit(15),
-    ])
+    const key = routeParam(req.params.id)
+    const keyName = nonBlankText(key)
+    // Stable id first: Shopify-redacted customers can have a blank name, and
+    // two rows can share one. Legacy callers still send a name (bookings and
+    // the order card), so resolve that to the stored row as a fallback — but
+    // never for a blank/whitespace key, which would pick an arbitrary redacted
+    // customer. An unknown key is a real 404.
+    const rows = await db!
+      .select({
+        id: s.customers.id,
+        name: s.customers.name,
+        email: s.customers.email,
+        phone: s.customers.phone,
+        shopifyId: s.customers.shopifyId,
+      })
+      .from(s.customers)
+      .where(keyName ? or(eq(s.customers.id, key), eq(s.customers.name, key)) : eq(s.customers.id, key))
+      .limit(2)
+    const row = rows.find((c) => c.id === key) ?? rows[0]
+    if (!row) return res.status(404).json({ error: 'Customer not found' })
+
+    const customer = String(row.name ?? '')
+    const name = nonBlankText(customer)
+    const shopifyId = nonBlankText(row.shopifyId)
+    const email = nonBlankText(row.email)
+    const phone = nonBlankText(row.phone)
+
+    // A blank name is not an identity: never aggregate unrelated rows that
+    // merely stored `customer = ''` / `'   '`. Use only non-empty stable
+    // identifiers, and skip the query entirely when none exists.
+    const orderMatch: SQL[] = []
+    if (name) orderMatch.push(eq(s.salesOrders.customer, customer))
+    if (shopifyId) orderMatch.push(sql`trim(${s.salesOrders.customerShopifyId}) = ${shopifyId}`)
+    if (email) orderMatch.push(sql`lower(trim(${s.salesOrders.customerEmail})) = lower(${email})`)
+    if (phone) orderMatch.push(sql`trim(${s.salesOrders.customerPhone}) = ${phone}`)
+    const orders = orderMatch.length
+      ? await db!.select().from(s.salesOrders).where(or(...orderMatch)).orderBy(desc(s.salesOrders.date)).limit(25)
+      : []
+
+    const invoiceMatch: SQL[] = []
+    if (name) invoiceMatch.push(eq(s.salesInvoices.customer, customer))
+    if (email) invoiceMatch.push(sql`lower(trim(${s.salesInvoices.customerEmail})) = lower(${email})`)
+    if (phone) invoiceMatch.push(sql`trim(${s.salesInvoices.customerPhone}) = ${phone}`)
+    // Invoices created from a Shopify order or an existing local order carry
+    // the order's display id / invoice number even when the redacted name and
+    // contact fields are empty.
+    const orderShopifyIds = [...new Set(orders.map((o) => nonBlankText(o.shopifyId)).filter((v): v is string => v !== null))]
+    const orderInvoiceNumbers = [...new Set(orders.map((o) => nonBlankText(o.invoice)).filter((v): v is string => v !== null))]
+    if (orderShopifyIds.length) invoiceMatch.push(inArray(s.salesInvoices.shopifyOrder, orderShopifyIds))
+    if (orderInvoiceNumbers.length) invoiceMatch.push(inArray(s.salesInvoices.number, orderInvoiceNumbers))
+
+    const invoiceWhere = invoiceMatch.length ? or(...invoiceMatch) : null
+    const invoices = invoiceWhere
+      ? await db!.select().from(s.salesInvoices).where(invoiceWhere).orderBy(desc(s.salesInvoices.date)).limit(25)
+      : []
+    const dues = invoiceWhere
+      ? await db!.select().from(s.salesInvoices).where(and(
+          invoiceWhere,
+          sql`${s.salesInvoices.paymentStatus} is distinct from 'paid'`,
+          sql`${s.salesInvoices.status} is distinct from 'cancelled'`,
+          sql`${s.salesInvoices.status} is distinct from 'refunded'`,
+        ))
+      : []
+
+    // Payments have no contact columns; for redacted customers they are
+    // reachable only through the invoices (or orders) already proven to belong
+    // to this customer.
+    const invoiceNumbers = [...new Set([
+      ...invoices.map((i) => nonBlankText(i.number)).filter((v): v is string => v !== null),
+      ...orderInvoiceNumbers,
+    ])]
+    const gatewayRefs = [...new Set(invoices.map((i) => nonBlankText(i.paymentId)).filter((v): v is string => v !== null))]
+    const paymentMatch: SQL[] = []
+    if (name) paymentMatch.push(eq(s.payments.customer, customer))
+    if (invoiceNumbers.length) paymentMatch.push(inArray(s.payments.invoice, invoiceNumbers))
+    if (gatewayRefs.length) paymentMatch.push(inArray(s.payments.ref, gatewayRefs))
+    const pays = paymentMatch.length
+      ? await db!.select().from(s.payments).where(or(...paymentMatch)).orderBy(desc(s.payments.date)).limit(15)
+      : []
+
     const lifetimeValue = Math.round(orders.reduce((a, o) => a + Number(o.value ?? 0), 0) * 100) / 100
     // What this customer actually still owes (Phase 5.2): per invoice,
     // grandTotal − collected — a booking advance credited at conversion and

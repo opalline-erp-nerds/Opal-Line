@@ -29,6 +29,13 @@ import type { Customer, Customer360, Invoice, LoyaltyEntry, SalesOrder } from '@
 import { formatCurrency, formatDate, formatNumber } from '@/lib/format'
 import { initials } from '@/lib/utils'
 
+/** Shopify-redacted customers can have a blank name; show a usable label. */
+function customerLabel(name: string | null | undefined, email?: string | null, phone?: string | null): string {
+  const trimmed = String(name ?? '').trim()
+  if (trimmed) return trimmed
+  return String(email ?? '').trim() || String(phone ?? '').trim() || '—'
+}
+
 export default function CustomersPage() {
   const navigate = useNavigate()
   const [customers, setCustomers] = useState<Customer[]>([])
@@ -78,7 +85,7 @@ export default function CustomersPage() {
     }
     let cancelled = false
     // Resolve by id: Shopify-created customers can have a blank name.
-    dbApi.customer360(viewCustomer.name)
+    dbApi.customer360(viewCustomer.id)
       .then((r) => { if (!cancelled) setCustSummary(r) })
       .catch(() => undefined)
     dbApi.loyaltyBalance(viewCustomer.id)
@@ -340,19 +347,22 @@ export default function CustomersPage() {
         accessorKey: 'name',
         header: 'Customer',
         meta: { headerClassName: 'min-w-[200px]' },
-        cell: ({ row }) => (
-          <div className="flex items-center gap-3">
-            <Avatar className="h-8 w-8">
-              <AvatarFallback className="bg-primary-100 text-primary-700">{initials(row.original.name)}</AvatarFallback>
-            </Avatar>
-            <div>
-              <p className="font-medium text-foreground">{row.original.name}</p>
-              <p className="flex items-center gap-1 text-[11px] text-muted-foreground">
-                <Mail className="h-2.5 w-2.5" /> {row.original.email}
-              </p>
+        cell: ({ row }) => {
+          const label = customerLabel(row.original.name, row.original.email, row.original.phone)
+          return (
+            <div className="flex items-center gap-3">
+              <Avatar className="h-8 w-8">
+                <AvatarFallback className="bg-primary-100 text-primary-700">{initials(label)}</AvatarFallback>
+              </Avatar>
+              <div>
+                <p className="font-medium text-foreground">{label}</p>
+                <p className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                  <Mail className="h-2.5 w-2.5" /> {row.original.email}
+                </p>
+              </div>
             </div>
-          </div>
-        ),
+          )
+        },
       },
       {
         accessorKey: 'phone',
@@ -410,7 +420,7 @@ export default function CustomersPage() {
               </Tooltip>
               <Tooltip>
                 <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon-sm" aria-label={`Customer 360 for ${c.name}`} onClick={() => navigate(`/sales/customers/${encodeURIComponent(c.name)}`)}>
+                <Button variant="ghost" size="icon-sm" aria-label={`Customer 360 for ${customerLabel(c.name, c.email, c.phone)}`} onClick={() => navigate(`/sales/customers/${encodeURIComponent(c.id)}`)}>
                   <FileText className="h-3.5 w-3.5" />
                 </Button>
                 </TooltipTrigger>
@@ -559,10 +569,10 @@ export default function CustomersPage() {
         size="md"
         titleAdornment={
           <Avatar className="h-8 w-8">
-            <AvatarFallback className="bg-primary-100 text-primary-700">{initials(viewCustomer?.name ?? '')}</AvatarFallback>
+            <AvatarFallback className="bg-primary-100 text-primary-700">{initials(viewCustomer ? customerLabel(viewCustomer.name, viewCustomer.email, viewCustomer.phone) : '')}</AvatarFallback>
           </Avatar>
         }
-        title={viewCustomer?.name ?? 'Customer'}
+        title={viewCustomer ? customerLabel(viewCustomer.name, viewCustomer.email, viewCustomer.phone) : 'Customer'}
         description="Customer details and activity"
         footer={
           <DialogFooter>

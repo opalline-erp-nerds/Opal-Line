@@ -227,13 +227,15 @@ export function BookingDetailView({
   const invoice = detail?.invoice ?? null
   const payments = detail?.payments ?? []
   const events = detail?.events ?? []
-  // Customer 360 is matched by name, so a booking whose contact was never
-  // enriched still resolves: the order-360 contact wins, the booking's own
-  // stored columns fill the gap while that call is in flight or unavailable.
+  // Customer 360 is keyed by the stable customer id. Older/raw bookings carry
+  // only a name, so they stay readable but are not linked by that ambiguous
+  // value; the order-360 payload supplies the id once it resolves.
   const contact = detail?.contact ?? null
   const email = contact?.email ?? booking.customerEmail ?? null
   const phone = contact?.phone ?? booking.customerPhone ?? null
-  const customerHref = booking.customer ? `/sales/customers/${encodeURIComponent(booking.customer)}` : null
+  const customerLabel = String(booking.customer ?? '').trim() || email || phone || '—'
+  const customerId = String((detail?.customer as { id?: unknown } | null)?.id ?? '').trim()
+  const customerHref = customerId ? `/sales/customers/${encodeURIComponent(customerId)}` : null
 
   // The same money model the form preview and the converted invoice use. A
   // legacy booking without a stored rate previews at the default (3) — the
@@ -277,12 +279,12 @@ export function BookingDetailView({
           <DetailField
             label="Customer"
             value={
-              customerHref && booking.customer ? (
+              customerHref ? (
                 <Link className="hover:underline" to={customerHref} title="Open Customer 360">
-                  {booking.customer}
+                  {customerLabel}
                 </Link>
               ) : (
-                booking.customer || '—'
+                customerLabel
               )
             }
           />
@@ -1512,16 +1514,9 @@ export default function Bookings() {
     {
       accessorKey: 'customer',
       header: 'Customer',
-      // Straight through to Customer 360 — bookings are matched by name, and
-      // that page resolves orders, invoices and payments for any name.
-      cell: ({ row }) =>
-        row.original.customer ? (
-          <Link className="text-sm hover:underline" to={`/sales/customers/${encodeURIComponent(row.original.customer)}`}>
-            {row.original.customer}
-          </Link>
-        ) : (
-          <span className="text-sm">—</span>
-        ),
+      // Rows carry only the customer text, never an id. Keep it readable and
+      // leave Customer 360 navigation to the detail view, which has the id.
+      cell: ({ row }) => <span className="text-sm">{String(row.original.customer ?? '').trim() || '—'}</span>,
     },
     {
       id: 'items',

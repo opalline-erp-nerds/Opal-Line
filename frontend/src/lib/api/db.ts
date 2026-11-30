@@ -600,8 +600,8 @@ export const dbApi = {
         body: JSON.stringify(orderIds ? { orderIds } : {}),
       },
     ),
-  customer360: (name: string) =>
-    request<Customer360>(`/db/customers/${encodeURIComponent(name)}/summary`),
+  customer360: (id: string) =>
+    request<Customer360>(`/db/customers/${encodeURIComponent(id)}/summary`),
   bulkOrderStatus: (ids: string[], status: string) =>
     request<{ updated: number; status: string; invoicesCreated?: number; newInvoices?: string[] }>('/db/sales-orders/bulk-status', {
       method: 'POST',
