@@ -67,7 +67,7 @@ const detail: OrderFullDetail = {
     { id: 'ev-1', event: 'Booking Created', details: '2 item(s), value ₹10,000, advance ₹3,000', actor: 'admin', createdAt: '2026-11-19T09:30:01.000Z' },
     { id: 'ev-2', event: 'Booking Converted', details: 'Converted to invoice INV-2026-00077; advance applied ₹3,000', actor: 'admin', createdAt: '2026-11-25T10:00:00.000Z' },
   ],
-  customer: null,
+  customer: { id: 'cus-priya', name: 'Priya Sharma' },
   contact: { name: 'Priya Sharma', email: 'priya@example.com', phone: '9876543210', address: null, city: null, state: null, pincode: null },
 }
 
@@ -125,12 +125,17 @@ test('a cancelled booking is labelled as cancelled, never as confirmed', () => {
   assert.ok(!html.includes('Confirmed'), 'the stale confirmed badge is gone')
 })
 
-test('the customer links through to Customer 360', () => {
-  const html = renderView(<BookingDetailView booking={booking} detail={null} />)
+test('the customer links through to Customer 360 by stable id', () => {
+  const html = renderView(<BookingDetailView booking={booking} detail={detail} />)
   assert.ok(
-    html.includes('/sales/customers/Priya%20Sharma'),
-    'the customer name is a link to their 360 page (bookings are matched by name)',
+    html.includes('/sales/customers/cus-priya'),
+    'the resolved customer id — not the name — is the link target',
   )
+})
+
+test('a booking without a resolved customer id is not linked by its name', () => {
+  const html = renderView(<BookingDetailView booking={booking} detail={null} />)
+  assert.ok(!html.includes('/sales/customers/'), 'names are ambiguous and must not become links')
 })
 
 test('contact stored on the booking shows before the order-360 call resolves', () => {

@@ -128,8 +128,28 @@ test('bulk print packing slips renders one document per selected order with thum
       expect(html).toContain('Deliver To')
       expect(html).toContain('Packed By')
       expect(html).toContain(sku)
-      expect(html).toContain('<img')
     }
+
+    // Scope imagery to the selected orders' own line-item rows in each
+    // generated slip — a logo/QR image elsewhere in the document, or an
+    // unrelated imaged product in the catalogue, must not satisfy this.
+    const thumbnailsBySlip = await page.evaluate(
+      ({ docs, fixtureSku }) => {
+        const parser = new DOMParser()
+        return docs.map((html) => {
+          const slip = parser.parseFromString(html, 'text/html')
+          const rows = Array.from(slip.querySelectorAll('tr')).filter((tr) =>
+            (tr.textContent ?? '').includes(fixtureSku),
+          )
+          return (
+            rows.length > 0 &&
+            rows.every((tr) => tr.querySelector('img[src^="data:image/svg+xml"]') !== null)
+          )
+        })
+      },
+      { docs: printed, fixtureSku: sku },
+    )
+    expect(thumbnailsBySlip, 'each selected order renders its product thumbnail in its own slip').toEqual([true, true])
   } finally {
     for (const id of orderIds) {
       try {
