@@ -173,6 +173,31 @@ test('variant lines with a blank SKU are still returnable and keyed by variant',
   assert.equal(parsed.items?.[0]?.variantId, 'red')
 })
 
+test('a SKU-only return resolves to its unique variant line, including legacy stored rows', () => {
+  const invoiceLine = { sku: 'RED-1', variantId: 'red', qty: 4, amount: 400 }
+  const lines = summarizeReturnLines([invoiceLine], none)
+  const parsed = parseReturnRequest([{ sku: 'red-1', qty: 2 }], lines)
+  assert.equal(parsed.error, undefined, 'clients that send only a SKU still work on variant lines')
+  assert.equal(parsed.qtyBySku?.get('variant:red'), 2)
+  assert.equal(parsed.items?.[0]?.variantId, 'red')
+
+  const prior = aggregateReturnedBySku(
+    [{ status: 'processed', returnItems: [{ sku: 'RED-1', qty: 1 }] }] as never,
+    [invoiceLine],
+  )
+  assert.equal(prior.get('variant:red'), 1, 'an older credit note naming only the SKU counts against the variant')
+
+  const sharedSku = summarizeReturnLines([
+    { sku: 'SHARED', variantId: 'red', qty: 1, amount: 100 },
+    { sku: 'SHARED', variantId: 'blue', qty: 1, amount: 100 },
+  ], none)
+  assert.match(
+    parseReturnRequest([{ sku: 'SHARED', qty: 1 }], sharedSku).error ?? '',
+    /more than one variant/,
+    'a SKU reused by two variants must be disambiguated',
+  )
+})
+
 // A credit note reverses what the customer actually owes, not just the ex-GST
 // line value. These pins keep the return, the journal and the dues in step.
 const invoice = {

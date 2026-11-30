@@ -1,5 +1,5 @@
 import PDFDocument from 'pdfkit'
-import { and, asc, ne, sql } from 'drizzle-orm'
+import { and, asc, sql } from 'drizzle-orm'
 import { db } from './db/client'
 import * as schema from './db/schema'
 import { logger } from './logger'
@@ -34,7 +34,8 @@ export async function collectDues(): Promise<CustomerDue[]> {
     .from(schema.salesInvoices)
     .where(
       and(
-        ne(schema.salesInvoices.paymentStatus, 'paid'),
+        // A legacy NULL payment status is unpaid, not "neither paid nor unpaid".
+        sql`${schema.salesInvoices.paymentStatus} is distinct from 'paid'`,
         sql`${schema.salesInvoices.status} is distinct from 'cancelled'`,
         sql`${schema.salesInvoices.status} is distinct from 'refunded'`,
       ),
@@ -51,7 +52,8 @@ export async function collectDues(): Promise<CustomerDue[]> {
     .from(schema.salesInvoices)
     .where(
       and(
-        ne(schema.salesInvoices.paymentStatus, 'paid'),
+        // A legacy NULL payment status is unpaid, not "neither paid nor unpaid".
+        sql`${schema.salesInvoices.paymentStatus} is distinct from 'paid'`,
         sql`${schema.salesInvoices.status} is distinct from 'cancelled'`,
         sql`${schema.salesInvoices.status} is distinct from 'refunded'`,
       ),

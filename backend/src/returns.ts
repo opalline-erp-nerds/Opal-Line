@@ -23,7 +23,7 @@ import { randomUUID } from 'node:crypto'
 import { db } from './db/client'
 import * as s from './db/schema'
 import { logger } from './logger'
-import { returnIdentityKey } from './invoiceReturn'
+import { resolveReturnIdentity, returnIdentityKey } from './invoiceReturn'
 
 // ─── Vocabulary ─────────────────────────────────────────────────────────────
 
@@ -209,13 +209,17 @@ export function parseStoredReturnItems(
 }
 
 /** Units already returned per SKU across a set of prior return rows. */
-export function aggregateReturnedBySku(rows: Array<{ status?: unknown; returnItems?: unknown } | null | undefined>): Map<string, number> {
+export function aggregateReturnedBySku(
+  rows: Array<{ status?: unknown; returnItems?: unknown } | null | undefined>,
+  lines: Array<{ sku?: unknown; variantId?: unknown }> = [],
+): Map<string, number> {
   const returned = new Map<string, number>()
   for (const row of rows) {
     if (!row || !isOpenReturnStatus(row.status)) continue
     for (const { sku, qty, variantId } of parseStoredReturnItems(row.returnItems)) {
-      const key = returnIdentityKey(sku, variantId)
-      returned.set(key, (returned.get(key) ?? 0) + qty)
+      const resolved = resolveReturnIdentity(sku, variantId, lines)
+      if (resolved.ambiguous) continue
+      returned.set(resolved.key, (returned.get(resolved.key) ?? 0) + qty)
     }
   }
   return returned
@@ -297,10 +301,14 @@ export function parseReturnRequest(rawItems: unknown, lines: ReturnableLine[]): 
     const it = entry as StoredReturnItemLike
     const sku = String(it.sku ?? '').trim()
     const variantId = String(it.variantId ?? '').trim()
-    const key = returnIdentityKey(sku, variantId)
+    const resolved = resolveReturnIdentity(sku, variantId, lines)
+    const key = resolved.key
     if (!key) continue
     const qty = Math.floor(num(it.qty ?? it.quantity))
     if (qty <= 0) continue
+    if (resolved.ambiguous) {
+      return { error: `SKU "${sku}" matches more than one variant — include variantId` }
+    }
     if (!byKey.has(key)) return { error: `Unknown product on this order: ${sku || variantId}` }
     requested.set(key, (requested.get(key) ?? 0) + qty)
   }
@@ -472,11 +480,9 @@ export async function createSalesReturn(input: CreateReturnInput): Promise<Creat
         order.shopifyId ? eq(s.salesReturns.order, order.shopifyId) : sql`false`,
       ),
     )
-  const returned = aggregateReturnedBySku(priorRows)
-  const lines = summarizeReturnableLines(
-    Array.isArray(order.lineItems) ? (order.lineItems as OrderLineLike[]) : [],
-    returned,
-  )
+  const orderLines = Array.isArray(order.lineItems) ? (order.lineItems as OrderLineLike[]) : []
+  const returned = aggregateReturnedBySku(priorRows, orderLines)
+  const lines = summarizeReturnableLines(orderLines, returned)
   if (lines.length === 0) return { ok: false, status: 400, error: 'This order has no returnable items' }
 
   const parsed = parseReturnRequest(input.items, lines)
@@ -931,10 +937,8 @@ export async function getOrderReturnStatus(orderId: string): Promise<
     .where(
       or(eq(s.salesReturns.orderId, order.id), order.shopifyId ? eq(s.salesReturns.order, order.shopifyId) : sql`false`),
     )
-  const lines = summarizeReturnableLines(
-    Array.isArray(order.lineItems) ? (order.lineItems as OrderLineLike[]) : [],
-    aggregateReturnedBySku(priorRows),
-  )
+  const orderLines = Array.isArray(order.lineItems) ? (order.lineItems as OrderLineLike[]) : []
+  const lines = summarizeReturnableLines(orderLines, aggregateReturnedBySku(priorRows, orderLines))
   return {
     ok: true,
     orderId: order.id,
