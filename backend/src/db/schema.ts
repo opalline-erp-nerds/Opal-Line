@@ -274,6 +274,8 @@ export const salesOrders = pgTable('sales_orders', {
   shippingAddress: jsonb('shipping_address'),
   isBooking: boolean('is_booking'),
   advancePaid: numericNumber('advance_paid'),
+  /** Latest Razorpay payment link issued for this booking's outstanding advance. */
+  paymentLinkId: text('payment_link_id'),
   /**
    * Booking-form fields (also written by other local orders where set).
    * `note` already existed as a column but was never exposed here; the
@@ -417,6 +419,8 @@ export const salesInvoices = pgTable('sales_invoices', {
   paymentMethod: text('payment_method'),
   paymentStatus: text('payment_status'),
   paymentId: text('payment_id'),
+  /** Latest Razorpay payment link issued for this invoice's outstanding dues. */
+  paymentLinkId: text('payment_link_id'),
   status: text('status'),
   date: ts('date'),
   dueDate: ts('due_date'),
@@ -1058,12 +1062,18 @@ export const payments = pgTable('payments', {
   status: text('status'),
   date: ts('date'),
   reconciled: boolean('reconciled'),
+  /** Razorpay `pay_…` settlement id — the strict gateway idempotency key. */
+  gatewayPaymentId: text('gateway_payment_id'),
+  /** Razorpay `pl_…` / `plink_…` link that produced this row. */
+  paymentLinkId: text('payment_link_id'),
 }, (table) => ({
   refIdx: index('payments_ref_idx').on(table.ref),
   invoiceIdx: index('payments_invoice_idx').on(table.invoice),
   customerIdx: index('payments_customer_idx').on(table.customer),
   dateIdx: index('payments_date_idx').on(table.date),
   reconciledIdx: index('payments_reconciled_idx').on(table.reconciled),
+  gatewayPaymentIdx: uniqueIndex('payments_gateway_payment_id_unique').on(table.gatewayPaymentId).where(sql`${table.gatewayPaymentId} is not null`),
+  paymentLinkIdx: index('payments_payment_link_id_idx').on(table.paymentLinkId).where(sql`${table.paymentLinkId} is not null`),
 }))
 
 export const auditLogs = pgTable('audit_logs', {
@@ -1258,6 +1268,8 @@ export const settings = pgTable('settings', {
   autoUpdateMcx: boolean('auto_update_mcx'),
   requireRateApproval: boolean('require_rate_approval'),
   autoReconcileRazorpay: boolean('auto_reconcile_razorpay'),
+  /** Encrypted Razorpay webhook signing secret (never returned in plaintext). */
+  razorpayWebhookSecretEncrypted: text('razorpay_webhook_secret_encrypted'),
   notificationSettings: jsonb('notification_settings'),
   paymentReminders: boolean('payment_reminders'),
   lowStockAlerts: boolean('low_stock_alerts'),

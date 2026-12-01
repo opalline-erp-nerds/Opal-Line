@@ -36,7 +36,8 @@ import { logger } from './logger'
 import { CONSTANTS } from './constants'
 import { applyTrustProxy } from './proxyTrust'
 import { PgRateLimitStore, pruneExpiredRateLimits } from './pgRateLimitStore'
-import { captureWebhookRawBody, verifyShopifyWebhook, rejectReplayedWebhook, releaseWebhookId } from './webhooks'
+import { captureWebhookRawBody, verifyShopifyWebhook, verifyRazorpayWebhook, rejectReplayedWebhook, releaseWebhookId } from './webhooks'
+import { handleRazorpayWebhook } from './razorpayReconciliation'
 import { recountCustomerStats } from './customerStats'
 import { startAutoBackup, startDailySummary } from './autoBackup'
 import { startOrderEmailIngest, stopOrderEmailIngest, pollOrderMailbox, isEmailIngestConfigured } from './orderEmailIngest'
@@ -175,6 +176,7 @@ const PUBLIC_AUTH_PATHS = new Set([
   '/api/v1/auth/resend-verification',
   '/api/v1/webhooks/shopify',
   '/api/v1/shopify/flow-webhook',
+  '/api/v1/webhooks/razorpay',
 ])
 
 const csrfProtection = (req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -440,6 +442,22 @@ app.post('/api/v1/webhooks/shopify', verifyShopifyWebhook, rejectReplayedWebhook
       { topic, webhookId, err: { message: err instanceof Error ? err.message : 'Unknown error' } },
       'Webhook processing failed',
     )
+  }
+})
+
+// Signed Razorpay webhook. Registered in the public webhook region (before
+// requireAuth) and CSRF-exempt, but the signature middleware above is the
+// gate: an unsigned delivery never reaches the reconciliation helper.
+app.post('/api/v1/webhooks/razorpay', verifyRazorpayWebhook, async (req, res) => {
+  const event = String((req.body as { event?: unknown } | null)?.event ?? '')
+  try {
+    const result = await handleRazorpayWebhook(req.body as never, req.userId ?? null)
+    logger.info(result, 'Razorpay webhook processed')
+    res.json(result)
+  } catch (err) {
+    // Answer non-2xx so Razorpay retries a delivery whose money write failed.
+    logger.error({ event, err: { message: err instanceof Error ? err.message : 'Unknown error' } }, 'Razorpay webhook failed')
+    res.status(500).json({ ok: false, error: 'Failed to reconcile Razorpay payment' })
   }
 })
 

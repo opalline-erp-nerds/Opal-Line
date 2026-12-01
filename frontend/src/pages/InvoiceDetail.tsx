@@ -8,10 +8,13 @@ import {
   Download,
   ExternalLink,
   FileText,
+  Link2,
+  Loader2,
   Mail,
   MessageCircle,
   Pencil,
   Printer,
+  RefreshCw,
   ShieldCheck,
   ShoppingBag,
   Trash2,
@@ -44,6 +47,27 @@ import {
 
 /** Every rupee on this screen uses the same two-decimal convention as print. */
 const rupees = (value: number | null | undefined) => formatCurrency(value, { decimals: true })
+
+/** Only a real unsettled state may offer a new check/create action. */
+function isUnsettledInvoice(invoice: Invoice): boolean {
+  const state = invoicePaymentState(invoice)
+  return state === 'pending' || state === 'partial' || state === 'failed'
+}
+
+/** Mirror the backend dues rule: settled credits reduce the linked invoice. */
+function invoiceDue(invoice: Invoice, payments: Array<{ invoice?: string | null; amount?: number | null; status?: string | null; gateway?: string | null }>): number {
+  const collected = payments
+    .filter((p) => p.invoice === invoice.number)
+    .reduce((sum, p) => {
+      const amount = Number(p.amount ?? 0)
+      const status = String(p.status ?? '').toLowerCase()
+      const gateway = String(p.gateway ?? '').toLowerCase()
+      return (amount > 0 && ['success', 'settled', 'paid'].includes(status)) || (amount < 0 && gateway === 'return')
+        ? sum + amount
+        : sum
+    }, 0)
+  return Math.max(0, Math.round((Number(invoice.grandTotal ?? 0) - collected + Number.EPSILON) * 100) / 100)
+}
 
 /**
  * Header badge: the real stored payment state, never a hard-coded PAID.
@@ -235,6 +259,7 @@ export default function InvoiceDetailPage() {
   const [loading, setLoading] = useState(true)
   const [refunding, setRefunding] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [paymentBusy, setPaymentBusy] = useState<'create' | 'sync' | null>(null)
   const [waSending, setWaSending] = useState(false)
   const [emailSending, setEmailSending] = useState(false)
   // Auto UPI QR for printables (from Settings UPI ID); null = hidden.
@@ -286,6 +311,55 @@ export default function InvoiceDetailPage() {
     })
     return () => { cancelled = true }
   }, [id])
+
+  const reloadInvoice = async () => {
+    if (!id) return
+    const fresh = await dbApi.getInvoiceById(id)
+    // Reload from the server: a sync may have changed paymentStatus, paymentId
+    // and the document status in one transaction.
+    if (fresh) setInvoice(fresh)
+  }
+
+  const createPaymentLink = async () => {
+    if (!invoice || !isUnsettledInvoice(invoice)) return
+    setPaymentBusy('create')
+    try {
+      const payments = await dbApi.getPayments()
+      const amount = invoiceDue(invoice, payments)
+      if (amount <= 0) {
+        toast.info('No outstanding balance remains on this invoice')
+        await reloadInvoice()
+        return
+      }
+      const link = await dbApi.createPaymentLink(invoice.customer, amount, invoice.number)
+      window.open(link.url, '_blank', 'noopener')
+      toast.success('Payment link created — check its status after payment')
+      await reloadInvoice()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Payment link failed')
+    } finally {
+      setPaymentBusy(null)
+    }
+  }
+
+  const syncPaymentLink = async () => {
+    if (!invoice?.paymentLinkId) return
+    setPaymentBusy('sync')
+    try {
+      const result = await dbApi.syncPaymentLink(invoice.paymentLinkId)
+      if (result.paid) {
+        const recorded = result.reconciled.some((item) => item.ok && !item.duplicate)
+        toast.success(recorded ? 'Payment captured — invoice updated' : 'Payment was already recorded')
+      } else {
+        toast.info(`Payment is still ${result.status || 'unpaid'}`)
+      }
+      await reloadInvoice()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not check payment status')
+    } finally {
+      setPaymentBusy(null)
+    }
+  }
 
   // Fetch the UPI QR once the invoice total is known; silently absent when
   // no UPI ID is configured in Settings.
@@ -456,6 +530,16 @@ export default function InvoiceDetailPage() {
             <PrintTemplatePicker docType="invoice" onSelect={(config) => printInvoice(config)} />
             <Button variant="outline" size="sm" onClick={() => printInvoice()}><Printer className="h-3.5 w-3.5" /> Print</Button>
             <Button variant="outline" size="sm" onClick={() => printInvoice({ mode: 'pdf' })}><Download className="h-3.5 w-3.5" /> Save as PDF</Button>
+            {isUnsettledInvoice(invoice) && !invoice.paymentLinkId ? (
+              <Button variant="outline" size="sm" onClick={() => void createPaymentLink()} disabled={paymentBusy !== null}>
+                {paymentBusy === 'create' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Link2 className="h-3.5 w-3.5" />} Payment Link
+              </Button>
+            ) : null}
+            {isUnsettledInvoice(invoice) && invoice.paymentLinkId ? (
+              <Button variant="outline" size="sm" onClick={() => void syncPaymentLink()} disabled={paymentBusy !== null} title="Check the live Razorpay payment status">
+                {paymentBusy === 'sync' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />} Sync Payment
+              </Button>
+            ) : null}
             <Button variant="outline" size="sm" onClick={emailInvoice} disabled={emailSending}><Mail className="h-3.5 w-3.5" /> {emailSending ? 'Sending…' : 'Email'}</Button>
             {invoice.customerPhone ? (
               <Button variant="outline" size="sm" onClick={sendWhatsAppInvoice} disabled={waSending}><MessageCircle className="h-3.5 w-3.5" /> {waSending ? 'Sending…' : 'Send WhatsApp'}</Button>
