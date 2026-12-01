@@ -113,6 +113,63 @@ export function todayIST(): string {
   return istDateKey(new Date())
 }
 
+/**
+ * Inclusive first and last IST calendar day of a `YYYY-MM` month key.
+ *
+ * The last day is computed (April → 30, February → 28/29) instead of assumed
+ * to be the 31st: `2026-11-31` is not a real date, and Postgres rejects it,
+ * which used to turn the Bank Accounts month summary into a 500.
+ */
+export function istMonthBounds(key: string): { dateFrom: string; dateTo: string } | null {
+  const match = /^(\d{4})-(\d{2})$/.exec(String(key ?? '').trim())
+  if (!match) return null
+  const year = Number(match[1])
+  const month = Number(match[2])
+  if (month < 1 || month > 12) return null
+  // Day 0 of the next month is the last day of this one.
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate()
+  const prefix = `${match[1]}-${match[2]}`
+  return {
+    dateFrom: `${prefix}-01`,
+    dateTo: `${prefix}-${String(lastDay).padStart(2, '0')}`,
+  }
+}
+
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000
+
+export function nowLocal(): string {
+  return new Date(Date.now() + IST_OFFSET_MS).toISOString().replace('Z', '+05:30')
+}
+
+export function monthKeyIST(value: Date | string | null | undefined): string {
+  if (value == null || String(value).trim() === '') return ''
+  const d = toDate(value)
+  if (!d) return ''
+  return new Date(d.getTime() + IST_OFFSET_MS).toISOString().slice(0, 7)
+}
+
+export function monthLabel(key: string): string {
+  const match = /^(\d{4})-(\d{2})$/.exec(String(key))
+  if (!match) return key
+  const year = Number(match[1])
+  const month = Number(match[2])
+  if (!Number.isFinite(year) || month < 1 || month > 12) return key
+  return new Date(Date.UTC(year, month - 1, 1)).toLocaleDateString('en-IN', {
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  })
+}
+
+export function ageInDays(value: string | null | undefined): number {
+  const day = istDateKey(value)
+  if (!day) return 0
+  const start = Date.parse(`${day}T00:00:00Z`)
+  const end = Date.parse(`${todayIST()}T00:00:00Z`)
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return 0
+  return Math.max(0, Math.round((end - start) / 86_400_000))
+}
+
 const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
 
 /** Chart axis/tooltip label for a saved rate timestamp or IST calendar day. */

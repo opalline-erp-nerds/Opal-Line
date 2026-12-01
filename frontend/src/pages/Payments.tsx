@@ -1,7 +1,7 @@
 import { confirmDialog, toast } from '@/components/ui/confirm'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ColumnDef } from '@/lib/table'
-import { Banknote, CheckCircle2, HandCoins, Loader2, Plus, RefreshCcw, RotateCcw, Trash2, Wallet } from 'lucide-react'
+import { AlertCircle, Banknote, CheckCircle2, HandCoins, Loader2, Plus, RefreshCcw, RotateCcw, Trash2, Wallet } from 'lucide-react'
 import { PageHeader } from '@/components/ui/page-header'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -10,19 +10,28 @@ import { Label } from '@/components/ui/label'
 import { Select, type SelectOption } from '@/components/ui/select'
 import { Badge } from '@/components/ui/badge'
 import { DataTable } from '@/components/ui/data-table'
+import { useAuth } from '@/auth/auth-context'
 import { dbApi } from '@/lib/api'
 import type { Payment } from '@/types'
-import { formatCurrency, formatDateTime } from '@/lib/format'
+import { formatCurrency, formatDateTime, nowLocal } from '@/lib/format'
 import { Search } from 'lucide-react'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { DialogFooter } from '@/components/ui/dialog'
 import { AppDialog } from '@/components/ui/app-dialog'
 
 const statusBadge: Record<Payment['status'], { label: string; variant: 'success' | 'warning' | 'danger' | 'muted' }> = {
+  success: { label: 'Success', variant: 'success' },
   settled: { label: 'Settled', variant: 'success' },
   pending: { label: 'Pending', variant: 'warning' },
   failed: { label: 'Failed', variant: 'danger' },
   refunded: { label: 'Refunded', variant: 'muted' },
+}
+
+const settledStatuses = new Set<Payment['status']>(['success', 'settled'])
+const isSettled = (payment: Payment) => settledStatuses.has(payment.status) && Number(payment.amount) > 0
+const amountOf = (payment: Payment) => {
+  const amount = Number(payment.amount)
+  return Number.isFinite(amount) ? amount : 0
 }
 
 const paymentMethods: SelectOption[] = [
@@ -40,7 +49,8 @@ const gateways: SelectOption[] = [
   { label: 'Manual', value: 'Manual' },
 ]
 const statusOptions: SelectOption[] = [
-  { label: 'Settled', value: 'settled' },
+  { label: 'Settled / Success', value: 'settled' },
+  { label: 'Success', value: 'success' },
   { label: 'Pending', value: 'pending' },
   { label: 'Failed', value: 'failed' },
   { label: 'Refunded', value: 'refunded' },
@@ -51,8 +61,13 @@ const reconciliationOptions: SelectOption[] = [
 ]
 
 export default function PaymentsPage() {
+  const { hasPermission } = useAuth()
+  const canCreate = hasPermission('accounts', 'create')
+  const canEdit = hasPermission('accounts', 'edit')
+  const canDelete = hasPermission('accounts', 'delete')
   const [payments, setPayments] = useState<Payment[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
   const [reconciledOnly, setReconciledOnly] = useState(false)
@@ -60,7 +75,6 @@ export default function PaymentsPage() {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [form, setForm] = useState({
-    // Blank default: openDialog() stamps a PAY-<timestamp> ref when it opens.
     ref: '',
     invoice: '',
     customer: '',
@@ -69,15 +83,20 @@ export default function PaymentsPage() {
     gateway: 'Manual',
     status: 'settled',
   })
-  // Snapshot of the form as it opened, for the unsaved-changes close guard.
   const [baseline, setBaseline] = useState('')
+  const formInFlight = useRef(false)
+  const actionInFlight = useRef(false)
 
-  const load = useCallback(() => {
+  const load = useCallback(async () => {
     setLoading(true)
-    dbApi.getPayments().then((d) => {
-      setPayments(d)
+    setLoadError('')
+    try {
+      setPayments(await dbApi.getPayments())
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Could not load payments')
+    } finally {
       setLoading(false)
-    }).catch(() => setLoading(false))
+    }
   }, [])
 
   useEffect(() => {
@@ -86,46 +105,56 @@ export default function PaymentsPage() {
   }, [load])
 
   const setReconciled = useCallback(async (payment: Payment, reconciled: boolean) => {
+    if (actionInFlight.current) return
+    actionInFlight.current = true
     try {
       await dbApi.update('payments', payment.id, { reconciled })
-      load()
+      await load()
     } catch {
       toast.error('Failed to update reconciliation status')
+    } finally {
+      actionInFlight.current = false
     }
   }, [load])
 
   const handleRefund = useCallback(async (payment: Payment) => {
+    if (actionInFlight.current) return
     if (!(await confirmDialog({ title: `Create refund for payment ${payment.ref}?`, confirmLabel: 'Refund' }))) return
+    actionInFlight.current = true
     try {
       await dbApi.create('payments', {
         ref: `REF-${payment.ref}`,
         invoice: payment.invoice,
         customer: payment.customer,
-        amount: -payment.amount,
+        amount: -amountOf(payment),
         method: payment.method,
         gateway: payment.gateway,
         status: 'refunded',
-        date: new Date().toISOString(),
+        date: nowLocal(),
         reconciled: false,
       })
-      load()
+      await load()
     } catch {
       toast.error('Failed to create refund')
+    } finally {
+      actionInFlight.current = false
     }
   }, [load])
 
   const handleDelete = useCallback(async (id: string) => {
+    if (actionInFlight.current) return
     if (!(await confirmDialog({ title: 'Delete this payment record?', danger: true, confirmLabel: 'Delete' }))) return
     const snapshot = payments.find((p) => p.id === id)
+    actionInFlight.current = true
     try {
       await dbApi.remove('payments', id)
-      load()
+      await load()
       if (snapshot) {
         toast.undoable('Payment record deleted', async () => {
           try {
             const { id: _omit, ...rest } = snapshot
             await dbApi.create('payments', rest)
-            load()
+            await load()
             toast.success('Delete undone — payment restored')
           } catch {
             toast.error('Could not restore payment')
@@ -134,6 +163,8 @@ export default function PaymentsPage() {
       }
     } catch {
       toast.error('Failed to delete payment')
+    } finally {
+      actionInFlight.current = false
     }
   }, [payments, load])
 
@@ -146,10 +177,12 @@ export default function PaymentsPage() {
   }
 
   const submit = async () => {
-    if (!form.customer.trim() || !form.amount) {
-      setError('Customer and amount are required')
+    if (formInFlight.current) return
+    if (!form.customer.trim() || !Number.isFinite(Number(form.amount)) || Number(form.amount) <= 0) {
+      setError('Customer and a positive amount are required')
       return
     }
+    formInFlight.current = true
     setSaving(true)
     setError('')
     try {
@@ -161,14 +194,15 @@ export default function PaymentsPage() {
         method: form.method,
         gateway: form.gateway,
         status: form.status,
-        date: new Date().toISOString(),
+        date: nowLocal(),
         reconciled: false,
       })
       setDialogOpen(false)
-      load()
+      await load()
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to add payment')
     } finally {
+      formInFlight.current = false
       setSaving(false)
     }
   }
@@ -177,15 +211,15 @@ export default function PaymentsPage() {
     const q = query.trim().toLowerCase()
     return payments.filter((p) => {
       const matchQ = !q || (p.ref ?? '').toLowerCase().includes(q) || (p.invoice ?? '').toLowerCase().includes(q) || p.customer.toLowerCase().includes(q)
-      const matchStatus = !statusFilter || p.status === statusFilter
+      const matchStatus = !statusFilter || (statusFilter === 'settled' ? isSettled(p) : p.status === statusFilter)
       const matchReconciled = !reconciledOnly || p.reconciled === true
       return matchQ && matchStatus && matchReconciled
     })
   }, [payments, query, statusFilter, reconciledOnly])
 
-  const settledAmount = payments.filter((p) => p.status === 'settled').reduce((a, p) => a + p.amount, 0)
-  const pendingAmount = payments.filter((p) => p.status === 'pending').reduce((a, p) => a + p.amount, 0)
-  const refundedAmount = payments.filter((p) => p.status === 'refunded').reduce((a, p) => a + p.amount, 0)
+  const settledAmount = payments.filter(isSettled).reduce((total, p) => total + amountOf(p), 0)
+  const pendingAmount = payments.filter((p) => p.status === 'pending' && amountOf(p) > 0).reduce((total, p) => total + amountOf(p), 0)
+  const refundedAmount = payments.filter((p) => p.status === 'refunded' || amountOf(p) < 0).reduce((total, p) => total + Math.abs(amountOf(p)), 0)
   const reconciledCount = payments.filter((p) => p.reconciled).length
 
   const columns = useMemo<ColumnDef<Payment>[]>(
@@ -259,41 +293,47 @@ export default function PaymentsPage() {
         meta: { align: 'right' as const, headerClassName: 'w-10' },
         cell: ({ row }) => (
           <div className="flex items-center justify-end gap-0.5">
-            <TooltipProvider delayDuration={200}>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button variant="ghost" size="icon-sm" onClick={() => setReconciled(row.original, !row.original.reconciled)}>
-                    {row.original.reconciled
-                      ? <RotateCcw className="h-3.5 w-3.5 text-muted-foreground" />
-                      : <CheckCircle2 className="h-3.5 w-3.5 text-success-600" />}
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>{row.original.reconciled ? 'Unreconcile' : 'Mark Reconciled'}</TooltipContent>
-              </Tooltip>
-              {row.original.status !== 'refunded' && row.original.amount > 0 && (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button variant="ghost" size="icon-sm" onClick={() => handleRefund(row.original)}>
-                      <RefreshCcw className="h-3.5 w-3.5 text-warning-600" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>Create Refund</TooltipContent>
-                </Tooltip>
-              )}
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button variant="ghost" size="icon-sm" onClick={() => handleDelete(row.original.id)}>
-                    <Trash2 className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>Delete payment</TooltipContent>
-              </Tooltip>
-            </TooltipProvider>
+            {(canEdit || canCreate || canDelete) && (
+              <TooltipProvider delayDuration={200}>
+                {canEdit && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button variant="ghost" size="icon-sm" onClick={() => setReconciled(row.original, !row.original.reconciled)}>
+                        {row.original.reconciled
+                          ? <RotateCcw className="h-3.5 w-3.5 text-muted-foreground" />
+                          : <CheckCircle2 className="h-3.5 w-3.5 text-success-600" />}
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>{row.original.reconciled ? 'Unreconcile' : 'Mark Reconciled'}</TooltipContent>
+                  </Tooltip>
+                )}
+                {canCreate && row.original.status !== 'refunded' && amountOf(row.original) > 0 && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button variant="ghost" size="icon-sm" onClick={() => handleRefund(row.original)}>
+                        <RefreshCcw className="h-3.5 w-3.5 text-warning-600" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>Create Refund</TooltipContent>
+                  </Tooltip>
+                )}
+                {canDelete && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button variant="ghost" size="icon-sm" onClick={() => handleDelete(row.original.id)}>
+                        <Trash2 className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>Delete payment</TooltipContent>
+                  </Tooltip>
+                )}
+              </TooltipProvider>
+            )}
           </div>
         ),
       },
     ],
-    [setReconciled, handleRefund, handleDelete]
+    [setReconciled, handleRefund, handleDelete, canCreate, canEdit, canDelete]
   )
 
   return (
@@ -301,12 +341,19 @@ export default function PaymentsPage() {
       <PageHeader
         title="Payments"
         subtitle="Razorpay and gateway payments received against sales invoices, tracked for reconciliation."
-        actions={
+        actions={canCreate ? (
           <Button size="sm" onClick={openDialog}>
             <Plus className="h-4 w-4" /> Add Payment
           </Button>
-        }
+        ) : null}
       />
+
+      {loadError ? (
+        <Card className="flex flex-wrap items-center gap-3 border-red-300 bg-red-50/60 p-3 text-sm text-red-700 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300">
+          <AlertCircle className="h-4 w-4" /> <span className="flex-1">{loadError}</span>
+          <Button variant="outline" size="sm" onClick={load} disabled={loading}>Retry</Button>
+        </Card>
+      ) : null}
 
       <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-3 lg:grid-cols-5">
         <Card>
@@ -356,6 +403,8 @@ export default function PaymentsPage() {
 
           {loading ? (
             <div className="flex h-60 items-center justify-center text-muted-foreground">Loading payments...</div>
+          ) : loadError ? (
+            <div className="py-12 text-center text-muted-foreground">Payments could not be loaded.</div>
           ) : filtered.length === 0 ? (
             <div className="text-center py-12 text-muted-foreground">No payments found</div>
           ) : (

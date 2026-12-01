@@ -270,9 +270,12 @@ test(
       const cancelledEvent = await applyShopifyOrderPayload(cancelledPayload, { actor: 'shopify' })
       assert.equal(cancelledEvent.ok, true, cancelledEvent.error ?? '')
       assert.ok(cancelledEvent.changed?.includes('cancelled'), 'the payload applied the cancelled state')
+      // Applying a cancellation payload restocks BEFORE it marks the row
+      // cancelled, so the stock is already back at this point. The explicit
+      // ERP cancel is idempotent: it must not restore the same units twice.
       const { cancelLocalOrderOnce } = await import('./shopifyOrderActions')
       const restored = await cancelLocalOrderOnce(blankRow.id)
-      assert.equal(restored.itemsRestored, 3, 'the restock runs even though the payload already marked it cancelled')
+      assert.equal(restored.itemsRestored, 0, 'the payload cancellation already restocked exactly once')
       const [variantAfterCancel] = await db.select().from(schema.productVariants).where(eq(schema.productVariants.id, variantId))
       assert.equal(variantAfterCancel.stock, 8, 'the same variant bucket is restored')
       const [parentAfterCancel] = await db.select().from(schema.products).where(eq(schema.products.id, productId))

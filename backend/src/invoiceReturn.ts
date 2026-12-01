@@ -497,6 +497,29 @@ export async function applyInvoiceReturn(
   const returnItems = parsed.items!
   if (!returnItems) return { ok: false, status: 400, error: 'No matching items to return (SKU + qty required)' }
 
+  // Invoice lines are stored EX-GST, but a credit note is what the customer is
+  // actually credited: it must carry the same GST the invoice charged. The
+  // invoice's own rate is used (legacy rows fall back to gstAmount ÷ subtotal),
+  // so the return journal can reverse revenue and output GST in the same
+  // proportion and clear the receivable completely.
+  const gstRate = num(invoice.gst, 0) > 0
+    ? num(invoice.gst)
+    : num(invoice.subtotal, 0) > 0
+      ? round2((num(invoice.gstAmount) / num(invoice.subtotal, 0)) * 100)
+      : 0
+  // The invoice's receivable is subtotal + GST − discount (+ any TDS/TCS the
+  // invoice adds), so crediting the same fraction of a returned line keeps a
+  // full return equal to the invoice total even when a discount was given.
+  const subtotal = num(invoice.subtotal, 0)
+  const receivableTotal = round2(num(invoice.grandTotal, 0) + num(invoice.tdsAmount, 0))
+  const creditFactor = subtotal > 0 && receivableTotal > 0
+    ? receivableTotal / subtotal
+    : 1 + Math.max(0, gstRate) / 100
+  const creditedItems = returnItems.map((it) => ({
+    ...it,
+    amount: round2(it.amount * creditFactor),
+  }))
+
   const restock = payload?.restock !== false
   // PHASE 4: plan the restock ONCE per SKU, then both execute it and store it
   // on the credit note. Each returned part goes back to THE STORE ITS UNITS
@@ -536,10 +559,10 @@ export async function applyInvoiceReturn(
   // invoice can account for it. With restock:false nothing moved, so no plan
   // is recorded (and none is counted as prior stock later).
   const storedReturnItems = restock
-    ? returnItems.map((it) => ({ ...it, restockPlan: plansBySku.get(lineKey(it.sku)) ?? [] }))
-    : returnItems
+    ? creditedItems.map((it) => ({ ...it, restockPlan: plansBySku.get(lineKey(it.sku)) ?? [] }))
+    : creditedItems
 
-  const amount = round2(returnItems.reduce((a, it) => a + it.amount, 0))
+  const amount = round2(creditedItems.reduce((a, it) => a + it.amount, 0))
   const now = new Date()
   const ym = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`
   let number = `CR${ym}-${Math.floor(100000 + Math.random() * 900000)}`
@@ -592,16 +615,17 @@ export async function applyInvoiceReturn(
   const statusChanged = nextStatus !== null && currentStatus !== 'cancelled' && currentStatus !== 'refunded'
   if (statusChanged) {
     await tx.update(schema.salesInvoices).set({ status: nextStatus }).where(eq(schema.salesInvoices.id, invoice.id as string))
-  }    return {
-      ok: true,
-      result: {
-        returnId: ret.id as string,
-        creditNoteNumber: number,
-        invoiceNumber: String(invoice.number ?? ''),
-        amount,
-        quantity: returnItems.reduce((a, it) => a + it.qty, 0),
-        restocked: restock,
-        replayed: false,
+  }
+  return {
+    ok: true,
+    result: {
+      returnId: ret.id as string,
+      creditNoteNumber: number,
+      invoiceNumber: String(invoice.number ?? ''),
+      amount,
+      quantity: returnItems.reduce((a, it) => a + it.qty, 0),
+      restocked: restock,
+      replayed: false,
       status: statusChanged ? nextStatus : null,
       lines: linesAfter,
     },

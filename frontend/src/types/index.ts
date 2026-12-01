@@ -428,6 +428,7 @@ export interface FinancialAgingBand {
 export interface FinancialReceivable {
   paid: number
   outstanding: number
+  credited?: number
   invoicedTotal: number
   invoiceCount: number
   aging: FinancialAgingBand[]
@@ -1869,8 +1870,8 @@ export interface Payment {
   customer: string
   amount: number
   method: string
-  gateway: 'Razorpay' | 'COD' | 'Bank Transfer' | 'UPI'
-  status: 'settled' | 'pending' | 'failed' | 'refunded'
+  gateway: 'Razorpay' | 'COD' | 'Bank Transfer' | 'UPI' | 'Manual'
+  status: 'success' | 'settled' | 'pending' | 'failed' | 'refunded'
   date: string
   reconciled: boolean
 }

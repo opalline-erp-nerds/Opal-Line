@@ -17,6 +17,18 @@ import {
   resolveUnitCost,
   returnCogs,
 } from '../profitAnalytics'
+import {
+  CANCELLED_ORDER_INVOICE,
+  INVOICE_TOTAL_SQL,
+  creditedByInvoice,
+  invoiceCollected,
+  invoiceCredit,
+  NOT_FOREIGN_SHOPIFY,
+  NOT_VOIDED,
+  OPEN_INVOICE_WHERE,
+  RETURNED_ON_INVOICE_SQL,
+  UNPAID_INVOICE,
+} from '../outstanding'
 
 export const dashboardRouter = Router()
 
@@ -53,90 +65,12 @@ const clamp = (n: number, min: number, max: number) => Math.min(max, Math.max(mi
 // aggregate in SQL against proper timestamp literals, so results are immune to
 // the string-format quirks ('T' vs ' ') that JS-side string compares had.
 //
-// An invoice whose order was cancelled is no longer a sale. A Shopify order is
-// cancelled in Shopify (the invoice row keeps saying paid) and an ERP order can
-// be cancelled from the sales pipeline, so the invoice must stop counting
-// revenue, receivables and invoice counts the moment its order is cancelled —
-// otherwise every cancellation left the money behind on the dashboard while the
-// order itself vanished from the Orders card.
-const CANCELLED_ORDER_INVOICE = sql`not exists (
-  select 1
-    from ${schema.salesOrders} as cancelled_order_link
-   where (
-     cancelled_order_link.invoice = ${schema.salesInvoices.number}
-     or (
-       nullif(trim(${schema.salesInvoices.shopifyOrder}), '') is not null
-       and (
-         cancelled_order_link.shopify_id = ${schema.salesInvoices.shopifyOrder}
-         or cancelled_order_link.internal_id = ${schema.salesInvoices.shopifyOrder}
-       )
-     )
-   )
-   and (
-     lower(coalesce(cancelled_order_link.status, '')) = 'cancelled'
-     or cancelled_order_link.cancelled_at is not null
-   )
-)`
-
-const OUTSTANDING_WHERE = sql`((payment_status in ('pending','partial') or status = 'overdue') and ${CANCELLED_ORDER_INVOICE})`
-
-// One receivable definition everywhere: the actual unpaid balance of an open
-// invoice. An invoice already marked paid is fully collected even when the
-// imported row carries no payment entry; otherwise the money received is the
-// sum of successful payments (the app writes 'success', the seed/imports write
-// 'settled' and 'paid' — all three settle money). Failed and refunded entries
-// never reduce a balance. Shared by the Outstanding KPI, the summary strip, the
-// aging widget and the Receivable Summary so their totals always agree.
-const COLLECTED_ON_INVOICE = sql`case
-  when lower(coalesce(${schema.salesInvoices.paymentStatus}, '')) = 'paid'
-    or lower(coalesce(${schema.salesInvoices.status}, '')) = 'paid'
-    then coalesce(${schema.salesInvoices.grandTotal}, 0)
-  else least(
-    coalesce(${schema.salesInvoices.grandTotal}, 0),
-    coalesce((
-      select sum(coalesce(${schema.payments.amount}, 0))
-        from ${schema.payments}
-       where ${schema.payments.invoice} = ${schema.salesInvoices.number}
-         and coalesce(${schema.payments.amount}, 0) > 0
-         and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')
-    ), 0)
-  )
-end`
-
-const UNPAID_INVOICE = sql`greatest(coalesce(${schema.salesInvoices.grandTotal}, 0) - (${COLLECTED_ON_INVOICE}), 0)`
-
-/** JS mirror of COLLECTED_ON_INVOICE for endpoints that age open invoices. */
-function collectedAmount(
-  row: { grandTotal?: unknown; paymentStatus?: string | null; status?: string | null; number?: string | null },
-  paidByInvoice: Map<string, number>,
-): number {
-  const gross = num(row.grandTotal)
-  const paidFlag = String(row.paymentStatus ?? '').toLowerCase() === 'paid'
-    || String(row.status ?? '').toLowerCase() === 'paid'
-  return paidFlag ? gross : Math.min(gross, paidByInvoice.get(row.number ?? '') ?? 0)
-}
+const collectedAmount = invoiceCollected
 
 // B2B vs B2C GST split heuristic. The JS pattern is the original matcher; the
 // string form runs the same alternation in Postgres via case-insensitive ~*.
 const BUSINESS_NAME_PATTERN = /house|jewels|llp|pvt|ltd|exports|trading|industries|firm|company|corp/i
 const BUSINESS_NAME_RE = 'house|jewels|llp|pvt|ltd|exports|trading|industries|firm|company|corp'
-
-// Voided invoices are not sales: a cancelled or refunded invoice must never
-// count towards revenue, order counts or the chart. Refund is checked on BOTH
-// columns — the payment-status widget reports an invoice as Refunded when
-// either one says so, so the Sales KPI, chart, rankings and Net Revenue must
-// drop it too or the widgets totals disagree (money reported as refunded and
-// as sales at the same time). The same rule applies to an invoice whose order
-// was cancelled (see CANCELLED_ORDER_INVOICE above), so one cancellation can
-// never leave revenue, receivables or invoice counts behind.
-const NOT_VOIDED = sql`coalesce(${schema.salesInvoices.status}, '') not in ('cancelled', 'refunded') and coalesce(${schema.salesInvoices.paymentStatus}, '') <> 'refunded' and ${CANCELLED_ORDER_INVOICE}`
-
-// An invoice whose Shopify order was left behind by a previous Shopify
-// connection (the importer tags it 'not-in-store') is history, not a sale of
-// the connected shop: the dashboard must not count it as today's orders or
-// revenue. The row itself is kept; this only scopes sales figures to the shop
-// the app is actually connected to.
-const NOT_FOREIGN_SHOPIFY = sql`not exists (select 1 from ${schema.salesOrders} as foreign_order where foreign_order.shopify_id = ${schema.salesInvoices.shopifyOrder} and foreign_order.shopify_store = 'not-in-store')`
 
 // A credit note belongs to the platform of the sale it credits. When that sale
 // is a foreign-store invoice, the invoice is excluded from the connected
@@ -273,7 +207,7 @@ dashboardRouter.get('/dashboard/kpis', async (req, res) => {
       db!.select({
         total: sql<number>`coalesce(sum(${UNPAID_INVOICE}), 0)`,
         count: sql<number>`count(*) filter (where ${UNPAID_INVOICE} > 0)`,
-      }).from(schema.salesInvoices).where(and(OUTSTANDING_WHERE, NOT_VOIDED, NOT_FOREIGN_SHOPIFY)),
+      }).from(schema.salesInvoices).where(and(OPEN_INVOICE_WHERE, NOT_VOIDED, NOT_FOREIGN_SHOPIFY)),
     ])
 
     // Sales, orders and invoice count all come from the shared ledger — the
@@ -336,7 +270,7 @@ dashboardRouter.get('/dashboard/summary', async (req, res) => {
         today: sql<number>`coalesce(sum(coalesce(amount, 0)) filter (where date >= ${todayStart} and date < ${todayEnd}), 0)`,
         ranged: sql<number>`coalesce(sum(coalesce(amount, 0)) filter (where date >= ${range.from} and date < ${range.to}), 0)`,
       }).from(schema.expenses),
-      db!.select({ total: sql<number>`coalesce(sum(${UNPAID_INVOICE}), 0)` }).from(schema.salesInvoices).where(and(OUTSTANDING_WHERE, NOT_VOIDED, NOT_FOREIGN_SHOPIFY)),
+      db!.select({ total: sql<number>`coalesce(sum(${UNPAID_INVOICE}), 0)` }).from(schema.salesInvoices).where(and(OPEN_INVOICE_WHERE, NOT_VOIDED, NOT_FOREIGN_SHOPIFY)),
       // What the dashboard means by "orders": live sales only (no cancelled,
       // draft, booking, foreign-store or duplicate synced ERP twin). The empty
       // state and the Sales Overview therefore report the same universe.
@@ -1816,7 +1750,7 @@ dashboardRouter.get('/dashboard/recent-invoices', async (req, res) => {
       db!
         .select({
           bucket: sql<string>`to_char(${schema.salesInvoices.date}, ${bucketFormat(range)})`,
-          value: sql<number>`coalesce(sum(coalesce(${schema.salesInvoices.grandTotal}, 0)), 0)`,
+          value: sql<number>`coalesce(sum(${INVOICE_TOTAL_SQL}), 0)`,
         })
         .from(schema.salesInvoices)
         .where(and(
@@ -1832,7 +1766,7 @@ dashboardRouter.get('/dashboard/recent-invoices', async (req, res) => {
           id: schema.salesInvoices.id,
           number: schema.salesInvoices.number,
           customer: schema.salesInvoices.customer,
-          total: schema.salesInvoices.grandTotal,
+          total: INVOICE_TOTAL_SQL,
           paymentStatus: schema.salesInvoices.paymentStatus,
           status: schema.salesInvoices.status,
           date: schema.salesInvoices.date,
@@ -1943,8 +1877,8 @@ dashboardRouter.get('/dashboard/payment-status', async (req, res) => {
           from ${schema.salesOrders} as linked_order
          where linked_order.invoice = ${schema.salesInvoices.number}
          limit 1
-      ), ${schema.salesInvoices.grandTotal}, 0)
-      else coalesce(${schema.salesInvoices.grandTotal}, 0)
+      ), ${schema.salesInvoices.grandTotal}, 0) + coalesce(${schema.salesInvoices.tdsAmount}, 0)
+      else ${INVOICE_TOTAL_SQL}
     end`
     // A Shopify invoice is a copy of its order. Older syncs left the copy
     // saying "paid" after the order moved back to pending (or was only partly
@@ -2604,7 +2538,7 @@ dashboardRouter.get('/dashboard/financial', async (req, res) => {
     }
 
     const bucketFmt = range.bucket === 'hour' ? 'HH24' : range.bucket === 'month' ? 'YYYY-MM' : 'YYYY-MM-DD'
-    const [curTotals, prevTotals, curExp, prevExp, ledger, expMap, invTotals, openRows, paidRows] = await Promise.all([
+    const [curTotals, prevTotals, curExp, prevExp, ledger, expMap, invTotals, creditedTotals, credits, openRows, paidRows] = await Promise.all([
       salesTotals(range),
       salesTotals({ ...range, from: range.prevFrom, to: range.prevTo }),
       expenseAgg(range.from, range.to),
@@ -2612,20 +2546,27 @@ dashboardRouter.get('/dashboard/financial', async (req, res) => {
       salesLedgerBuckets(bucketFmt, range),
       expenseBuckets(bucketFmt, range),
       // Point-in-time receivables below: no range predicates on purpose.
-      db!.select({ total: sql<number>`coalesce(sum(grand_total), 0)`, count: sql<number>`count(*)` })
+      db!.select({ total: sql<number>`coalesce(sum(${INVOICE_TOTAL_SQL}), 0)`, count: sql<number>`count(*)` })
         .from(schema.salesInvoices)
         .where(and(NOT_VOIDED, NOT_FOREIGN_SHOPIFY)),
       db!
+        .select({ total: sql<number>`coalesce(sum(${RETURNED_ON_INVOICE_SQL}), 0)` })
+        .from(schema.salesInvoices)
+        .where(and(NOT_VOIDED, NOT_FOREIGN_SHOPIFY)),
+      creditedByInvoice(db!),
+      db!
         .select({
+          id: schema.salesInvoices.id,
           number: schema.salesInvoices.number,
-          grandTotal: schema.salesInvoices.grandTotal,
+          shopifyOrder: schema.salesInvoices.shopifyOrder,
+          grandTotal: INVOICE_TOTAL_SQL,
           dueDate: schema.salesInvoices.dueDate,
           date: schema.salesInvoices.date,
           status: schema.salesInvoices.status,
           paymentStatus: schema.salesInvoices.paymentStatus,
         })
         .from(schema.salesInvoices)
-        .where(and(OUTSTANDING_WHERE, NOT_VOIDED, NOT_FOREIGN_SHOPIFY)),
+        .where(and(OPEN_INVOICE_WHERE, NOT_VOIDED, NOT_FOREIGN_SHOPIFY)),
       db!
         .select({ invoice: schema.payments.invoice, paid: sql<number>`coalesce(sum(coalesce(amount, 0)), 0)` })
         .from(schema.payments)
@@ -2672,6 +2613,7 @@ dashboardRouter.get('/dashboard/financial', async (req, res) => {
     // date + 30 days (the app has no payment-terms field to read).
     const invoicedTotal = num(invTotals[0]?.total)
     const invoicedCount = Number(invTotals[0]?.count ?? 0)
+    const creditedTotal = round2(num(creditedTotals[0]?.total))
     const paidByInvoice = new Map(paidRows.map((r) => [r.invoice ?? '', num(r.paid)]))
     const nowDay = localDayStart(0)
     const today = new Date(nowDay.replace('T', ' '))
@@ -2687,7 +2629,7 @@ dashboardRouter.get('/dashboard/financial', async (req, res) => {
     const aging = AGING_BANDS.map((b) => ({ key: b.key, label: b.label, value: 0, count: 0 }))
     let outstanding = 0
     for (const row of openRows) {
-      const unpaid = Math.max(0, num(row.grandTotal) - collectedAmount(row, paidByInvoice))
+      const unpaid = Math.max(0, num(row.grandTotal) - collectedAmount(row, paidByInvoice) - invoiceCredit(row, credits))
       outstanding += unpaid
       // Effective due date: real due date, else invoice date + 30 days (the
       // settings table has no payment-terms field), else today = not overdue.
@@ -2730,8 +2672,9 @@ dashboardRouter.get('/dashboard/financial', async (req, res) => {
       topExpense: slices.length > 0 ? slices[0] : null,
       points,
       receivable: {
-        paid: round2(Math.max(0, invoicedTotal - outstanding)),
+        paid: round2(Math.max(0, invoicedTotal - outstanding - creditedTotal)),
         outstanding,
+        credited: creditedTotal,
         invoicedTotal: round2(invoicedTotal),
         invoiceCount: invoicedCount,
         aging,
@@ -2758,22 +2701,24 @@ dashboardRouter.get('/dashboard/aging', async (_req, res) => {
   if (!requireDb(res)) return
   try {
     const today = localDayStart(0)
-    // Open invoices only (never voided/cancelled — OUTSTANDING_WHERE alone can
+    // Open invoices only (never voided/cancelled — OPEN_INVOICE_WHERE alone can
     // still match a cancelled invoice whose payment_status lingers at
     // 'pending'), value net of successful payments so a part-paid invoice
     // contributes only its unpaid remainder. Same basis as the Receivable
     // Summary; bucket membership still comes from the due date.
-    const [openRows, paidRows] = await Promise.all([
+    const [openRows, paidRows, credits] = await Promise.all([
       db!
         .select({
+          id: schema.salesInvoices.id,
           number: schema.salesInvoices.number,
-          grandTotal: schema.salesInvoices.grandTotal,
+          shopifyOrder: schema.salesInvoices.shopifyOrder,
+          grandTotal: INVOICE_TOTAL_SQL,
           dueDate: schema.salesInvoices.dueDate,
           status: schema.salesInvoices.status,
           paymentStatus: schema.salesInvoices.paymentStatus,
         })
         .from(schema.salesInvoices)
-        .where(and(OUTSTANDING_WHERE, NOT_VOIDED, NOT_FOREIGN_SHOPIFY)),
+        .where(and(OPEN_INVOICE_WHERE, NOT_VOIDED, NOT_FOREIGN_SHOPIFY)),
       db!
         .select({ invoice: schema.payments.invoice, paid: sql<number>`coalesce(sum(coalesce(amount, 0)), 0)` })
         .from(schema.payments)
@@ -2782,6 +2727,7 @@ dashboardRouter.get('/dashboard/aging', async (_req, res) => {
           sql`lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')`,
         ))
         .groupBy(schema.payments.invoice),
+      creditedByInvoice(db!),
     ])
     const paidByInvoice = new Map(paidRows.map((r) => [r.invoice ?? '', num(r.paid)]))
     const todayDate = new Date(today.replace('T', ' '))
@@ -2798,7 +2744,7 @@ dashboardRouter.get('/dashboard/aging', async (_req, res) => {
     let overdueTotal = 0
     let overdueCount = 0
     for (const row of openRows) {
-      const unpaid = Math.max(0, num(row.grandTotal) - collectedAmount(row, paidByInvoice))
+      const unpaid = Math.max(0, num(row.grandTotal) - collectedAmount(row, paidByInvoice) - invoiceCredit(row, credits))
       total += unpaid
       const due = parseNaive(row.dueDate)
       if (!due || due > todayDate) {
@@ -2842,21 +2788,22 @@ dashboardRouter.get('/dashboard/aging/invoices', async (req, res) => {
     const predicate = predicates[bucket]
     if (!predicate) return res.status(400).json({ error: 'Unknown bucket' })
 
-    const [rows, paidRows] = await Promise.all([
+    const [rows, paidRows, credits] = await Promise.all([
       db!
         .select({
           id: schema.salesInvoices.id,
           number: schema.salesInvoices.number,
+          shopifyOrder: schema.salesInvoices.shopifyOrder,
           customer: schema.salesInvoices.customer,
           date: schema.salesInvoices.date,
           dueDate: schema.salesInvoices.dueDate,
-          grandTotal: schema.salesInvoices.grandTotal,
+          grandTotal: INVOICE_TOTAL_SQL,
           paymentStatus: schema.salesInvoices.paymentStatus,
           status: schema.salesInvoices.status,
           daysOverdue: sql<number>`greatest(0, floor(extract(epoch from (${today}::timestamp - ${schema.salesInvoices.dueDate})) / 86400))::int`,
         })
         .from(schema.salesInvoices)
-        .where(and(OUTSTANDING_WHERE, NOT_VOIDED, NOT_FOREIGN_SHOPIFY, predicate))
+        .where(and(OPEN_INVOICE_WHERE, NOT_VOIDED, NOT_FOREIGN_SHOPIFY, predicate))
         .orderBy(sql`${schema.salesInvoices.dueDate} asc nulls last`, sql`${schema.salesInvoices.number} asc`)
         .limit(50),
       // Same paid basis as the bucket totals, so a row's amount always adds
@@ -2869,6 +2816,7 @@ dashboardRouter.get('/dashboard/aging/invoices', async (req, res) => {
           sql`lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')`,
         ))
         .groupBy(schema.payments.invoice),
+      creditedByInvoice(db!),
     ])
     const paidByInvoice = new Map(paidRows.map((r) => [r.invoice ?? '', num(r.paid)]))
 
@@ -2881,7 +2829,7 @@ dashboardRouter.get('/dashboard/aging/invoices', async (req, res) => {
         date: r.date,
         dueDate: r.dueDate,
         grandTotal: round2(num(r.grandTotal)),
-        outstanding: round2(Math.max(0, num(r.grandTotal) - collectedAmount(r, paidByInvoice))),
+        outstanding: round2(Math.max(0, num(r.grandTotal) - collectedAmount(r, paidByInvoice) - invoiceCredit(r, credits))),
         paymentStatus: r.paymentStatus ?? '',
         status: r.status ?? '',
         daysOverdue: r.dueDate ? Number(r.daysOverdue ?? 0) : 0,
@@ -3702,7 +3650,7 @@ dashboardRouter.get('/reports/day-book', async (req, res) => {
     ])
 
     const totals = {
-      invoiced: round2(invoices.reduce((a, r) => a + Number(r.grandTotal ?? 0), 0)),
+      invoiced: round2(invoices.reduce((a, r) => a + Number(r.grandTotal ?? 0) + Number(r.tdsAmount ?? 0), 0)),
       collected: round2(payments.reduce((a, r) => a + Number(r.amount ?? 0), 0)),
       expenses: round2(expenses.reduce((a, r) => a + Number(r.amount ?? 0), 0)),
       netCash: round2(payments.reduce((a, r) => a + Number(r.amount ?? 0), 0) - expenses.reduce((a, r) => a + Number(r.amount ?? 0), 0)),

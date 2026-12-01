@@ -1319,6 +1319,21 @@ export async function raiseInvoiceForOrder(
       const storedDiscount = lockedArt.effectiveDiscount
       const lockedAddress1 = String(lockedSnap.addr.address1 ?? '')
       const lockedAddress2 = String(lockedSnap.addr.address2 ?? '')
+      const rawPayment = String(fresh.payment ?? '').toLowerCase()
+      const invoicePaymentStatus =
+        rawPayment === 'partially_refunded' || rawPayment === 'partially_paid'
+          ? 'partial'
+          : ['paid', 'pending', 'partial', 'refunded', 'failed', 'cancelled'].includes(rawPayment)
+            ? rawPayment
+            : 'pending'
+      const invoiceStatus =
+        invoicePaymentStatus === 'paid'
+          ? 'paid'
+          : invoicePaymentStatus === 'refunded'
+            ? 'refunded'
+            : invoicePaymentStatus === 'cancelled'
+              ? 'cancelled'
+              : 'issued'
       await tx.insert(schema.salesInvoices).values({
         id: invoiceId,
         number,
@@ -1341,6 +1356,8 @@ export async function raiseInvoiceForOrder(
         discount: storedDiscount,
         grandTotal: lockedArt.grandTotal,
         currency: fresh.currency ?? 'INR',
+        paymentStatus: invoicePaymentStatus,
+        status: invoiceStatus,
         date: fresh.date ?? new Date().toISOString(),
       })
       // 5. Items + ONE location-correct deduction per item. Split parts carry
