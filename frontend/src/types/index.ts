@@ -1048,6 +1048,8 @@ export interface Invoice {
   paymentMethod: string
   paymentStatus: 'paid' | 'partial' | 'pending' | 'failed' | 'refunded'
   paymentId?: string
+  /** Latest Razorpay payment link for this invoice (null on legacy rows). */
+  paymentLinkId?: string | null
   // 'partially_returned' / 'fully_returned' are derived by the backend return
   // endpoint from per-line returned quantities — never set manually.
   status: 'paid' | 'draft' | 'issued' | 'overdue' | 'cancelled' | 'refunded' | 'partially_returned' | 'fully_returned'
@@ -1224,6 +1226,8 @@ export interface SalesOrder {
    * converted bookings, and on history the ledger never recorded. Phase 5.1.
    */
   advanceRefundable?: number | null
+  /** Latest Razorpay payment link for this booking (null on legacy rows). */
+  paymentLinkId?: string | null
   /** Booking-form fields (nullable on rows that predate them). */
   note?: string | null
   /** When the customer expects the booking delivered (date-only). */

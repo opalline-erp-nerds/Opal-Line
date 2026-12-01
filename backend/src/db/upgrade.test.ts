@@ -92,6 +92,14 @@ const KEY_COLUMNS = [
   'purchase_invoice_items.variant_id',
   'purchase_return_items.product_id',
   'purchase_return_items.variant_id',
+  // Razorpay reconciliation columns are ALTERed onto existing tables by
+  // RAZORPAY_RECONCILIATION_DDL, so the upgrade path must restore them.
+  'sales_orders.payment_link_id',
+  'sales_invoices.payment_link_id',
+  'payments.gateway_payment_id',
+  'payments.payment_link_id',
+  'settings.auto_reconcile_razorpay',
+  'settings.razorpay_webhook_secret_encrypted',
 ]
 
 test('upgrade restores the full purchase schema on a pre-purchase database', async (t) => {
@@ -148,6 +156,17 @@ test('upgrade restores the full purchase schema on a pre-purchase database', asy
         `alter table booking_allocations drop column if exists line_id,
            drop column if exists invoice_id,
            drop column if exists fulfilled_at`,
+      )
+      // …and one that predates Razorpay payment-link reconciliation.
+      await sql.unsafe('alter table sales_orders drop column if exists payment_link_id')
+      await sql.unsafe('alter table sales_invoices drop column if exists payment_link_id')
+      await sql.unsafe(
+        `alter table payments drop column if exists gateway_payment_id,
+           drop column if exists payment_link_id`,
+      )
+      await sql.unsafe(
+        `alter table settings drop column if exists auto_reconcile_razorpay,
+           drop column if exists razorpay_webhook_secret_encrypted`,
       )
       // Emulate an install whose products.created_at is still a DATE
       // (predates the timestamp upgrade): the upgrade must widen it back.

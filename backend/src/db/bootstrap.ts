@@ -128,6 +128,26 @@ const INVOICE_VARIANT_DDL: string[] = [
 ]
 
 /**
+ * Razorpay payment-link reconciliation state. Applied only from applyUpgrades
+ * (which also runs on fresh installs after every table exists): the payments
+ * table is created later in createSchema, so running these ALTERs in that
+ * statement loop would hit a relation that does not exist yet.
+ */
+const RAZORPAY_RECONCILIATION_DDL: string[] = [
+  `ALTER TABLE sales_orders ADD COLUMN IF NOT EXISTS payment_link_id text`,
+  `ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS payment_link_id text`,
+  `ALTER TABLE payments ADD COLUMN IF NOT EXISTS gateway_payment_id text`,
+  `ALTER TABLE payments ADD COLUMN IF NOT EXISTS payment_link_id text`,
+  // A captured pay_… id must never create two payment rows, however many
+  // webhook retries or concurrent manual syncs deliver it.
+  `CREATE UNIQUE INDEX IF NOT EXISTS payments_gateway_payment_id_unique ON payments (gateway_payment_id) WHERE gateway_payment_id is not null`,
+  `CREATE INDEX IF NOT EXISTS payments_payment_link_id_idx ON payments (payment_link_id) WHERE payment_link_id is not null`,
+  // The toggle ships in fresh schemas but older installs never received it.
+  `ALTER TABLE settings ADD COLUMN IF NOT EXISTS auto_reconcile_razorpay boolean`,
+  `ALTER TABLE settings ADD COLUMN IF NOT EXISTS razorpay_webhook_secret_encrypted text`,
+]
+
+/**
  * Catalogue identity on purchase line items (order / invoice / return).
  *
  * Added by `applyUpgrades` ONLY, and deliberately not from createSchema's
@@ -1717,6 +1737,7 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
     ...SHOPIFY_OUTBOUND_DDL,
     ...BOOKING_FULFILMENT_DDL,
     ...INVOICE_VARIANT_DDL,
+    ...RAZORPAY_RECONCILIATION_DDL,
       // Quotations carry the same durable variant add-on as invoices. Existing
       // installs need the column too, or a saved add-on is silently dropped.
       `ALTER TABLE quotation_items ADD COLUMN IF NOT EXISTS price_adjustment numeric`,

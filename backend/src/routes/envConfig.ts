@@ -56,6 +56,7 @@ export const ENV_CONFIG_DEFS: EnvVarDef[] = [
   // ── Payments ──
   { key: 'RAZORPAY_KEY_ID', group: 'payments', label: 'Razorpay key ID', placeholder: 'rzp_live_…' },
   { key: 'RAZORPAY_KEY_SECRET', group: 'payments', label: 'Razorpay key secret', secret: true, placeholder: '…' },
+  { key: 'RAZORPAY_WEBHOOK_SECRET', group: 'payments', label: 'Razorpay webhook secret', secret: true, placeholder: '…', hint: 'Used to verify x-razorpay-signature on /api/v1/webhooks/razorpay' },
 
   // ── WhatsApp ──
   { key: 'WHATSAPP_ACCESS_TOKEN', group: 'whatsapp', label: 'Access token', secret: true, placeholder: 'EAAG…' },

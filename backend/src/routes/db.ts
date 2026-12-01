@@ -3624,14 +3624,20 @@ dbRouter.post('/bookings/:id/payment-link', requirePermission('sales', 'edit'), 
     if (remaining <= 0) return res.status(400).json({ error: 'Booking is already fully paid' })
     const { createRazorpayPaymentLink, isRazorpayConfigured } = await import('../paymentLinks')
     if (!isRazorpayConfigured()) return res.status(400).json({ error: 'Razorpay not configured (set RAZORPAY_KEY_ID + RAZORPAY_KEY_SECRET)', configured: false })
+    const entityId = booking.internalId ?? booking.id
+    const referenceId = `BK-${entityId}`.replace(/[^a-zA-Z0-9-]/g, '')
     const link = await createRazorpayPaymentLink({
       amount: remaining,
       customer: booking.customer ?? 'Customer',
-      description: `Advance for booking ${booking.internalId ?? booking.id} — Opal Line`,
-      referenceId: `BK-${booking.internalId ?? booking.id}`.replace(/[^a-zA-Z0-9-]/g, ''),
+      description: `Advance for booking ${entityId} — Opal Line`,
+      referenceId,
+      // Deterministic correlation: webhook/poll resolve by these ids, never by
+      // the customer's (often blank) name or by matching amounts.
+      notes: { entityType: 'booking', entityId, referenceId },
     })
     if (!link) return res.status(500).json({ error: 'Failed to create payment link' })
-    res.json({ url: link.url, id: link.id, amount: remaining, configured: true })
+    await db!.update(s.salesOrders).set({ paymentLinkId: link.id }).where(eq(s.salesOrders.id, booking.id))
+    res.json({ url: link.url, id: link.id, amount: remaining, configured: true, entityType: 'booking', entityId })
   } catch (err) {
     logger.error({ err }, 'booking payment link failed')
     res.status(500).json({ error: 'Payment link generation failed' })
@@ -6394,6 +6400,7 @@ const SETTINGS_SECRET_COLUMNS = new Set([
   'dbDatabaseEncrypted',
   'dbUserEncrypted',
   'dbPasswordEncrypted',
+  'razorpayWebhookSecretEncrypted',
 ])
 
 dbRouter.get('/settings', requirePermission('system', 'view'), async (_req, res) => {
@@ -6457,6 +6464,11 @@ dbRouter.put('/settings', requirePermission('system', 'edit'), async (req, res) 
       .values({ id: SETTINGS_ID, ...body })
       .onConflictDoUpdate({ target: s.settings.id, set: body })
       .returning()
+    // The returning row is also an API response. Encrypted credentials must
+    // never ride along on a generic settings write, just as on GET.
+    if (row) {
+      for (const k of SETTINGS_SECRET_COLUMNS) delete row[k as keyof typeof row]
+    }
     const actor = actorFromRequest(req)
     void recordActivity({
       action: 'Updated Settings',
@@ -7930,6 +7942,7 @@ dbRouter.post('/customers/:name/statement/email', requirePermission('sales', 'ed
 // ─── Razorpay payment link ───────────────────────────────────────────────
 
 dbRouter.post('/dues/payment-link', requirePermission('sales', 'edit'), async (req, res) => {
+  if (!requireDb(res)) return
   try {
     const { createRazorpayPaymentLink, isRazorpayConfigured } = await import('../paymentLinks')
     if (!isRazorpayConfigured()) return res.status(400).json({ error: 'Razorpay not configured (set RAZORPAY_KEY_ID + RAZORPAY_KEY_SECRET)', configured: false })
@@ -7937,17 +7950,76 @@ dbRouter.post('/dues/payment-link', requirePermission('sales', 'edit'), async (r
     const amount = Number(req.body?.amount ?? 0)
     if (!customer) return res.status(400).json({ error: 'customer required' })
     if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ error: 'amount must be > 0' })
+
+    // An invoice-scoped link is the only kind that can be reconciled without
+    // guessing: its deterministic reference id and notes name one invoice.
+    const invoiceKey = String(req.body?.invoiceNumber ?? req.body?.invoiceId ?? '').trim()
+    const invoice = invoiceKey
+      ? (await db!.select().from(s.salesInvoices).where(or(
+          eq(s.salesInvoices.number, invoiceKey),
+          eq(s.salesInvoices.id, invoiceKey),
+        )).limit(1))[0]
+      : undefined
+    if (invoiceKey && !invoice) return res.status(404).json({ error: 'Invoice not found' })
+    const referenceId = invoice
+      ? `INV-${invoice.id}`
+      : `OL-${customer.slice(0, 20).replace(/[^a-z0-9]/gi, '')}-${Date.now().toString(36).toUpperCase()}`
     const link = await createRazorpayPaymentLink({
       amount,
       customer,
-      description: `Outstanding dues for ${customer} — Opal Line`,
-      referenceId: `OL-${customer.slice(0, 20).replace(/[^a-z0-9]/gi, '')}-${Date.now().toString(36).toUpperCase()}`,
+      description: invoice
+        ? `Invoice ${invoice.number} — Opal Line`
+        : `Outstanding dues for ${customer} — Opal Line`,
+      referenceId,
+      ...(invoice ? { notes: { entityType: 'invoice', entityId: invoice.id, referenceId } } : {}),
     })
     if (!link) return res.status(500).json({ error: 'Failed to create payment link' })
-    res.json({ url: link.url, id: link.id, configured: true })
+    if (invoice) {
+      await db!.update(s.salesInvoices).set({ paymentLinkId: link.id }).where(eq(s.salesInvoices.id, invoice.id))
+    }
+    res.json({
+      url: link.url, id: link.id, configured: true,
+      invoiceNumber: invoice?.number ?? null,
+      entityType: invoice ? 'invoice' : null,
+      entityId: invoice?.id ?? null,
+    })
   } catch (err) {
     logger.error({ err }, 'Razorpay payment link failed')
     res.status(500).json({ error: 'Payment link generation failed' })
+  }
+})
+
+/**
+ * Authenticated fallback for customers who pay from a different device while
+ * webhooks are disabled. It calls Razorpay live (15s timeout) and runs the
+ * SAME idempotent helper as the signed webhook, so the two can race safely.
+ */
+dbRouter.post('/payment-links/:id/sync', requirePermission('sales', 'edit'), async (req, res) => {
+  if (!requireDb(res)) return
+  const linkId = routeParam(req.params.id)
+  if (!/^(pl|plink)_[a-zA-Z0-9]+$/i.test(linkId)) {
+    return res.status(400).json({ error: 'Invalid payment link id' })
+  }
+  try {
+    const { isRazorpayConfigured } = await import('../paymentLinks')
+    if (!isRazorpayConfigured()) return res.status(400).json({ error: 'Razorpay not configured', configured: false })
+    const { syncRazorpayPaymentLink } = await import('../razorpayReconciliation')
+    const result = await syncRazorpayPaymentLink(linkId, req.userId ?? null)
+    if (result.timeout) return res.status(504).json({ error: result.error, status: result.status })
+    if (!result.ok) return res.status(502).json({ error: result.error ?? 'Payment status could not be synced', status: result.status })
+    const actor = actorFromRequest(req)
+    void recordActivity({
+      action: 'Synced Payment',
+      module: 'sales',
+      entity: linkId,
+      details: `Razorpay status ${result.status}${result.paid ? ' · reconciled' : ' · unpaid'}`,
+      userId: actor.userId,
+      ip: actor.ip,
+    })
+    res.json({ linkId, ...result, ok: true })
+  } catch (err) {
+    logger.error({ err, linkId }, 'manual Razorpay payment sync failed')
+    res.status(502).json({ error: 'Payment status could not be synced' })
   }
 })
 
