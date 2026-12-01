@@ -15,6 +15,10 @@ import {
   creditAmountFor,
   addReturnedQty,
   lineKey,
+  returnIdentityKey,
+  planReturnRestock,
+  returnJournalAmounts,
+  returnTotals,
 } from './invoiceReturn'
 
 function linesFixture() {
@@ -127,4 +131,103 @@ test('stored return_items parsing tolerates legacy single-object payloads and ju
   assert.deepEqual(parseStoredReturnItems([{ sku: 'B', qty: '2' }, { sku: 'C', qty: 0 }]), [{ sku: 'b', qty: 2 }])
   assert.deepEqual(parseStoredReturnItems(null), [])
   assert.deepEqual(parseStoredReturnItems([null, undefined, 'junk']), [])
+})
+
+test('variant identity survives a renamed or blank SKU; SKU remains the legacy fallback', () => {
+  assert.equal(returnIdentityKey('RENAMED', 'red'), 'variant:red')
+  assert.equal(returnIdentityKey('', 'red'), 'variant:red')
+  assert.equal(returnIdentityKey('OLD-RED', null), 'old-red')
+  assert.deepEqual(
+    parseStoredReturnItems([{ sku: 'RENAMED', variantId: 'red', qty: 1 }]),
+    [{ sku: 'renamed', qty: 1, variantId: 'red' }],
+  )
+
+  const invoice = [
+    { sku: 'OLD-RED', variantId: 'red', qty: 2, locationId: 'LOC-DEFAULT' },
+    { sku: 'OLD-WHITE', variantId: 'white', qty: 5, locationId: 'LOC-COUNTER' },
+  ]
+  assert.deepEqual(
+    planReturnRestock(invoice, 'RENAMED', 2, { variantId: 'red' }),
+    [{ qty: 2, locationId: 'LOC-DEFAULT' }],
+    'the stored variant wins even when the SKU no longer matches',
+  )
+  assert.deepEqual(
+    planReturnRestock(invoice, '', 2, { variantId: 'red' }),
+    [{ qty: 2, locationId: 'LOC-DEFAULT' }],
+    'a blank SKU is fine when the variant is authoritative',
+  )
+  assert.deepEqual(
+    planReturnRestock([{ sku: 'OLD-RED', variantId: null, qty: 2 }], 'RENAMED', 1, { variantId: 'red' }),
+    [{ qty: 1, locationId: null }],
+    'a NULL-variant row is only a fallback when no exact variant row exists',
+  )
+})
+
+test('variant lines with a blank SKU are still returnable and keyed by variant', () => {
+  const lines = summarizeReturnLines([{ sku: '', variantId: 'red', qty: 2, amount: 200 }], none)
+  assert.equal(lines.length, 1)
+  assert.equal(lines[0]!.variantId, 'red')
+  assert.equal(lines[0]!.remaining, 2)
+  const parsed = parseReturnRequest([{ variantId: 'red', qty: 1 }], lines)
+  assert.equal(parsed.error, undefined, 'an explicit variant request needs no SKU')
+  assert.equal(parsed.items?.[0]?.variantId, 'red')
+})
+
+test('a SKU-only return resolves to its unique variant line, including legacy stored rows', () => {
+  const invoiceLine = { sku: 'RED-1', variantId: 'red', qty: 4, amount: 400 }
+  const lines = summarizeReturnLines([invoiceLine], none)
+  const parsed = parseReturnRequest([{ sku: 'red-1', qty: 2 }], lines)
+  assert.equal(parsed.error, undefined, 'clients that send only a SKU still work on variant lines')
+  assert.equal(parsed.qtyBySku?.get('variant:red'), 2)
+  assert.equal(parsed.items?.[0]?.variantId, 'red')
+
+  const prior = aggregateReturnedBySku(
+    [{ status: 'processed', returnItems: [{ sku: 'RED-1', qty: 1 }] }] as never,
+    [invoiceLine],
+  )
+  assert.equal(prior.get('variant:red'), 1, 'an older credit note naming only the SKU counts against the variant')
+
+  const sharedSku = summarizeReturnLines([
+    { sku: 'SHARED', variantId: 'red', qty: 1, amount: 100 },
+    { sku: 'SHARED', variantId: 'blue', qty: 1, amount: 100 },
+  ], none)
+  assert.match(
+    parseReturnRequest([{ sku: 'SHARED', qty: 1 }], sharedSku).error ?? '',
+    /more than one variant/,
+    'a SKU reused by two variants must be disambiguated',
+  )
+})
+
+// A credit note reverses what the customer actually owes, not just the ex-GST
+// line value. These pins keep the return, the journal and the dues in step.
+const invoice = {
+  subtotal: 1000, discount: 100, gst: 3, gstAmount: 30,
+  grandTotal: 930, tdsAmount: 10,
+}
+
+test('a full return credits grandTotal minus TDS and reverses every paisa of GST', () => {
+  const credit = returnTotals(1000, invoice)
+  assert.deepEqual(credit, { taxable: 1000, gst: 30, discount: 100, tds: 10, amount: 920 })
+  assert.equal(credit.amount, invoice.grandTotal - invoice.tdsAmount)
+})
+
+test('a partial return reverses GST and discount/TDS on the same pro-rata basis', () => {
+  const credit = returnTotals(250, invoice)
+  assert.deepEqual(credit, { taxable: 250, gst: 7.5, discount: 25, tds: 2.5, amount: 230 })
+  const journal = returnJournalAmounts(credit.amount, invoice)
+  assert.deepEqual(journal, { amount: 230, gst: 7.5, tds: 2.5, revenue: 225 })
+})
+
+test('a legacy invoice with no stored GST still reverses GST at its rate', () => {
+  const legacy = { subtotal: 1000, gst: 5, grandTotal: 1050 }
+  assert.deepEqual(returnTotals(1000, legacy), { taxable: 1000, gst: 50, discount: 0, tds: 0, amount: 1050 })
+})
+
+test('a full-return journal balances Dr Revenue + Dr GST against Cr Receivable + Cr TDS', () => {
+  const j = returnJournalAmounts(920, invoice)
+  assert.deepEqual(j, { amount: 920, gst: 30, tds: 10, revenue: 900 })
+  assert.equal(j.revenue + j.gst, j.amount + j.tds, 'journal debits equal credits')
+  // The invoice posted Cr Revenue 900 (1000 − 100), Cr GST 30, Dr TDS 10 and
+  // Dr Receivable 920 — so every account returns to its pre-sale balance.
+  assert.equal(j.revenue, 1000 - 100)
 })

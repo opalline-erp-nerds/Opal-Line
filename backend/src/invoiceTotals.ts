@@ -16,6 +16,23 @@ export function roundMoney(value: number): number {
   return Math.round(value * 100) / 100
 }
 
+/** GST on one taxable amount — the single formula behind headers AND lines. */
+export function gstOn(taxable: number, gstRate: number): number {
+  return roundMoney((taxable * gstRate) / 100)
+}
+
+/**
+ * Split an intra-state GST amount into CGST + SGST without losing a paisa.
+ * Round the total once, round the first half, and give the remainder to SGST
+ * (₹1.01 → ₹0.51 + ₹0.50). Used by every GST report so their columns always
+ * add back to the GST they report.
+ */
+export function splitGstEvenly(totalGst: number): { cgst: number; sgst: number } {
+  const gst = roundMoney(totalGst)
+  const cgst = roundMoney(gst / 2)
+  return { cgst, sgst: roundMoney(gst - cgst) }
+}
+
 export interface InvoiceTotals {
   /** GST money, charged on the subtotal (pre-discount). */
   gstAmount: number
@@ -24,7 +41,7 @@ export interface InvoiceTotals {
 }
 
 export function invoiceTotals(subtotal: number, gstRate: number, discount: number): InvoiceTotals {
-  const gstAmount = roundMoney((subtotal * gstRate) / 100)
+  const gstAmount = gstOn(subtotal, gstRate)
   const grandTotal = roundMoney(subtotal + gstAmount - discount)
   return { gstAmount, grandTotal }
 }

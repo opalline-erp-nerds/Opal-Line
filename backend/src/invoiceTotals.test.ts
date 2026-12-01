@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { invoiceTotals, roundMoney } from './invoiceTotals'
+import { gstOn, invoiceTotals, roundMoney, splitGstEvenly } from './invoiceTotals'
 
 // Canonical money path for every sales invoice (order-raised, manual,
 // duplicated and edited) and every quotation: GST on the subtotal, discount
@@ -49,4 +49,22 @@ test('grand total = subtotal + GST - discount for every combination', () => {
 test('a discount larger than the invoice is kept as recorded, not silently clamped', () => {
   const { grandTotal } = invoiceTotals(100, 3, 500)
   assert.equal(grandTotal, -397)
+})
+
+test('gstOn is the same paisa formula for a header and a single line', () => {
+  for (const [amount, rate] of [[105, 3], [101.01, 3], [1000, 5], [1000, 12], [1000, 18], [0, 18]]) {
+    assert.equal(gstOn(amount, rate), invoiceTotals(amount, rate, 0).gstAmount)
+  }
+  assert.equal(gstOn(105, 3), 3.15)
+  assert.equal(gstOn(1000, 18), 180)
+})
+
+test('splitGstEvenly gives the odd paisa to SGST and always reconciles', () => {
+  assert.deepEqual(splitGstEvenly(1.01), { cgst: 0.51, sgst: 0.5 })
+  assert.deepEqual(splitGstEvenly(3.33), { cgst: 1.67, sgst: 1.66 })
+  assert.deepEqual(splitGstEvenly(0), { cgst: 0, sgst: 0 })
+  for (const total of [1.01, 2.02, 3.33, 10, 30.01, 123.45]) {
+    const { cgst, sgst } = splitGstEvenly(total)
+    assert.equal(roundMoney(cgst + sgst), total, `${cgst} + ${sgst} must equal ${total}`)
+  }
 })

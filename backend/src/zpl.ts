@@ -30,6 +30,10 @@ export interface ZplOptions {
   showWeight?: boolean
   showQR?: boolean
   showBrand?: boolean
+  /** Printed field visibility — omitted means shown, for older callers. */
+  showName?: boolean
+  showSku?: boolean
+  showCategory?: boolean
   codeLength?: number
 }
 
@@ -138,6 +142,9 @@ function zplDesignLabel(product: ZplLabelInput, options: ZplOptions, design: Lab
       showPrice: options.showPrice !== false,
       showWeight: options.showWeight !== false,
       showBrand: options.showBrand !== false,
+      showName: options.showName !== false,
+      showSku: options.showSku !== false,
+      showCategory: options.showCategory !== false,
       brand: options.brand ?? '',
       codeLength: options.codeLength,
     },
@@ -203,19 +210,32 @@ export function zplLabel(product: ZplLabelInput, options: ZplOptions): string | 
   lines.push(`^LL${g.heightDots}`)
   lines.push('^LH0,0')
 
-  // Text stack on the left, mirroring the reference order.
+  // Text stack on the left, mirroring the reference order. Visibility flags
+  // suppress only the field's ^FD line; the y cursor still advances so every
+  // surviving field lands on exactly the coordinate it always had.
   let y = g.pad + g.brandFont
   if (brand) lines.push(`^FT${g.pad},${y}^A0N,${g.brandFont},${g.brandFont}^FH\\^FD${brand}^FS`)
   y += Math.round(g.nameFont * 1.4) + Math.round(g.brandFont * 0.3)
-  lines.push(`^FT${g.pad},${y}^A0N,${g.nameFont},${g.nameFont}^FH\\^FD${name}^FS`)
+  if (options.showName !== false) {
+    lines.push(`^FT${g.pad},${y}^A0N,${g.nameFont},${g.nameFont}^FH\\^FD${name}^FS`)
+  }
   if (options.showPrice !== false) {
     y += Math.round(g.rateFont * 1.5)
     lines.push(`^FT${g.pad},${y}^A0N,${g.rateFont},${g.rateFont}^FH\\^FD${zplEscape(formatRate(product.price))}^FS`)
   }
   if (code) {
     y += Math.round(g.codeFont * 1.7)
-    const label = options.height <= 12 ? code : `Code: ${code}`
-    lines.push(`^FT${g.pad},${y}^A0N,${g.codeFont},${g.codeFont}^FH\\^FD${label}^FS`)
+    if (options.showSku !== false) {
+      const label = options.height <= 12 ? code : `Code: ${code}`
+      lines.push(`^FT${g.pad},${y}^A0N,${g.codeFont},${g.codeFont}^FH\\^FD${label}^FS`)
+    }
+  }
+  // Non-design sizes have no transcribed chip slots, but the PDF fallback does
+  // print a category when present. Mirror it here; toggling it off removes the
+  // line without touching the independently anchored QR symbol.
+  if (options.showCategory !== false && String(product.category ?? '').trim()) {
+    y += Math.round(g.codeFont * 1.7)
+    lines.push(`^FT${g.pad},${y}^A0N,${g.codeFont},${g.codeFont}^FH\\^FD${zplEscape(product.category)}^FS`)
   }
 
   // Scannable symbol, bottom-right (reference placement). Always a QR code
@@ -257,6 +277,9 @@ export function zplOptionsForPreset(preset: string | undefined, overrides: Parti
     showWeight: overrides.showWeight ?? true,
     showQR: overrides.showQR ?? true,
     showBrand: overrides.showBrand ?? true,
+    showName: overrides.showName ?? true,
+    showSku: overrides.showSku ?? true,
+    showCategory: overrides.showCategory ?? true,
     ...(overrides.codeLength ?? base.codeLength ? { codeLength: overrides.codeLength ?? base.codeLength } : {}),
   }
 }

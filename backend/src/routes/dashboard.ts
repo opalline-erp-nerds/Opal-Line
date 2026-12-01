@@ -4,6 +4,8 @@ import { db, schema } from '../db/client'
 import { CONSTANTS } from '../constants'
 import { logger } from '../logger'
 import { computeInputGst, computeTcs, netPayable } from '../gst'
+import { splitGstEvenly } from '../invoiceTotals'
+import { expectedInvoiceGst, gstr1ExportSummary, hsnGstBreakup, reportTaxableValue } from '../gstReports'
 import { getLockoutPolicy } from './auth'
 import { computeUserPermissions } from '../rbac'
 import { routeParam } from '../lib/routeParams'
@@ -65,7 +67,6 @@ const clamp = (n: number, min: number, max: number) => Math.min(max, Math.max(mi
 // aggregate in SQL against proper timestamp literals, so results are immune to
 // the string-format quirks ('T' vs ' ') that JS-side string compares had.
 //
-const collectedAmount = invoiceCollected
 
 // B2B vs B2C GST split heuristic. The JS pattern is the original matcher; the
 // string form runs the same alternation in Postgres via case-insensitive ~*.
@@ -2568,12 +2569,23 @@ dashboardRouter.get('/dashboard/financial', async (req, res) => {
         .from(schema.salesInvoices)
         .where(and(OPEN_INVOICE_WHERE, NOT_VOIDED, NOT_FOREIGN_SHOPIFY)),
       db!
-        .select({ invoice: schema.payments.invoice, paid: sql<number>`coalesce(sum(coalesce(amount, 0)), 0)` })
+        .select({
+          invoice: schema.payments.invoice,
+          paid: sql<number>`coalesce(sum(case
+            when coalesce(${schema.payments.amount}, 0) > 0
+              and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')
+              then ${schema.payments.amount}
+            when coalesce(${schema.payments.amount}, 0) < 0
+              and lower(coalesce(${schema.payments.gateway}, '')) = 'return'
+              then abs(${schema.payments.amount})
+            else 0
+          end), 0)`,
+        })
         .from(schema.payments)
-        .where(and(
-          sql`coalesce(${schema.payments.amount}, 0) > 0`,
-          sql`lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')`,
-        ))
+        .where(sql`(coalesce(${schema.payments.amount}, 0) > 0
+            and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid'))
+          or (coalesce(${schema.payments.amount}, 0) < 0
+            and lower(coalesce(${schema.payments.gateway}, '')) = 'return')`)
         .groupBy(schema.payments.invoice),
     ])
 
@@ -2720,12 +2732,23 @@ dashboardRouter.get('/dashboard/aging', async (_req, res) => {
         .from(schema.salesInvoices)
         .where(and(OPEN_INVOICE_WHERE, NOT_VOIDED, NOT_FOREIGN_SHOPIFY)),
       db!
-        .select({ invoice: schema.payments.invoice, paid: sql<number>`coalesce(sum(coalesce(amount, 0)), 0)` })
+        .select({
+          invoice: schema.payments.invoice,
+          paid: sql<number>`coalesce(sum(case
+            when coalesce(${schema.payments.amount}, 0) > 0
+              and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')
+              then ${schema.payments.amount}
+            when coalesce(${schema.payments.amount}, 0) < 0
+              and lower(coalesce(${schema.payments.gateway}, '')) = 'return'
+              then abs(${schema.payments.amount})
+            else 0
+          end), 0)`,
+        })
         .from(schema.payments)
-        .where(and(
-          sql`coalesce(${schema.payments.amount}, 0) > 0`,
-          sql`lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')`,
-        ))
+        .where(sql`(coalesce(${schema.payments.amount}, 0) > 0
+            and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid'))
+          or (coalesce(${schema.payments.amount}, 0) < 0
+            and lower(coalesce(${schema.payments.gateway}, '')) = 'return')`)
         .groupBy(schema.payments.invoice),
       creditedByInvoice(db!),
     ])
@@ -2809,12 +2832,23 @@ dashboardRouter.get('/dashboard/aging/invoices', async (req, res) => {
       // Same paid basis as the bucket totals, so a row's amount always adds
       // back up to the bucket it was expanded from.
       db!
-        .select({ invoice: schema.payments.invoice, paid: sql<number>`coalesce(sum(coalesce(amount, 0)), 0)` })
+        .select({
+          invoice: schema.payments.invoice,
+          paid: sql<number>`coalesce(sum(case
+            when coalesce(${schema.payments.amount}, 0) > 0
+              and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')
+              then ${schema.payments.amount}
+            when coalesce(${schema.payments.amount}, 0) < 0
+              and lower(coalesce(${schema.payments.gateway}, '')) = 'return'
+              then abs(${schema.payments.amount})
+            else 0
+          end), 0)`,
+        })
         .from(schema.payments)
-        .where(and(
-          sql`coalesce(${schema.payments.amount}, 0) > 0`,
-          sql`lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')`,
-        ))
+        .where(sql`(coalesce(${schema.payments.amount}, 0) > 0
+            and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid'))
+          or (coalesce(${schema.payments.amount}, 0) < 0
+            and lower(coalesce(${schema.payments.gateway}, '')) = 'return')`)
         .groupBy(schema.payments.invoice),
       creditedByInvoice(db!),
     ])
@@ -3057,7 +3091,9 @@ dashboardRouter.get('/dashboard/profit', async (req, res) => {
       // A credit note reverses the SKU's revenue and the cost of the units it
       // put back, so the best-seller ranking stays in step with the top KPIs.
       for (const line of parseReturnItems(ret.returnItems)) {
-        const returnedLineRevenue = line.amount ? exGstAmount(num(line.amount), gst) : 0
+        // returnItems[].amount is the ex-GST line value captured at return time
+        // (the HEADER's `amount` is now GST-inclusive). Do not back out GST twice.
+        const returnedLineRevenue = line.amount ? num(line.amount) : 0
         const returnedLineCogs = lineCogs(line.qty, resolveUnitCost({ sku: line.sku }, costIndex))
         // One credit-note line belongs to one bucket. Applying it to every
         // variant bucket sharing a parent SKU would reverse the same sale twice.
@@ -3301,7 +3337,9 @@ dashboardRouter.get('/reports/gst', async (req, res) => {
     // all come from grouped queries instead of loading every invoice in JS.
     const monthCond = sql`${schema.salesInvoices.date}::text like ${prefix + '%'}`
     const businessCond = sql`coalesce(${schema.salesInvoices.customer}, '') ~* ${BUSINESS_NAME_RE}`
-    const taxableAgg = sql<number>`coalesce(sum(coalesce(subtotal, 0) - coalesce(discount, 0)), 0)`
+    // Canonical rule: taxable value is the subtotal; discount only reduces the
+    // grand total. Subtracting it here under-reported GSTR-1 taxable value.
+    const taxableAgg = sql<number>`coalesce(sum(coalesce(subtotal, 0)), 0)`
     const gstAgg = sql<number>`coalesce(sum(coalesce(gst_amount, 0)), 0)`
     const monthAgg = async (extra: SQL | undefined) => {
       const aggRows = await db!
@@ -3346,6 +3384,7 @@ dashboardRouter.get('/reports/gst', async (req, res) => {
     const tcs = computeTcs(purchaseRows)
     const netGst = Math.max(0, round2(outputGst - inputGst))
     const itcUtilised = round2(Math.min(inputGst, outputGst))
+    const netSplit = splitGstEvenly(netGst)
 
     const gstByMonth = new Map(monthlyRows.map((r) => [String(r.m ?? ''), num(r.gst)]))
     const months: { label: string; gst: number }[] = []
@@ -3366,7 +3405,7 @@ dashboardRouter.get('/reports/gst', async (req, res) => {
     }
 
     res.json({
-      summary: { taxable: round2(taxable), outputGst: round2(outputGst), inputGst: round2(inputGst), netGst, itcUtilised, tcs, cgst: round2(netGst / 2), sgst: round2(netGst / 2) },
+      summary: { taxable: round2(taxable), outputGst: round2(outputGst), inputGst: round2(inputGst), netGst, itcUtilised, tcs, cgst: netSplit.cgst, sgst: netSplit.sgst },
       gstr1: {
         b2b: { invoices: b2b.count, taxable: round2(b2b.taxable) },
         b2c: { invoices: b2c.count, taxable: round2(b2c.taxable) },
@@ -3420,9 +3459,10 @@ dashboardRouter.get('/reports/gst/export', async (req, res) => {
     lines.push('Section,GSTIN of Recipient,Receiver Name,Invoice Number,Invoice Date,Invoice Value,Taxable Value,Rate,CGST,SGST,IGST')
     for (const inv of rows) {
       if (String(inv.status) === 'cancelled' || String(inv.status) === 'refunded') continue
-      const taxable = num(inv.subtotal) - num(inv.discount)
+      const taxable = reportTaxableValue(inv)
       const gst = num(inv.gstAmount)
       const ratePct = taxable > 0 ? Math.round((gst / taxable) * 100) : 0
+      const gstSplit = splitGstEvenly(gst)
       const section = isBusiness(String(inv.customer ?? '')) ? 'B2B' : 'B2C'
       lines.push(
         [
@@ -3434,21 +3474,20 @@ dashboardRouter.get('/reports/gst/export', async (req, res) => {
           num(inv.grandTotal).toFixed(2),
           taxable.toFixed(2),
           `${ratePct}%`,
-          (gst / 2).toFixed(2),
-          (gst / 2).toFixed(2),
+          gstSplit.cgst.toFixed(2),
+          gstSplit.sgst.toFixed(2),
           '0.00',
         ].join(','),
       )
     }
     lines.push('')
-    const totalTaxable = rows.filter((i) => i.status !== 'cancelled' && i.status !== 'refunded').reduce((a, i) => a + num(i.subtotal) - num(i.discount), 0)
-    const totalGst = rows.filter((i) => i.status !== 'cancelled' && i.status !== 'refunded').reduce((a, i) => a + num(i.gstAmount), 0)
-    lines.push(`TOTAL,,,,,${round2(totalTaxable + totalGst)},${round2(totalTaxable)},,${round2(totalGst / 2)},${round2(totalGst / 2)},0.00`)
+    const totals = gstr1ExportSummary(rows)
+    lines.push(`TOTAL,,,,,${round2(totals.grandTotal)},${round2(totals.taxable)},,${totals.cgst.toFixed(2)},${totals.sgst.toFixed(2)},0.00`)
 
     const json = {
       gstin: CONSTANTS.GSTIN_DEFAULT,
       period: prefix,
-      summary: { taxable: round2(totalTaxable), outputGst: round2(totalGst), cgst: round2(totalGst / 2), sgst: round2(totalGst / 2), invoiceCount: rows.length },
+      summary: { taxable: totals.taxable, outputGst: totals.gst, cgst: totals.cgst, sgst: totals.sgst, invoiceCount: rows.length },
     }
     if (String(req.query.format) === 'json') {
       res.setHeader('Content-Type', 'application/json')
@@ -3752,7 +3791,7 @@ dashboardRouter.get('/reports/hsn', async (req, res) => {
     // sales_invoices, so the report was always empty. The real line items live
     // in sales_invoice_items, and HSN comes from the product (items only carry
     // a SKU). GST is charged per invoice, so each line's taxable value takes a
-    // pro-rata share of (subtotal - discount) and is then taxed at the
+    // pro-rata share of the pre-discount subtotal and is then taxed at the
     // invoice's rate — which keeps the HSN totals reconciling with the invoice.
     //
     // Intra-state (CGST + SGST) when both states are known and match; a blank
@@ -3761,7 +3800,7 @@ dashboardRouter.get('/reports/hsn', async (req, res) => {
     const rows = (await db!.execute(sql`
       WITH inv AS (
         SELECT i.id,
-               coalesce(i.subtotal, 0) - coalesce(i.discount, 0) AS taxable_pool,
+               coalesce(i.subtotal, 0) AS taxable_pool,
                coalesce(i.gst, 0) AS gst,
                lower(coalesce(i.customer_state, '')) AS cstate
         FROM sales_invoices i
@@ -3788,8 +3827,7 @@ dashboardRouter.get('/reports/hsn', async (req, res) => {
       SELECT hsn,
              sum(qty)::bigint AS qty,
              round(sum(taxable)::numeric, 2) AS taxable_value,
-             round(sum(CASE WHEN cstate = '' OR cstate = lower(${bizState}) THEN taxable * gst / 100 / 2 ELSE 0 END)::numeric, 2) AS cgst,
-             round(sum(CASE WHEN cstate = '' OR cstate = lower(${bizState}) THEN taxable * gst / 100 / 2 ELSE 0 END)::numeric, 2) AS sgst,
+             round(sum(CASE WHEN cstate = '' OR cstate = lower(${bizState}) THEN taxable * gst / 100 ELSE 0 END)::numeric, 2) AS intra_gst,
              round(sum(CASE WHEN cstate <> '' AND cstate <> lower(${bizState}) THEN taxable * gst / 100 ELSE 0 END)::numeric, 2) AS igst
       FROM alloc
       GROUP BY hsn
@@ -3798,8 +3836,7 @@ dashboardRouter.get('/reports/hsn', async (req, res) => {
       hsn: string
       qty: string | number
       taxable_value: string | number
-      cgst: string | number
-      sgst: string | number
+      intra_gst: string | number
       igst: string | number
     }>
 
@@ -3811,9 +3848,7 @@ dashboardRouter.get('/reports/hsn', async (req, res) => {
 
     const out = rows.map((r) => {
       const taxableValue = Number(r.taxable_value ?? 0)
-      const cgst = Number(r.cgst ?? 0)
-      const sgst = Number(r.sgst ?? 0)
-      const igst = Number(r.igst ?? 0)
+      const { cgst, sgst, igst, totalTax } = hsnGstBreakup(Number(r.intra_gst ?? 0), Number(r.igst ?? 0))
       return {
         hsn: r.hsn,
         description: describe(r.hsn),
@@ -3822,7 +3857,7 @@ dashboardRouter.get('/reports/hsn', async (req, res) => {
         cgst,
         sgst,
         igst,
-        totalTax: Math.round((cgst + sgst + igst) * 100) / 100,
+        totalTax,
       }
     })
 
@@ -3887,7 +3922,7 @@ dashboardRouter.get('/reports/gst-reconciliation', async (req, res) => {
     const isBusiness = (name: string) => BUSINESS_NAME_PATTERN.test(String(name ?? ''))
 
     for (const inv of active) {
-      const taxable = num(inv.subtotal) - num(inv.discount)
+      const taxable = reportTaxableValue(inv)
       const gst = num(inv.gstAmount)
       outputGst += gst
       if (isBusiness(String(inv.customer ?? ''))) {
@@ -3896,9 +3931,8 @@ dashboardRouter.get('/reports/gst-reconciliation', async (req, res) => {
         b2cTaxable += taxable
       }
 
-      // Check: expected GST = taxable * rate / 100
-      const rate = Number(inv.gst || 3)
-      const expectedGst = Math.round(taxable * rate / 100 * 100) / 100
+      // Check: expected GST = discount-free taxable value × invoice rate.
+      const expectedGst = expectedInvoiceGst(inv)
       const diff = Math.abs(expectedGst - gst)
       if (diff > 0.01) {
         mismatches.push({

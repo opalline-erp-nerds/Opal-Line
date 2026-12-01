@@ -267,6 +267,26 @@ async function main() {
   await client.unsafe(`ALTER TABLE "sales_orders" ADD COLUMN IF NOT EXISTS "shopify_store" text;`)
   await client.unsafe(`ALTER TABLE "purchase_invoices" ADD COLUMN IF NOT EXISTS "location_id" text;`)
 
+  // One shipment per order. Dedupe legacy rows before creating the unique
+  // index so this manual upgrade path cannot fail on a real install either.
+  await client.unsafe(`
+    WITH ranked AS (
+      SELECT id,
+             row_number() OVER (
+               PARTITION BY order_id
+               ORDER BY CASE status
+                          WHEN 'delivered' THEN 0
+                          WHEN 'dispatched' THEN 1
+                          ELSE 2 END,
+                        COALESCE(delivered_at, dispatched_at, created_at) DESC NULLS LAST,
+                        id
+             ) AS rn
+        FROM shipments
+    )
+    DELETE FROM shipments s USING ranked r
+     WHERE s.id = r.id AND r.rn > 1;`)
+  await client.unsafe(`CREATE UNIQUE INDEX IF NOT EXISTS shipments_order_id_unique_idx ON shipments (order_id);`)
+
   console.log('Seeding default roles (idempotent)...')
   for (const [i, name] of roleNames.entries()) {
     const existing = await db.select().from(schema.roles).where(eq(schema.roles.name, name)).limit(1)

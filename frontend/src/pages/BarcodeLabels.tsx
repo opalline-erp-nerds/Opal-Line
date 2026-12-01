@@ -399,6 +399,9 @@ export default function BarcodeLabelsPage() {
         showWeight: cfg.showWeight,
         showQR: cfg.showQr,
         showBrand: cfg.showCompany,
+        showName: cfg.showName,
+        showSku: cfg.showSku,
+        showCategory: cfg.showCategory,
         ...(cfg.showCompany ? { brandName: labelBrandText(cfg) } : {}),
       })
       .then(() => toast.success('ZPL file saved'))
@@ -680,8 +683,8 @@ export default function BarcodeLabelsPage() {
               )}
               {designActive && (
                 <p className="text-xs text-muted-foreground">
-                  Reference template active — field positions and type sizes come from the approved layout, so it
-                  always prints brand, name, rate, code and QR, plus net weight when available and toggled on.
+                  Reference template active — field positions and type sizes come from the approved layout. The
+                  content toggles above decide which fields print; the QR still encodes the SKU.
                 </p>
               )}
             </CardContent>

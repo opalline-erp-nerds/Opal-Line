@@ -124,7 +124,7 @@ function App() {
             <Route path="/sales/pipeline" element={guarded('sales', <OrderBoardPage />)} />
             <Route path="/sales/dispatch" element={guarded('sales', <DispatchPage />)} />
             <Route path="/sales/customers" element={guarded('sales', <CustomersPage />)} />
-            <Route path="/sales/customers/:name" element={guarded('sales', <Customer360Page />)} />
+            <Route path="/sales/customers/:id" element={guarded('sales', <Customer360Page />)} />
             <Route path="/sales/loyalty" element={guarded('sales', <LoyaltyPage />)} />
             <Route path="/sales/returns" element={guarded('sales', <ReturnsPage />)} />
             <Route path="/sales/bookings" element={guarded('sales', <BookingsPage />)} />

@@ -1,7 +1,6 @@
 import { sql } from 'drizzle-orm'
 import { db } from './db/client'
 import * as schema from './db/schema'
-
 export interface InvoiceLike {
   id?: string | null
   grandTotal?: unknown
@@ -94,9 +93,6 @@ export function isPaidFlag(row: InvoiceLike): boolean {
 }
 
 export function invoiceCollected(row: InvoiceLike, paidByInvoice: Map<string, number>): number {
-  const gross = invoiceTotal(row)
-  if (isPaidFlag(row)) return gross
-  return round2(Math.min(gross, Math.max(0, paidByInvoice.get(String(row.number ?? '')) ?? 0)))
 }
 
 export function postedReturns(): string[] {
@@ -104,9 +100,6 @@ export function postedReturns(): string[] {
 }
 
 /**
- * Credit value per invoice keyed by `inv:<invoice id>` when the return names an
- * invoice, else by `ord:<order name>`. One return contributes one key, so
- * summing the map never double-counts.
  */
 export async function creditedByInvoice(tx: any = db): Promise<Map<string, number>> {
   const credits = new Map<string, number>()
@@ -156,72 +149,26 @@ export async function collectedByInvoice(tx: any = db): Promise<Map<string, numb
   const rows = await tx
     .select({
       invoice: schema.payments.invoice,
-      total: sql<number>`coalesce(sum(coalesce(${schema.payments.amount}, 0)), 0)`,
+      total: sql<number>`coalesce(sum(case
+        when coalesce(${schema.payments.amount}, 0) > 0
+          and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')
+          then ${schema.payments.amount}
+        when coalesce(${schema.payments.amount}, 0) < 0
+          and lower(coalesce(${schema.payments.gateway}, '')) = 'return'
+          then abs(${schema.payments.amount})
+        else 0
+      end), 0)`,
     })
     .from(schema.payments)
     .where(
-      sql`coalesce(${schema.payments.amount}, 0) > 0
-        and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')
-        and ${schema.payments.invoice} is not null`,
+      sql`${schema.payments.invoice} is not null and (
+        (coalesce(${schema.payments.amount}, 0) > 0
+          and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid'))
+        or (coalesce(${schema.payments.amount}, 0) < 0
+          and lower(coalesce(${schema.payments.gateway}, '')) = 'return')
+      )`,
     )
     .groupBy(schema.payments.invoice)
   for (const row of rows) map.set(String(row.invoice), round2(Number(row.total ?? 0)))
   return map
-}
-
-export interface CustomerOutstanding {
-  customer: string
-  invoiceCount: number
-  outstanding: number
-  oldestDate: string | null
-}
-
-export async function customerOutstandings(): Promise<CustomerOutstanding[]> {
-  if (!db) return []
-  const rows = await db
-    .select({
-      customer: sql<string>`coalesce(nullif(trim(${schema.salesInvoices.customer}), ''), 'Unknown')`,
-      invoiceCount: sql<number>`count(*)::int`,
-      outstanding: sql<number>`coalesce(sum(${UNPAID_INVOICE}), 0)::float`,
-      oldestDate: sql<string | null>`min(${schema.salesInvoices.date})::text`,
-    })
-    .from(schema.salesInvoices)
-    .where(sql`${OPEN_INVOICE_WHERE} and ${UNPAID_INVOICE} > 0.005`)
-    .groupBy(sql`coalesce(nullif(trim(${schema.salesInvoices.customer}), ''), 'Unknown')`)
-    .orderBy(sql`coalesce(sum(${UNPAID_INVOICE}), 0) desc`)
-  return rows.map((row) => ({
-    customer: row.customer,
-    invoiceCount: Number(row.invoiceCount ?? 0),
-    outstanding: round2(Number(row.outstanding ?? 0)),
-    oldestDate: row.oldestDate ?? null,
-  }))
-}
-
-export async function receivableSummary() {
-  if (!db) {
-    return { outstanding: 0, paid: 0, credited: 0, invoicedTotal: 0, invoiceCount: 0, customers: [] as CustomerOutstanding[] }
-  }
-  const [customers, totals] = await Promise.all([
-    customerOutstandings(),
-    db
-      .select({
-        invoicedTotal: sql<number>`coalesce(sum(${INVOICE_TOTAL_SQL}), 0)::float`,
-        creditedTotal: sql<number>`coalesce(sum(${RETURNED_ON_INVOICE_SQL}), 0)::float`,
-        invoiceCount: sql<number>`count(*)::int`,
-      })
-        .from(schema.salesInvoices)
-        .where(sql`${NOT_VOIDED} and ${NOT_FOREIGN_SHOPIFY}`),
-  ])
-  const outstanding = round2(customers.reduce((sum, row) => sum + row.outstanding, 0))
-  const invoicedTotal = round2(Number(totals[0]?.invoicedTotal ?? 0))
-  const credited = round2(Number(totals[0]?.creditedTotal ?? 0))
-  const invoiceCount = Number(totals[0]?.invoiceCount ?? 0)
-  return {
-    outstanding,
-    paid: round2(Math.max(0, invoicedTotal - outstanding - credited)),
-    credited,
-    invoicedTotal,
-    invoiceCount,
-    customers,
-  }
 }

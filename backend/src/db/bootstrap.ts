@@ -1112,6 +1112,9 @@ async function createSchema(sql: postgres.Sql): Promise<void> {
         created_at timestamp
       )`)
     await tx.unsafe(`CREATE INDEX IF NOT EXISTS shipments_order_id_idx ON shipments (order_id)`)
+    // Fresh installs have no legacy duplicates. Existing installs are handled
+    // by ensureShipmentUniqueIndex() on the upgrade path (dedupe, then index).
+    await tx.unsafe(`CREATE UNIQUE INDEX IF NOT EXISTS shipments_order_id_unique_idx ON shipments (order_id)`)
 
     await tx.unsafe(`
       CREATE TABLE IF NOT EXISTS activity_logs (
@@ -2409,6 +2412,9 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
       )
     }
     await ensureSupplierUniqueIndexes(sql)
+    await ensureShipmentUniqueIndex(sql)
+    // Invoices raised by the pre-hotfix order path omitted payment_status.
+    await backfillNullInvoicePaymentStatus(sql)
     await sql.unsafe(`ALTER TABLE sales_orders ADD COLUMN IF NOT EXISTS customer_shopify_id text`).catch(() => undefined)
     await sql.unsafe(`CREATE INDEX IF NOT EXISTS sales_orders_customer_shopify_id_idx ON sales_orders (customer_shopify_id)`).catch(() => undefined)
     await sql.unsafe(`CREATE INDEX IF NOT EXISTS sales_orders_customer_email_idx ON sales_orders (customer_email)`).catch(() => undefined)
@@ -2485,4 +2491,139 @@ async function ensureSupplierUniqueIndexes(sql: postgres.Sql): Promise<void> {
       `CREATE UNIQUE INDEX IF NOT EXISTS suppliers_gstin_idx ON suppliers (lower(gstin)) WHERE gstin IS NOT NULL AND btrim(gstin) <> ''`,
     )
     .catch((err) => logger.warn({ err: (err as Error)?.message }, 'Bootstrap: could not create suppliers_gstin_idx'))
+}
+
+/**
+ * One shipment per order, WITHOUT making a legacy install fail to boot.
+ *
+ * Duplicates were possible before dispatch serialised its upsert, so a plain
+ * CREATE UNIQUE INDEX can abort Render startup. Determine the most useful row
+ * per order (delivered > dispatched, then latest activity, then id as a stable
+ * tie-break), delete the extras, and create the index. Every statement stays
+ * idempotent and non-fatal: a later boot retries if anything is blocked.
+ */
+async function ensureShipmentUniqueIndex(sql: postgres.Sql): Promise<void> {
+  const [state] = await sql<{ ready: boolean }[]>`
+    SELECT to_regclass('public.shipments') IS NOT NULL
+       AND to_regclass('public.shipments_order_id_unique_idx') IS NULL AS ready`
+    .catch(() => [] as { ready: boolean }[])
+  if (!state?.ready) return
+
+  const duplicates = await sql<{ orderId: string; count: number }[]>`
+    SELECT order_id AS "orderId", count(*)::int AS count
+      FROM shipments
+     GROUP BY order_id
+    HAVING count(*) > 1`
+    .catch(() => [] as { orderId: string; count: number }[])
+  if (duplicates.length > 0) {
+    logger.warn(
+      { duplicates: duplicates.map((d) => `${d.orderId} (x${d.count})`) },
+      'Bootstrap: deduplicating shipments before the order_id unique index',
+    )
+    const deleted = await sql.unsafe(`
+      WITH ranked AS (
+        SELECT id,
+               row_number() OVER (
+                 PARTITION BY order_id
+                 ORDER BY CASE status
+                            WHEN 'delivered' THEN 0
+                            WHEN 'dispatched' THEN 1
+                            ELSE 2 END,
+                          COALESCE(delivered_at, dispatched_at, created_at) DESC NULLS LAST,
+                          id
+               ) AS rn
+          FROM shipments
+      )
+      DELETE FROM shipments s USING ranked r
+       WHERE s.id = r.id AND r.rn > 1
+      RETURNING s.id, s.order_id`)
+      .catch((err) => {
+        logger.warn({ err: (err as Error)?.message }, 'Bootstrap: shipment dedupe failed')
+        return []
+      })
+    if (Array.isArray(deleted) && deleted.length > 0) {
+      logger.warn({ removed: deleted.length }, 'Bootstrap: removed duplicate shipment rows')
+    }
+  }
+
+  await sql
+    .unsafe(`CREATE UNIQUE INDEX IF NOT EXISTS shipments_order_id_unique_idx ON shipments (order_id)`)
+    .catch((err) =>
+      logger.warn({ err: (err as Error)?.message }, 'Bootstrap: could not create shipments_order_id_unique_idx'),
+    )
+}
+
+/**
+ * Repair invoices written by the order-to-invoice path that omitted
+ * `payment_status`: NULL is not "unknown but settled", it is unpaid. The same
+ * canonical normalizer used on every write decides the stored state (and the
+ * method/id), so a legacy row matches a freshly raised invoice. Only NULL rows
+ * are touched, batches are re-read until none remain, and a failure is logged
+ * and retried on the next boot rather than blocking startup.
+ */
+async function backfillNullInvoicePaymentStatus(sql: postgres.Sql): Promise<void> {
+  const [state] = await sql<{ ready: boolean }[]>`
+    SELECT to_regclass('public.sales_invoices') IS NOT NULL AS ready`
+    .catch(() => [] as { ready: boolean }[])
+  if (!state?.ready) return
+
+  // Dynamic import keeps this bootstrap module out of the invoice write-path
+  // dependency graph; invoicePayment.ts is pure and has no imports of its own.
+  const { normalizeInvoicePayment } = await import('../invoicePayment')
+  let repaired = 0
+  for (;;) {
+    const rows = await sql<{
+      id: string
+      paymentMethod: string | null
+      paymentId: string | null
+      status: string | null
+    }[]>`
+      SELECT id,
+             payment_method AS "paymentMethod",
+             payment_id AS "paymentId",
+             status
+        FROM sales_invoices
+       WHERE payment_status IS NULL
+       LIMIT 500`
+      .catch((err) => {
+        logger.warn({ err: (err as Error)?.message }, 'Bootstrap: could not read invoices with NULL payment_status')
+        return [] as Array<{ id: string; paymentMethod: string | null; paymentId: string | null; status: string | null }>
+      })
+    if (rows.length === 0) break
+
+    let failed = false
+    for (const row of rows) {
+      const normalized = normalizeInvoicePayment({
+        paymentMethod: row.paymentMethod,
+        paymentStatus: null,
+        paymentId: row.paymentId,
+        status: row.status,
+      })
+      const updated = await sql`
+        UPDATE sales_invoices
+           SET payment_status = ${normalized.paymentStatus},
+               payment_method = ${normalized.paymentMethod},
+               payment_id = ${normalized.paymentId},
+               status = coalesce(${normalized.status ?? null}::text, status)
+         WHERE id = ${row.id} AND payment_status IS NULL`
+        .catch((err) => {
+          logger.warn(
+            { err: (err as Error)?.message, invoiceId: row.id },
+            'Bootstrap: invoice payment backfill failed',
+          )
+          return null
+        })
+      if (!updated) {
+        failed = true
+        break
+      }
+      repaired++
+    }
+    // A failed UPDATE leaves the same rows selected forever. Stop this boot
+    // and let the next startup retry instead of spinning.
+    if (failed) break
+  }
+  if (repaired > 0) {
+    logger.info({ invoices: repaired }, 'Bootstrap: backfilled NULL invoice payment statuses')
+  }
 }

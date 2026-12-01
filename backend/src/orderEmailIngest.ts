@@ -5,6 +5,7 @@ import { and, eq, or, sql } from 'drizzle-orm'
 import { db } from './db/client'
 import * as schema from './db/schema'
 import { invoiceTotals } from './invoiceTotals'
+import { normalizeInvoicePayment } from './invoicePayment'
 import { buildManualInvoiceLines } from './orderPricing'
 import { computeShopifyInvoiceAmounts } from './shopifyInvoiceAmounts'
 import { getLatestSilverRate } from './shopify'
@@ -1355,6 +1356,13 @@ export async function raiseInvoiceForOrder(
         gstAmount: lockedArt.gstAmount,
         discount: storedDiscount,
         grandTotal: lockedArt.grandTotal,
+        // Shopify's `payment` is a state. Only a real method (COD here) goes
+        // into payment_method; a status word can never occupy that column.
+        ...normalizeInvoicePayment({
+          paymentMethod: lockedArt.payment,
+          paymentStatus: fresh.payment,
+          status: fresh.payment === 'paid' ? 'paid' : 'issued',
+        }),
         currency: fresh.currency ?? 'INR',
         paymentStatus: invoicePaymentStatus,
         status: invoiceStatus,

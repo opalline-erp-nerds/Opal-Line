@@ -23,6 +23,7 @@ import { randomUUID } from 'node:crypto'
 import { db } from './db/client'
 import * as s from './db/schema'
 import { logger } from './logger'
+import { resolveReturnIdentity, returnIdentityKey } from './invoiceReturn'
 
 // ─── Vocabulary ─────────────────────────────────────────────────────────────
 
@@ -135,6 +136,8 @@ export interface OrderLineLike {
   title?: unknown
   product?: unknown
   sku?: unknown
+  /** The exact variant ordered; authoritative when restocking. */
+  variantId?: unknown
   quantity?: unknown
   qty?: unknown
   price?: unknown
@@ -143,6 +146,8 @@ export interface OrderLineLike {
 
 export interface ReturnableLine {
   sku: string
+  /** Null for legacy lines whose order item had no stored variant. */
+  variantId: string | null
   product: string
   /** Units bought on the order. */
   ordered: number
@@ -157,6 +162,7 @@ export interface ReturnableLine {
 /** Stored `return_items` payload entry (accepts `qty` or `quantity`). */
 interface StoredReturnItemLike {
   sku?: unknown
+  variantId?: unknown
   qty?: unknown
   quantity?: unknown
   product?: unknown
@@ -170,28 +176,31 @@ interface StoredReturnItemLike {
  */
 export function parseStoredReturnItems(
   raw: unknown,
-): Array<{ sku: string; qty: number; product?: string; amount?: number }> {
+): Array<{ sku: string; qty: number; product?: string; amount?: number; variantId?: string }> {
   if (!raw) return []
   let arr: unknown = raw
   if (!Array.isArray(arr)) {
     const items = (raw as Record<string, unknown>).items
     arr = Array.isArray(items) ? items : []
   }
-  const out: Array<{ sku: string; qty: number; product?: string; amount?: number }> = []
+  const out: Array<{ sku: string; qty: number; product?: string; amount?: number; variantId?: string }> = []
   for (const entry of arr as unknown[]) {
     if (!entry || typeof entry !== 'object') continue
     const it = entry as StoredReturnItemLike
-    // Keep the SKU exactly as the order spells it: restocking matches
+    // Keep the SKU exactly as the order spells it: legacy restocking matches
     // `products.sku` exactly, so lower-casing here would silently restock
-    // nothing for an upper-case SKU. Matching uses `lineKey()` instead.
+    // nothing for an upper-case SKU. Matching uses `lineKey()` instead. When a
+    // variant id is stored it is authoritative and the SKU is only a label.
     const sku = String(it.sku ?? '').trim()
+    const variantId = String(it.variantId ?? '').trim()
     const qty = Math.floor(num(it.qty ?? it.quantity))
-    if (!sku || qty <= 0) continue
+    if ((!sku && !variantId) || qty <= 0) continue
     const product = String(it.product ?? '').trim()
     const amount = Number(it.amount)
     out.push({
       sku,
       qty,
+      ...(variantId ? { variantId } : {}),
       ...(product ? { product } : {}),
       ...(Number.isFinite(amount) && amount > 0 ? { amount: round2(amount) } : {}),
     })
@@ -200,13 +209,17 @@ export function parseStoredReturnItems(
 }
 
 /** Units already returned per SKU across a set of prior return rows. */
-export function aggregateReturnedBySku(rows: Array<{ status?: unknown; returnItems?: unknown } | null | undefined>): Map<string, number> {
+export function aggregateReturnedBySku(
+  rows: Array<{ status?: unknown; returnItems?: unknown } | null | undefined>,
+  lines: Array<{ sku?: unknown; variantId?: unknown }> = [],
+): Map<string, number> {
   const returned = new Map<string, number>()
   for (const row of rows) {
     if (!row || !isOpenReturnStatus(row.status)) continue
-    for (const { sku, qty } of parseStoredReturnItems(row.returnItems)) {
-      const key = lineKey(sku)
-      returned.set(key, (returned.get(key) ?? 0) + qty)
+    for (const { sku, qty, variantId } of parseStoredReturnItems(row.returnItems)) {
+      const resolved = resolveReturnIdentity(sku, variantId, lines)
+      if (resolved.ambiguous) continue
+      returned.set(resolved.key, (returned.get(resolved.key) ?? 0) + qty)
     }
   }
   return returned
@@ -227,8 +240,9 @@ export function summarizeReturnableLines(
   for (const line of orderLines) {
     if (!line || typeof line !== 'object') continue
     const sku = String(line.sku ?? '').trim()
-    if (!sku) continue
-    const key = lineKey(sku)
+    const variantId = String(line.variantId ?? '').trim() || null
+    if (!sku && !variantId) continue
+    const key = returnIdentityKey(sku, variantId)
     const ordered = Math.max(0, Math.floor(num(line.quantity ?? line.qty)))
     if (ordered <= 0) continue
     const amount = num(line.amount, 0)
@@ -244,6 +258,7 @@ export function summarizeReturnableLines(
     }
     const row: ReturnableLine = {
       sku,
+      variantId,
       product: String(line.title ?? line.product ?? sku).trim() || sku,
       ordered,
       returned: 0,
@@ -254,7 +269,7 @@ export function summarizeReturnableLines(
     out.push(row)
   }
   for (const row of out) {
-    const prev = Math.min(returnedBySku.get(lineKey(row.sku)) ?? 0, row.ordered)
+    const prev = Math.min(returnedBySku.get(returnIdentityKey(row.sku, row.variantId)) ?? 0, row.ordered)
     row.returned = prev
     row.remaining = Math.max(0, row.ordered - prev)
   }
@@ -263,7 +278,7 @@ export function summarizeReturnableLines(
 
 export interface ParsedReturnRequest {
   error?: string
-  items?: Array<{ sku: string; product: string; qty: number; amount: number; unitPrice: number }>
+  items?: Array<{ sku: string; product: string; qty: number; amount: number; unitPrice: number; variantId?: string }>
 }
 
 /**
@@ -275,7 +290,7 @@ export interface ParsedReturnRequest {
  */
 export function parseReturnRequest(rawItems: unknown, lines: ReturnableLine[]): ParsedReturnRequest {
   if (lines.length === 0) return { error: 'This order has no returnable items' }
-  const byKey = new Map(lines.map((l) => [lineKey(l.sku), l]))
+  const byKey = new Map(lines.map((l) => [returnIdentityKey(l.sku, l.variantId), l]))
   const requested = new Map<string, number>()
 
   const entries = Array.isArray(rawItems) ? rawItems : []
@@ -284,11 +299,17 @@ export function parseReturnRequest(rawItems: unknown, lines: ReturnableLine[]): 
   for (const entry of entries) {
     if (!entry || typeof entry !== 'object') continue
     const it = entry as StoredReturnItemLike
-    const key = lineKey(it.sku)
+    const sku = String(it.sku ?? '').trim()
+    const variantId = String(it.variantId ?? '').trim()
+    const resolved = resolveReturnIdentity(sku, variantId, lines)
+    const key = resolved.key
     if (!key) continue
     const qty = Math.floor(num(it.qty ?? it.quantity))
     if (qty <= 0) continue
-    if (!byKey.has(key)) return { error: `Unknown product on this order: ${String(it.sku)}` }
+    if (resolved.ambiguous) {
+      return { error: `SKU "${sku}" matches more than one variant — include variantId` }
+    }
+    if (!byKey.has(key)) return { error: `Unknown product on this order: ${sku || variantId}` }
     requested.set(key, (requested.get(key) ?? 0) + qty)
   }
 
@@ -301,12 +322,13 @@ export function parseReturnRequest(rawItems: unknown, lines: ReturnableLine[]): 
       return {
         error:
           line.remaining === 0
-            ? `${line.product} (${line.sku}) has already been fully returned`
-            : `Only ${line.remaining} of ${line.product} (${line.sku}) can be returned — ${qty} requested`,
+            ? `${line.product} (${line.sku || line.variantId}) has already been fully returned`
+            : `Only ${line.remaining} of ${line.product} (${line.sku || line.variantId}) can be returned — ${qty} requested`,
       }
     }
     items.push({
       sku: line.sku,
+      ...(line.variantId ? { variantId: line.variantId } : {}),
       product: line.product,
       qty,
       unitPrice: line.unitPrice,
@@ -344,15 +366,15 @@ export function inspectionTotals(items: Array<{ received?: number | null; accept
  * only those two are supplied.
  */
 export function normalizeInspection(
-  requested: Array<{ sku: string; qty: number }>,
+  requested: Array<{ sku: string; qty: number; variantId?: string | null }>,
   raw: unknown,
-): Array<{ sku: string; received: number; accepted: number; damaged: number }> {
+): Array<{ sku: string; received: number; accepted: number; damaged: number; variantId?: string }> {
   const rows = Array.isArray(raw) ? raw : []
   const byKey = new Map<string, { received: number; accepted: number; damaged: number }>()
   for (const entry of rows) {
     if (!entry || typeof entry !== 'object') continue
     const it = entry as Record<string, unknown>
-    const key = lineKey(it.sku)
+    const key = returnIdentityKey(String(it.sku ?? ''), it.variantId)
     if (!key) continue
     byKey.set(key, {
       received: Math.max(0, Math.floor(num(it.received))),
@@ -360,18 +382,32 @@ export function normalizeInspection(
       damaged: Math.max(0, Math.floor(num(it.damaged))),
     })
   }
-  const out: Array<{ sku: string; received: number; accepted: number; damaged: number }> = []
+  const out: Array<{ sku: string; received: number; accepted: number; damaged: number; variantId?: string }> = []
   for (const line of requested) {
-    const given = byKey.get(lineKey(line.sku))
+    const key = returnIdentityKey(line.sku, line.variantId)
+    const given = byKey.get(key) ?? byKey.get(lineKey(line.sku))
+    const variantId = String(line.variantId ?? '').trim()
     // No inspection row for a line means "received in full, undamaged".
     if (!given) {
-      out.push({ sku: line.sku, received: line.qty, accepted: line.qty, damaged: 0 })
+      out.push({
+        sku: line.sku,
+        ...(variantId ? { variantId } : {}),
+        received: line.qty,
+        accepted: line.qty,
+        damaged: 0,
+      })
       continue
     }
     const received = Math.min(given.received, line.qty)
     const damaged = Math.min(Math.max(given.damaged, 0), received)
     const accepted = Math.min(Math.max(given.accepted > 0 ? given.accepted : received - damaged, 0), received - damaged)
-    out.push({ sku: line.sku, received, accepted, damaged })
+    out.push({
+      sku: line.sku,
+      ...(variantId ? { variantId } : {}),
+      received,
+      accepted,
+      damaged,
+    })
   }
   return out
 }
@@ -444,11 +480,9 @@ export async function createSalesReturn(input: CreateReturnInput): Promise<Creat
         order.shopifyId ? eq(s.salesReturns.order, order.shopifyId) : sql`false`,
       ),
     )
-  const returned = aggregateReturnedBySku(priorRows)
-  const lines = summarizeReturnableLines(
-    Array.isArray(order.lineItems) ? (order.lineItems as OrderLineLike[]) : [],
-    returned,
-  )
+  const orderLines = Array.isArray(order.lineItems) ? (order.lineItems as OrderLineLike[]) : []
+  const returned = aggregateReturnedBySku(priorRows, orderLines)
+  const lines = summarizeReturnableLines(orderLines, returned)
   if (lines.length === 0) return { ok: false, status: 400, error: 'This order has no returnable items' }
 
   const parsed = parseReturnRequest(input.items, lines)
@@ -480,7 +514,13 @@ export async function createSalesReturn(input: CreateReturnInput): Promise<Creat
       reason: input.reason ? String(input.reason).slice(0, 200) : null,
       notes: input.notes ? String(input.notes).slice(0, 2000) : null,
       source: 'erp',
-      returnItems: parsed.items.map((it) => ({ sku: it.sku, product: it.product, qty: it.qty, amount: it.amount })),
+      returnItems: parsed.items.map((it) => ({
+        sku: it.sku,
+        ...(it.variantId ? { variantId: it.variantId } : {}),
+        product: it.product,
+        qty: it.qty,
+        amount: it.amount,
+      })),
       requestedAt: now,
       date: now,
       createdBy: input.createdBy ?? null,
@@ -506,7 +546,7 @@ export type SetReturnStatusResult =
       ok: true
       status: ReturnStatus
       restocked: number
-      inspection: Array<{ sku: string; received: number; accepted: number; damaged: number }>
+      inspection: Array<{ sku: string; received: number; accepted: number; damaged: number; variantId?: string }>
       /** Result of pushing the new ERP stock to Shopify (absent when no stock moved). */
       inventory?: ShopifyStockPush
     }
@@ -661,10 +701,14 @@ export async function setSalesReturnStatus(
       }
 
       const now = new Date().toISOString()
-      const requested = parseStoredReturnItems(row.returnItems).map((it) => ({ sku: it.sku, qty: it.qty }))
+      const requested = parseStoredReturnItems(row.returnItems).map((it) => ({
+        sku: it.sku,
+        variantId: it.variantId ?? null,
+        qty: it.qty,
+      }))
       let restocked = 0
       const patch: Record<string, unknown> = { status: target, updatedAt: now }
-      let inspection: Array<{ sku: string; received: number; accepted: number; damaged: number }> = []
+      let inspection: Array<{ sku: string; received: number; accepted: number; damaged: number; variantId?: string }> = []
 
       if (target === 'received') {
         inspection = normalizeInspection(requested, input.inspection)
@@ -700,23 +744,48 @@ export async function setSalesReturnStatus(
           (order?.locationId as string | null | undefined) ?? null,
           { excludeId: row.id },
         )
-        const planFor = (sku: string, qty: number) =>
-          planReturnRestock(invoiceItems, sku, qty, {
+        // Stored variant identity pins the bucket. The document SKU remains
+        // only the legacy fallback and a movement label; an authoritative
+        // variant with a renamed/blank SKU still resolves through its parent.
+        const ledgerSkus = new Map<string, string>()
+        for (const line of inspection) {
+          const variantId = String(line.variantId ?? '').trim()
+          if (!variantId || ledgerSkus.has(variantId)) continue
+          const [variant] = await tx
+            .select({ productId: s.productVariants.productId })
+            .from(s.productVariants)
+            .where(eq(s.productVariants.id, variantId))
+            .limit(1)
+          if (!variant) continue
+          const [parent] = await tx
+            .select({ sku: s.products.sku })
+            .from(s.products)
+            .where(eq(s.products.id, variant.productId))
+            .limit(1)
+          if (parent?.sku) ledgerSkus.set(variantId, String(parent.sku))
+        }
+        const planFor = (line: { sku: string; variantId?: string | null }, qty: number) => {
+          const key = returnIdentityKey(line.sku, line.variantId)
+          return planReturnRestock(invoiceItems, line.sku, qty, {
+            variantId: line.variantId ?? null,
             explicitLocationId: input.locationId ?? null,
             fallbackLocationId: (order?.locationId as string | null | undefined) ?? null,
-            prior: priorBySku.get(lineKey(sku)) ?? [],
+            prior: priorBySku.get(key) ?? priorBySku.get(lineKey(line.sku)) ?? [],
           })
+        }
         const receiptPlans = new Map<string, Array<{ qty: number; locationId?: string | null }>>()
         for (const line of inspection) {
           if (line.accepted <= 0) continue
-          const legs = planFor(line.sku, line.accepted)
-          receiptPlans.set(line.sku, legs)
+          const key = returnIdentityKey(line.sku, line.variantId)
+          const legs = planFor(line, line.accepted)
+          receiptPlans.set(key, legs)
           let lineRestocked = 0
+          const variantId = String(line.variantId ?? '').trim()
           for (const leg of legs) {
             if (leg.qty <= 0) continue
-            // A variant SKU resolves to its parent product inside applyStockMovement.
             const moved = await applyStockMovement({
-              sku: line.sku,
+              sku: variantId ? (ledgerSkus.get(variantId) ?? line.sku) : line.sku,
+              ...(variantId ? { variantId } : {}),
               qty: leg.qty,
               type: 'sale_return_in',
               ...(leg.locationId ? { locationId: leg.locationId } : {}),
@@ -730,16 +799,20 @@ export async function setSalesReturnStatus(
           }
           if (lineRestocked > 0) {
             restocked += lineRestocked
-            movedSkus.push(line.sku)
+            movedSkus.push(variantId ? (ledgerSkus.get(variantId) ?? line.sku) : line.sku)
           }
         }
         // Remember EXACTLY where each line was restocked so a later reject
         // undoes the same stores. Rows written before Phase 4 carry no plan
         // and re-derive through the same fallback rules at undo time.
-        patch.receivedItems = inspection.map((l) => ({
-          ...l,
-          ...(receiptPlans.has(l.sku) ? { restockPlan: receiptPlans.get(l.sku) } : {}),
-        }))
+        patch.receivedItems = inspection.map((l) => {
+          const key = returnIdentityKey(l.sku, l.variantId)
+          return {
+            ...l,
+            ...(l.variantId ? { variantId: l.variantId } : {}),
+            ...(receiptPlans.has(key) ? { restockPlan: receiptPlans.get(key) } : {}),
+          }
+        })
         patch.receivedAt = now
         patch.restocked = restocked > 0
       }
@@ -752,7 +825,12 @@ export async function setSalesReturnStatus(
         const { applyStockMovement } = await import('./stock')
         const { planReturnRestock } = await import('./invoiceReturn')
         const received = Array.isArray(row.receivedItems)
-          ? (row.receivedItems as Array<{ sku?: string; accepted?: number; restockPlan?: Array<{ qty?: number; locationId?: string | null }> }>)
+          ? (row.receivedItems as Array<{
+              sku?: string
+              variantId?: string | null
+              accepted?: number
+              restockPlan?: Array<{ qty?: number; locationId?: string | null }>
+            }>)
           : []
         const [order] = row.orderId
           ? await tx.select({ locationId: s.salesOrders.locationId }).from(s.salesOrders).where(eq(s.salesOrders.id, row.orderId)).limit(1)
@@ -760,21 +838,42 @@ export async function setSalesReturnStatus(
         const invoiceItems = row.invoiceId
           ? await tx.select().from(s.salesInvoiceItems).where(eq(s.salesInvoiceItems.invoiceId, row.invoiceId))
           : []
+        const undoSkus = new Map<string, string>()
+        for (const line of received) {
+          const variantId = String(line.variantId ?? '').trim()
+          if (!variantId || undoSkus.has(variantId)) continue
+          const [variant] = await tx
+            .select({ productId: s.productVariants.productId })
+            .from(s.productVariants)
+            .where(eq(s.productVariants.id, variantId))
+            .limit(1)
+          if (!variant) continue
+          const [parent] = await tx
+            .select({ sku: s.products.sku })
+            .from(s.products)
+            .where(eq(s.products.id, variant.productId))
+            .limit(1)
+          if (parent?.sku) undoSkus.set(variantId, String(parent.sku))
+        }
         for (const line of received) {
           const qty = Math.max(0, Math.floor(num(line.accepted)))
-          if (!line.sku || qty <= 0) continue
+          const sku = String(line.sku ?? '')
+          const variantId = String(line.variantId ?? '').trim()
+          if ((!sku && !variantId) || qty <= 0) continue
           const stored = Array.isArray(line.restockPlan) && line.restockPlan.length > 0 ? line.restockPlan : null
           const legs = input.locationId
             ? planReturnRestock([], '', qty, { explicitLocationId: input.locationId })
             : stored
               ? stored.map((l) => ({ qty: Math.max(0, Math.floor(num(l.qty))), locationId: l.locationId ?? null }))
-              : planReturnRestock(invoiceItems, line.sku, qty, {
+              : planReturnRestock(invoiceItems, sku, qty, {
+                  variantId: variantId || null,
                   fallbackLocationId: (order?.locationId as string | null | undefined) ?? null,
                 })
           for (const leg of legs) {
             if (leg.qty <= 0) continue
             await applyStockMovement({
-              sku: String(line.sku),
+              sku: variantId ? (undoSkus.get(variantId) ?? sku) : sku,
+              ...(variantId ? { variantId } : {}),
               qty: -leg.qty,
               type: 'count_adjust',
               ...(leg.locationId ? { locationId: leg.locationId } : {}),
@@ -785,7 +884,7 @@ export async function setSalesReturnStatus(
               tx,
             })
           }
-          movedSkus.push(String(line.sku))
+          movedSkus.push(variantId ? (undoSkus.get(variantId) ?? sku) : sku)
         }
         patch.receivedItems = null
         patch.receivedAt = null
@@ -838,10 +937,8 @@ export async function getOrderReturnStatus(orderId: string): Promise<
     .where(
       or(eq(s.salesReturns.orderId, order.id), order.shopifyId ? eq(s.salesReturns.order, order.shopifyId) : sql`false`),
     )
-  const lines = summarizeReturnableLines(
-    Array.isArray(order.lineItems) ? (order.lineItems as OrderLineLike[]) : [],
-    aggregateReturnedBySku(priorRows),
-  )
+  const orderLines = Array.isArray(order.lineItems) ? (order.lineItems as OrderLineLike[]) : []
+  const lines = summarizeReturnableLines(orderLines, aggregateReturnedBySku(priorRows, orderLines))
   return {
     ok: true,
     orderId: order.id,

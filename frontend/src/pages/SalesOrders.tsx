@@ -67,7 +67,7 @@ import { exportTable } from '@/lib/export'
 import type { Customer, Customer360, InventoryLocation, OrderEvent, OrderFullDetail, OrderStatus, Product, ProductVariant, SalesOrder } from '@/types'
 import { cn } from '@/lib/utils'
 import { formatCurrency, formatDate, formatDateTime, todayIST } from '@/lib/format'
-import { perUnitLinePrice, orderLinesTotal } from '@/lib/orderPricing'
+import { perUnitLinePrice, orderLinesTotal, orderLinePriceBreakdown } from '@/lib/orderPricing'
 
 const statusMeta: Record<OrderStatus, { label: string; variant: 'success' | 'warning' | 'danger' | 'muted' | 'info' | 'brand' }> = {
   imported: { label: 'Imported', variant: 'info' },
@@ -1946,8 +1946,19 @@ export default function SalesOrdersPage() {
                       // break out: its fixed ₹/pc IS the calculation, and the
                       // weight fields only record the physical item.
                       const isPieceRate = Boolean(li.pieceRate && li.pieceRate > 0)
+                      const addOnPerPiece = li.priceAdjustment ?? 0
+                      // An add-on-only line (zero making charge) still has a
+                      // GST-inclusive variant price worth breaking out.
                       const showBreakdown =
-                        !isPieceRate && Boolean(effWeightPerPiece > 0 && makingCharge > 0 && silverRate)
+                        !isPieceRate && Boolean(silverRate && effWeightPerPiece > 0 && (makingCharge > 0 || addOnPerPiece > 0))
+                      const breakdown = orderLinePriceBreakdown({
+                        silverRate,
+                        grams: billableGrams,
+                        makingCharge,
+                        priceAdjustment: addOnPerPiece,
+                        qty: li.qty,
+                        unitPrice: li.price,
+                      })
                       return (
                         <div key={li.key} className="rounded-lg border bg-muted/30 p-2.5">
                           <p className="mb-2 truncate text-[11px] font-medium text-muted-foreground">
@@ -2038,11 +2049,14 @@ export default function SalesOrdersPage() {
                                 </div>
                               ) : showBreakdown ? (
                                 <div className="mt-1 space-y-0.5 text-[10px] text-muted-foreground">
-                                  <div>Silver: {silverRate!.toFixed(2)} × {effWeightPerPiece} × {li.qty} = ₹{(silverRate! * billableGrams).toFixed(2)}</div>
-                                  <div>Making: {makingCharge.toFixed(2)} × {effWeightPerPiece} × {li.qty} = ₹{(makingCharge * billableGrams).toFixed(2)}</div>
-                                  <div>Subtotal: ₹{(silverRate! * billableGrams + makingCharge * billableGrams).toFixed(2)}</div>
-                                  <div>GST (3%): ₹{((silverRate! * billableGrams + makingCharge * billableGrams) * 0.03).toFixed(2)}</div>
-                                  <div className="font-medium">Total: ₹{((silverRate! * billableGrams + makingCharge * billableGrams) * 1.03).toFixed(2)}</div>
+                                  <div>Silver: {silverRate!.toFixed(2)} × {effWeightPerPiece} × {li.qty} = ₹{breakdown.silver.toFixed(2)}</div>
+                                  <div>Making: {makingCharge.toFixed(2)} × {effWeightPerPiece} × {li.qty} = ₹{breakdown.making.toFixed(2)}</div>
+                                  {breakdown.addOn > 0 ? (
+                                    <div>Add-on (incl. GST): ₹{breakdown.addOn.toFixed(2)} ÷ {1 + 3 / 100} = ₹{breakdown.taxableAddOn.toFixed(2)} taxable</div>
+                                  ) : null}
+                                  <div>Subtotal: ₹{breakdown.taxable.toFixed(2)}</div>
+                                  <div>GST (3%): ₹{breakdown.gst.toFixed(2)}</div>
+                                  <div className="font-medium">Total: ₹{breakdown.total.toFixed(2)}</div>
                                 </div>
                               ) : null}
                             </div>

@@ -50,7 +50,7 @@ test(
       // The sale itself deducted stock for 5 pieces before the sale: A×3, B×2.
       await db!.insert(schema.salesInvoices).values({
         id: invoiceId, number: `${marker}-INV`, customer: 'Test Customer', paymentStatus: 'paid',
-        status: 'paid', date: new Date().toISOString(), grandTotal: 500,
+        status: 'paid', date: new Date().toISOString(), subtotal: 500, gst: 3, gstAmount: 15, grandTotal: 515,
       })
       await db!.insert(schema.salesInvoiceItems).values([
         { id: `${marker}-ia`, invoiceId, product: 'Product A', sku: skuA, qty: 3, amount: 300 },
@@ -62,7 +62,9 @@ test(
       const first = await runReturn([{ sku: skuA, qty: 1 }])
       assert.ok(first.ok, JSON.stringify(first.ok ? {} : (first as { error?: string }).error))
       const r1 = first.ok ? first.result : null
-      assert.equal(r1!.amount, 100)
+      // A credit note reverses the customer's payable value: the ₹100 ex-GST
+      // line plus its ₹3 GST — not just the old ex-GST-only amount.
+      assert.equal(r1!.amount, 103)
       assert.equal(r1!.status, 'partially_returned')
       assert.deepEqual(r1!.lines.map((l) => [l.sku, l.returned, l.remaining]), [
         [skuA, 1, 2], [skuB, 0, 2],
@@ -143,51 +145,6 @@ test(
 )
 
 test(
-  'invoice returns: credit note is GST-inclusive and discounts are credited proportionally',
-  { skip: testUrl ? false : 'INVOICE_RETURN_TEST_DATABASE_URL is not set' },
-  async () => {
-    process.env.DATABASE_URL = testUrl as string
-
-    const { db, schema } = await import('../db/client')
-    const invoiceReturn = await import('../invoiceReturn')
-    const { eq } = await import('drizzle-orm')
-    assert.ok(db, 'test database client did not initialize')
-
-    const marker = `retgst-${Date.now()}`
-    const invoiceId = `${marker}-inv`
-    const sku = `${marker}-A`
-
-    const runReturn = async (qty: number) =>
-      db!.transaction(async (tx) => {
-        await tx.select({ id: schema.salesInvoices.id }).from(schema.salesInvoices).where(eq(schema.salesInvoices.id, invoiceId)).limit(1).for('update')
-        return invoiceReturn.applyInvoiceReturn(tx, invoiceId, { items: [{ sku, qty }], restock: false })
-      })
-
-    try {
-      await db!.insert(schema.salesInvoices).values({
-        id: invoiceId, number: `${marker}-INV`, customer: 'GST Customer', paymentStatus: 'paid',
-        status: 'paid', date: new Date().toISOString(),
-        subtotal: 1000, gst: 18, gstAmount: 180, discount: 100, grandTotal: 1080,
-      })
-      await db!.insert(schema.salesInvoiceItems).values([
-        { id: `${marker}-ia`, invoiceId, product: 'Product A', sku, qty: 2, amount: 1000 },
-      ])
-
-      // Each piece is 500 ex-GST. The invoice collects 18% GST and gives a 100
-      // discount after tax, so the receivable is 1080: one piece credits
-      // 500 × (1080/1000) = 540 — GST-inclusive and discount-adjusted.
-      const first = await runReturn(1)
-      assert.ok(first.ok)
-      if (first.ok) assert.equal(first.result.amount, 540)
-
-      const second = await runReturn(1)
-      assert.ok(second.ok)
-      if (second.ok) assert.equal(second.result.amount, 540)
-    } finally {
-      await db!.delete(schema.salesInvoiceItems).where(eq(schema.salesInvoiceItems.invoiceId, invoiceId))
-      await db!.delete(schema.salesReturns).where(eq(schema.salesReturns.invoiceId, invoiceId))
-      await db!.delete(schema.payments).where(eq(schema.payments.ref, `${marker}-INV`))
-      await db!.delete(schema.salesInvoices).where(eq(schema.salesInvoices.id, invoiceId))
     }
   },
 )

@@ -183,8 +183,8 @@ test(
         locA,
       )
 
-      // A credit note reverses ₹300 incl GST (₹291.26 ex GST) and one unit's
-      // ₹100 of COGS — not the whole invoice and not its sales price.
+      // A credit note stores ₹300 incl GST (₹291.26 ex GST in return_items)
+      // and one unit's ₹100 of COGS — not the whole invoice or its sales price.
       await db!.insert(schema.salesReturns).values({
         id: returnId,
         number: `${marker}-RETURN`,
@@ -192,7 +192,7 @@ test(
         status: 'processed',
         date: now,
         amount: 300,
-        returnItems: [{ sku: skuWeight, qty: 1, amount: 300 }],
+        returnItems: [{ sku: skuWeight, qty: 1, amount: 291.26 }],
       })
 
       // Stock sitting in inventory is NOT an expense of the period. An

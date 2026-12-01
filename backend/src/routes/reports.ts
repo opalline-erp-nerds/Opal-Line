@@ -5,6 +5,7 @@ import { getRawClient } from '../db/client'
 import { requirePermission } from '../rbac'
 import { requireAuth } from '../sessions'
 import { logger } from '../logger'
+import { splitGstEvenly } from '../invoiceTotals'
 
 export const reportsRouter = Router()
 
@@ -129,6 +130,7 @@ reportsRouter.get('/gst-reconciliation', requireAuth, requirePermission('reports
     const totalSalesGST = Number(salesTotals?.gst_amount ?? 0)
     const totalPurchaseITC = Number(purchaseTotals?.total_tax ?? 0)
     const netGstPayable = totalSalesGST - totalPurchaseITC
+    const salesSplit = splitGstEvenly(totalSalesGST)
 
     res.json({
       period: { from: dates.from, to: dates.to },
@@ -137,8 +139,8 @@ reportsRouter.get('/gst-reconciliation', requireAuth, requirePermission('reports
         taxableValue: Number(salesTotals?.taxable_value ?? 0),
         gstAmount: totalSalesGST,
         grandTotal: Number(salesTotals?.grand_total ?? 0),
-        cgst: Math.round(totalSalesGST / 2 * 100) / 100,
-        sgst: Math.round(totalSalesGST / 2 * 100) / 100,
+        cgst: salesSplit.cgst,
+        sgst: salesSplit.sgst,
         igst: 0,
       },
       purchases: {
@@ -148,14 +150,18 @@ reportsRouter.get('/gst-reconciliation', requireAuth, requirePermission('reports
         grandTotal: Number(purchaseTotals?.grand_total ?? 0),
       },
       netGstPayable,
-      rateBreakup: salesByRate.map((r: any) => ({
-        gstRate: Number(r.gst_rate ?? 0),
-        taxableValue: Number(r.taxable_value ?? 0),
-        gstAmount: Number(r.gst_amount ?? 0),
-        cgst: Math.round(Number(r.gst_amount ?? 0) / 2 * 100) / 100,
-        sgst: Math.round(Number(r.gst_amount ?? 0) / 2 * 100) / 100,
-        igst: 0,
-      })),
+      rateBreakup: salesByRate.map((r: any) => {
+        const rateGst = Number(r.gst_amount ?? 0)
+        const rateSplit = splitGstEvenly(rateGst)
+        return {
+          gstRate: Number(r.gst_rate ?? 0),
+          taxableValue: Number(r.taxable_value ?? 0),
+          gstAmount: rateGst,
+          cgst: rateSplit.cgst,
+          sgst: rateSplit.sgst,
+          igst: 0,
+        }
+      }),
     })
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error'

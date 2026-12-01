@@ -11,8 +11,6 @@ import {
 } from '../scanCode'
 import { findProductsBySku, generateUniqueSku, productCodeSettings } from '../lib/skuIdentity'
 import { isGenericSku, migrationWarnings, planSkuMigration, type SkuReferences } from '../lib/skuMigration'
-import { DEFAULT_LOCATION_ID, applyStockMovement, assertStockAvailable, availableAtLocation, ensureDefaultLocation, InsufficientStockError, levelAt, resolveMovementLocation, setStockTotalTo, type StockSkuResolution, type Tx } from '../stock'
-import { collectedByInvoice, invoiceOutstanding, OPEN_INVOICE_WHERE } from '../outstanding'
 import { applyInvoiceReturn, aggregateReturnedBySku, nextInvoiceStatus, summarizeReturnLines } from '../invoiceReturn'
 import { computeUserPermissions, isSuperAdminUser, requirePermission, roleGrantsAnyModule } from '../rbac'
 import {
@@ -40,7 +38,7 @@ import {
   toAgingIso,
   type AgingBucketKey,
 } from '../lib/stockAging'
-import { invoiceTotals } from '../invoiceTotals'
+import { gstOn, invoiceTotals } from '../invoiceTotals'
 import { normalizeInvoicePayment, normalizeInvoicePaymentPatch } from '../invoicePayment'
 import { fixedPieceRateFor } from '../orderPricing'
 import {
@@ -48,7 +46,7 @@ import {
   pieceRateTaxableAmount,
   weightTaxableAmount,
 } from '../variantPricing'
-import { buildStockCountRows, stockCountDelta, stockAtLocation } from '../stockCount'
+import { buildStockCountRows, stockCountDelta, stockCountVariantMismatch, stockAtLocation } from '../stockCount'
 import { splitQtyAcrossVariants } from '../lib/variantSplit'
 import { pushInventoryToShopify, getLatestSilverRate, isDefaultVariantRow } from '../shopify'
 import { queueProductOutbound } from '../shopifyOutbound'
@@ -687,6 +685,11 @@ dbRouter.post('/products/labels/zpl', requirePermission('inventory', 'view'), as
       showWeight: req.body?.showWeight !== false,
       showQR: req.body?.showQR !== false && req.body?.qr !== 'false',
       showBrand: req.body?.showBrand !== false,
+      // Both the JSON booleans from the label page and the legacy query-style
+      // string values are accepted; an omitted field defaults to shown.
+      showName: req.body?.showName !== false && req.body?.name !== 'false',
+      showSku: req.body?.showSku !== false && req.body?.sku !== 'false',
+      showCategory: req.body?.showCategory !== false && req.body?.category !== 'false',
       ...(brandName ? { brand: brandName } : {}),
     })
     const zpl = renderZpl(products, opts)
@@ -1302,6 +1305,23 @@ dbRouter.post('/inventory/stock-count', requirePermission('inventory', 'edit'), 
     if (!locationId) return res.status(400).json({ error: `Unknown location "${locationRaw}"` })
 
     const { rows, errors } = buildStockCountRows(counts)
+
+    // A variant count may only move the variant owned by the submitted product.
+    // Reject the whole payload BEFORE movements are posted: otherwise a foreign
+    // variant silently credits/debits a different product's ledger bucket.
+    const variantIds = [...new Set(rows.flatMap((c) => (c.variantId ? [c.variantId] : [])))]
+    if (variantIds.length > 0) {
+      const owners = new Map(
+        (await db!
+          .select({ id: s.productVariants.id, productId: s.productVariants.productId })
+          .from(s.productVariants)
+          .where(inArray(s.productVariants.id, variantIds)))
+          .map((v) => [v.id, v.productId] as const),
+      )
+      const mismatch = stockCountVariantMismatch(rows, owners)
+      if (mismatch) return res.status(400).json({ error: mismatch })
+    }
+
     let applied = 0
     for (const c of rows) {
       try {
@@ -1315,11 +1335,16 @@ dbRouter.post('/inventory/stock-count', requirePermission('inventory', 'edit'), 
           continue
         }
         // What is on hand AT the counted location: for a variant count, that
-        // variant's row; otherwise every variant's row summed. Reading a single
-        // stock_levels row (which is what this did) counted only ONE variant of
-        // a multi-variant product and so "corrected" the others.
+        // variant's row; otherwise every variant's row summed. A product that
+        // has never been ledgered still owns products.stock at the default
+        // store, so use the canonical adopted share instead of raw levelAt —
+        // otherwise the first count double-counts the opening balance.
         const variantId = c.variantId ?? null
-        const current = await levelAt(db!, product.id, locationId, variantId)
+        const current = await availableAtLocation(db!, {
+          productId: product.id,
+          ledgerSku: String(product.sku ?? ''),
+          ...(variantId ? { variantId } : {}),
+        }, locationId)
         const delta = stockCountDelta(current, c.counted, mode)
         if (delta === 0) {
           applied++
@@ -1790,7 +1815,7 @@ function respondInsufficientStock(res: Response, err: unknown, location?: { id: 
   return true
 }
 
-export function normalizeInvoiceItems(raw: unknown, defaultSilverRate?: number): Array<Record<string, unknown>> {
+export function normalizeInvoiceItems(raw: unknown, defaultSilverRate?: number, gstRate = 3): Array<Record<string, unknown>> {
   if (!Array.isArray(raw)) return []
   return raw
     .map((it) => {
@@ -1828,18 +1853,20 @@ export function normalizeInvoiceItems(raw: unknown, defaultSilverRate?: number):
       const effectiveSilverRate = managedRate > 0 ? managedRate : providedSilverRate
       row.silverRate = effectiveSilverRate
       row.makingCharge = num(item.makingCharge, 0)
-      row.tax = num(item.tax, 0)
+      // `tax` is money, never client input. Delete the whitelisted copy first —
+      // a tampered payload carrying tax=9999 must not reach sales_invoice_items.
+      delete row.tax
       const weight = num(item.weight, 0)
       const makingChargePerGram = num(item.makingCharge, 0)
       if (weight > 0 && effectiveSilverRate > 0) {
-        // Correct formula: amount = weight × (silverRate + makingChargePerGram)
-        // + the add-on's share of the taxable value (addOn × qty ÷ 1.03). This
-        // matches computeSellingPrice's ex-GST base and keeps the customer's
-        // final payable exactly base + add-on once GST is re-added by totals.
-        row.amount = weightTaxableAmount(weight, effectiveSilverRate, makingChargePerGram, addOn, row.qty)
+        // amount = weight × (silverRate + makingChargePerGram) + the add-on's
+        // share of the taxable value at THIS invoice's GST rate.
+        row.amount = weightTaxableAmount(weight, effectiveSilverRate, makingChargePerGram, addOn, row.qty, gstRate)
       } else {
         row.amount = num(item.amount, 0)
       }
+      // Same formula as orderPricing.ts: line tax = taxable amount × rate.
+      row.tax = gstOn(num(row.amount, 0), gstRate)
       return row
     })
     .filter((it) => String(it.sku) !== '' || String(it.product) !== '')
@@ -1857,11 +1884,13 @@ export interface PieceRateResolution {
  * A Piece Rate Product bills at its fixed rate × qty: the silver-rate
  * calculation (weight × rate + making charge) does not apply. The add-on is
  * GST-INCLUSIVE and rides on the same fixed price, so the taxable amount is
- * `(fixed + addOn) × qty ÷ 1.03`; header totals add the 3% back.
+ * `(fixed + addOn) × qty ÷ (1 + rate/100)`; header totals add GST back at the
+ * same rate.
  */
 export function applyPieceRateItems<T extends Record<string, unknown>>(
   items: T[],
   ratesBySku: Map<string, PieceRateResolution>,
+  gstRate = 3,
 ): Array<T & { priceAdjustment?: number | null }> {
   if (ratesBySku.size === 0) return items as Array<T & { priceAdjustment?: number | null }>
   return items.map((it) => {
@@ -1869,12 +1898,14 @@ export function applyPieceRateItems<T extends Record<string, unknown>>(
     if (!resolution || !(resolution.fixed > 0)) return it
     const qty = Math.max(1, Math.floor(num(it.qty, 1)))
     const addOn = round2(resolution.addOn)
+    const amount = pieceRateTaxableAmount(resolution.fixed, addOn, qty, gstRate)
     return {
       ...it,
       silverRate: 0,
       makingCharge: 0,
       priceAdjustment: addOn > 0 ? addOn : null,
-      amount: pieceRateTaxableAmount(resolution.fixed, addOn, qty),
+      amount,
+      tax: gstOn(amount, gstRate),
     } as T & { priceAdjustment?: number | null }
   })
 }
@@ -1946,6 +1977,7 @@ export function pieceRateMapFor(
 export async function applyPieceRateInvoiceItems<T extends Record<string, unknown>>(
   items: T[],
   client: any = db,
+  gstRate = 3,
 ): Promise<T[]> {
   if (items.length === 0 || !client) return items
   const skus = [...new Set(items.map((it) => String(it.sku ?? '').trim()).filter(Boolean))]
@@ -1988,7 +2020,7 @@ export async function applyPieceRateInvoiceItems<T extends Record<string, unknow
         ? or(inArray(s.products.sku, skus), inArray(s.products.id, parentIds))
         : inArray(s.products.sku, skus),
     )
-  return applyPieceRateItems(items, pieceRateMapFor(skus, rows, variants))
+  return applyPieceRateItems(items, pieceRateMapFor(skus, rows, variants), gstRate)
 }
 
 // Duplicate an existing invoice into a fresh draft (same items/customer, new number, no payment)
@@ -2079,7 +2111,10 @@ dbRouter.post('/invoices', requirePermission('sales', 'create'), async (req, res
     }
     const silverRate = latestRate.rate
 
-    const items = await applyPieceRateInvoiceItems(normalizeInvoiceItems(body.items, silverRate))
+    // Resolve the header rate BEFORE pricing lines: it drives both the
+    // GST-inclusive add-on back-out and every authoritative line tax.
+    const gst = num(body.gst, 3)
+    const items = await applyPieceRateInvoiceItems(normalizeInvoiceItems(body.items, silverRate, gst), db, gst)
     const clean = sanitize(body, s.salesInvoices)
     delete clean.id
     delete clean.items
@@ -2095,7 +2130,6 @@ dbRouter.post('/invoices', requirePermission('sales', 'create'), async (req, res
     if (!clean.date) clean.date = new Date().toISOString()
 
     const hasItems = items.length > 0
-    const gst = num(body.gst, 3)
     const subtotal = hasItems ? round2(items.reduce((a, it) => a + num(it.amount, 0), 0)) : num(clean.subtotal, 0)
     const discount = num(body.discount, 0)
     // Canonical totals: GST on the subtotal, discount off the grand total.
@@ -2105,7 +2139,7 @@ dbRouter.post('/invoices', requirePermission('sales', 'create'), async (req, res
     // Keep the header components equal to the subtotal even when a variant
     // add-on (or a fixed piece rate) is folded into the line amount.
     const components = hasItems
-      ? invoiceComponentTotals(items)
+      ? invoiceComponentTotals(items, gst)
       : { silverValue: num(clean.silverValue, 0), makingCharge: num(clean.makingCharge, 0) }
     const silverValue = components.silverValue
     const makingCharge = components.makingCharge
@@ -2200,7 +2234,9 @@ dbRouter.patch('/invoices/:id', requirePermission('sales', 'edit'), async (req, 
       // the locked row lets a refund/status change update the state without
       // erasing a real method or gateway id that was saved earlier.
       Object.assign(clean, normalizeInvoicePaymentPatch(body, existing))
-      const items = await applyPieceRateInvoiceItems(normalizeInvoiceItems(body.items, silverRate), tx)
+      // Same rate for the add-on back-out, the line taxes and the header.
+      const gst = num(body.gst, num(existing.gst, 3))
+      const items = await applyPieceRateInvoiceItems(normalizeInvoiceItems(body.items, silverRate, gst), tx, gst)
       if (items.length > 0) {
         // First, restore old stock — each line back to THE STORE IT WAS
         // FULFILLED FROM (Phase 4); historical items (NULL location) restore
@@ -2251,11 +2287,10 @@ dbRouter.patch('/invoices/:id', requirePermission('sales', 'edit'), async (req, 
           })
           await applyStockDelta(tx, String(it.sku ?? ''), -num(it.qty, 0), loc, String(it.variantId ?? '') || null)
         }
-        const gst = num(body.gst, num(existing.gst, 3))
         const subtotal = round2(items.reduce((a, it) => a + num(it.amount, 0), 0))
         const discount = num(body.discount, num(existing.discount, 0))
         const { gstAmount, grandTotal } = invoiceTotals(subtotal, gst, discount)
-        const components = invoiceComponentTotals(items)
+        const components = invoiceComponentTotals(items, gst)
         const silverValue = components.silverValue
         const makingCharge = components.makingCharge
         clean.subtotal = subtotal
@@ -3067,7 +3102,7 @@ dbRouter.get('/invoices/:id/return-status', requirePermission('sales', 'view'), 
     const priorRows = await db!.select({ status: s.salesReturns.status, returnItems: s.salesReturns.returnItems, amount: s.salesReturns.amount })
       .from(s.salesReturns)
       .where(eq(s.salesReturns.invoiceId, invoice.id))
-    const returned = aggregateReturnedBySku(priorRows)
+    const returned = aggregateReturnedBySku(priorRows, invItems)
     const lines = summarizeReturnLines(invItems, returned)
     // Amount credited so far = sum of every non-cancelled credit note's payload.
     const totalReturnedAmount = Math.round(priorRows
@@ -3873,17 +3908,98 @@ dbRouter.get('/orders/:id/events', requirePermission('sales', 'view'), async (re
   }
 })
 
+// A text value that can actually identify a row: null for blank/whitespace so
+// it can never be used as a `customer = ''` join key.
+const nonBlankText = (value: unknown): string | null => {
+  if (value === null || value === undefined) return null
+  const text = String(value).trim()
+  return text === '' ? null : text
+}
+
 // ─── Customer 360: everything about one customer in a single call ───────────
-dbRouter.get('/customers/:name/summary', requirePermission('sales', 'view'), async (req, res) => {
+dbRouter.get('/customers/:id/summary', requirePermission('sales', 'view'), async (req, res) => {
   if (!requireDb(res)) return
   try {
-    const customer = routeParam(req.params.name)
-    const [orders, invoices, dues, pays] = await Promise.all([
-      db!.select().from(s.salesOrders).where(eq(s.salesOrders.customer, customer)).orderBy(desc(s.salesOrders.date)).limit(25),
-      db!.select().from(s.salesInvoices).where(eq(s.salesInvoices.customer, customer)).orderBy(desc(s.salesInvoices.date)).limit(25),
-      db!.select().from(s.salesInvoices).where(sql`${s.salesInvoices.customer} = ${customer} and ${s.salesInvoices.paymentStatus} is distinct from 'paid' and ${s.salesInvoices.status} is distinct from 'cancelled' and ${s.salesInvoices.status} is distinct from 'refunded'`),
-      db!.select().from(s.payments).where(eq(s.payments.customer, customer)).orderBy(desc(s.payments.date)).limit(15),
-    ])
+    const key = routeParam(req.params.id)
+    const keyName = nonBlankText(key)
+    // Stable id first: Shopify-redacted customers can have a blank name, and
+    // two rows can share one. Legacy callers still send a name (bookings and
+    // the order card), so resolve that to the stored row as a fallback — but
+    // never for a blank/whitespace key, which would pick an arbitrary redacted
+    // customer. An unknown key is a real 404.
+    const rows = await db!
+      .select({
+        id: s.customers.id,
+        name: s.customers.name,
+        email: s.customers.email,
+        phone: s.customers.phone,
+        shopifyId: s.customers.shopifyId,
+      })
+      .from(s.customers)
+      .where(keyName ? or(eq(s.customers.id, key), eq(s.customers.name, key)) : eq(s.customers.id, key))
+      .limit(2)
+    const row = rows.find((c) => c.id === key) ?? rows[0]
+    if (!row) return res.status(404).json({ error: 'Customer not found' })
+
+    const customer = String(row.name ?? '')
+    const name = nonBlankText(customer)
+    const shopifyId = nonBlankText(row.shopifyId)
+    const email = nonBlankText(row.email)
+    const phone = nonBlankText(row.phone)
+
+    // A blank name is not an identity: never aggregate unrelated rows that
+    // merely stored `customer = ''` / `'   '`. Use only non-empty stable
+    // identifiers, and skip the query entirely when none exists.
+    const orderMatch: SQL[] = []
+    if (name) orderMatch.push(eq(s.salesOrders.customer, customer))
+    if (shopifyId) orderMatch.push(sql`trim(${s.salesOrders.customerShopifyId}) = ${shopifyId}`)
+    if (email) orderMatch.push(sql`lower(trim(${s.salesOrders.customerEmail})) = lower(${email})`)
+    if (phone) orderMatch.push(sql`trim(${s.salesOrders.customerPhone}) = ${phone}`)
+    const orders = orderMatch.length
+      ? await db!.select().from(s.salesOrders).where(or(...orderMatch)).orderBy(desc(s.salesOrders.date)).limit(25)
+      : []
+
+    const invoiceMatch: SQL[] = []
+    if (name) invoiceMatch.push(eq(s.salesInvoices.customer, customer))
+    if (email) invoiceMatch.push(sql`lower(trim(${s.salesInvoices.customerEmail})) = lower(${email})`)
+    if (phone) invoiceMatch.push(sql`trim(${s.salesInvoices.customerPhone}) = ${phone}`)
+    // Invoices created from a Shopify order or an existing local order carry
+    // the order's display id / invoice number even when the redacted name and
+    // contact fields are empty.
+    const orderShopifyIds = [...new Set(orders.map((o) => nonBlankText(o.shopifyId)).filter((v): v is string => v !== null))]
+    const orderInvoiceNumbers = [...new Set(orders.map((o) => nonBlankText(o.invoice)).filter((v): v is string => v !== null))]
+    if (orderShopifyIds.length) invoiceMatch.push(inArray(s.salesInvoices.shopifyOrder, orderShopifyIds))
+    if (orderInvoiceNumbers.length) invoiceMatch.push(inArray(s.salesInvoices.number, orderInvoiceNumbers))
+
+    const invoiceWhere = invoiceMatch.length ? or(...invoiceMatch) : null
+    const invoices = invoiceWhere
+      ? await db!.select().from(s.salesInvoices).where(invoiceWhere).orderBy(desc(s.salesInvoices.date)).limit(25)
+      : []
+    const dues = invoiceWhere
+      ? await db!.select().from(s.salesInvoices).where(and(
+          invoiceWhere,
+          sql`${s.salesInvoices.paymentStatus} is distinct from 'paid'`,
+          sql`${s.salesInvoices.status} is distinct from 'cancelled'`,
+          sql`${s.salesInvoices.status} is distinct from 'refunded'`,
+        ))
+      : []
+
+    // Payments have no contact columns; for redacted customers they are
+    // reachable only through the invoices (or orders) already proven to belong
+    // to this customer.
+    const invoiceNumbers = [...new Set([
+      ...invoices.map((i) => nonBlankText(i.number)).filter((v): v is string => v !== null),
+      ...orderInvoiceNumbers,
+    ])]
+    const gatewayRefs = [...new Set(invoices.map((i) => nonBlankText(i.paymentId)).filter((v): v is string => v !== null))]
+    const paymentMatch: SQL[] = []
+    if (name) paymentMatch.push(eq(s.payments.customer, customer))
+    if (invoiceNumbers.length) paymentMatch.push(inArray(s.payments.invoice, invoiceNumbers))
+    if (gatewayRefs.length) paymentMatch.push(inArray(s.payments.ref, gatewayRefs))
+    const pays = paymentMatch.length
+      ? await db!.select().from(s.payments).where(or(...paymentMatch)).orderBy(desc(s.payments.date)).limit(15)
+      : []
+
     const lifetimeValue = Math.round(orders.reduce((a, o) => a + Number(o.value ?? 0), 0) * 100) / 100
     // What this customer actually still owes (Phase 5.2): per invoice,
     // grandTotal − collected — a booking advance credited at conversion and
@@ -5041,6 +5157,7 @@ dbRouter.post('/purchase-returns', requirePermission('purchase', 'create'), asyn
     )
     res.status(201).json({ ...stripHash(result.row), lines, linesSaved: result.saved.lines, reversedSkus: result.saved.reversed })
   } catch (err) {
+    if (respondInsufficientStock(res, err)) return // the transaction already rolled back
     const msg = err instanceof Error ? err.message : 'Unknown error'
     logger.error({ err }, 'purchase return create failed')
     const isDuplicate = /unique|duplicate key/i.test(`${msg} ${(err as { cause?: unknown })?.cause instanceof Error ? (err as Error & { cause: Error }).cause.message : ''}`)
@@ -5087,6 +5204,7 @@ dbRouter.patch('/purchase-returns/:id', requirePermission('purchase', 'edit'), a
     await import('../accounting/hooks').then(({ queuePurchaseReturnJournal }) => queuePurchaseReturnJournal(updated.id, req.userId ?? null)).catch((err) => logger.warn({ err, returnId: updated.id }, 'Failed to sync purchase return journal'))
     res.json({ ...stripHash(updated), stockMoved: moved })
   } catch (err) {
+    if (respondInsufficientStock(res, err)) return // the transaction already rolled back
     const msg = err instanceof Error ? err.message : 'Unknown error'
     logger.error({ err }, 'purchase return update failed')
     res.status(500).json({ error: msg })
@@ -5997,8 +6115,14 @@ async function transferWithin(
   // sales then serialize on the same row instead of both trusting a stale balance.
   await tx.select({ id: s.products.id }).from(s.products).where(eq(s.products.id, product.id)).for('update')
   // Availability is the SOURCE's balance for THIS variant (the product's total
-  // at that location for a variant-less product-level transfer).
-  const available = await levelAt(tx, product.id, from, variantId)
+  // at that location for a variant-less product-level transfer). At the default
+  // store a never-ledgered product's products.stock is adoptable, so raw
+  // levelAt would wrongly report zero and block a legitimate first transfer.
+  const available = await availableAtLocation(tx, {
+    productId: product.id,
+    ledgerSku: sku,
+    ...(variantId ? { variantId } : {}),
+  }, from)
   if (available < qty) {
     const what = variantId ? ' of this variant' : ''
     throw Object.assign(
@@ -6098,7 +6222,10 @@ dbRouter.post('/inventory/transfers/:id/dispatch', requirePermission('inventory'
       // re-guessing from the parent product.
       const target = await resolveTransferStock(tx, transfer)
       if (!target) throw Object.assign(new Error(`Unknown SKU ${sku}`), { status: 400 })
-      const available = await levelAt(tx, target.productId, from, target.variantId)
+      const available = await availableAtLocation(tx, {
+        ...target,
+        variantId: target.variantId ?? undefined,
+      }, from)
       if (available < Number(transfer.qty ?? 0)) {
         throw Object.assign(new Error(`Only ${available} in stock at ${transfer.from}, tried to move ${transfer.qty}`), { status: 400 })
       }
@@ -6897,22 +7024,14 @@ dbRouter.patch('/products/:id/stock', requirePermission('inventory', 'edit'), as
     }
 
     const locationId = await resolveMovementLocation(requestedLocation)
-    // What is on hand AT this location — every variant's row summed, or the
-    // one variant's own row. Reading a single stock_levels row counted only
-    // one variant of a multi-variant product.
-    let current = await levelAt(db!, product.id, locationId, variantId)
-    if (current === 0) {
-      const [anywhere] = await db!
-        .select({ locationId: s.stockLevels.locationId })
-        .from(s.stockLevels)
-        .where(eq(s.stockLevels.productId, product.id))
-        .limit(1)
-      if (!anywhere && locationId === DEFAULT_LOCATION_ID) {
-        current = variantId
-          ? stockAtLocation((await db!.select({ stock: s.productVariants.stock }).from(s.productVariants).where(eq(s.productVariants.id, variantId)).limit(1))[0]?.stock)
-          : stockAtLocation(product.stock)
-      }
-    }
+    // Read the canonical adopted share, not the product_variants.stock mirror:
+    // the mirror can be stale, and a never-ledgered multi-variant product's
+    // opening stock is split by preLedgerShares, not by those mirror values.
+    const current = await availableAtLocation(db!, {
+      productId: product.id,
+      ledgerSku: sku,
+      ...(variantId ? { variantId } : {}),
+    }, locationId)
 
     const delta = target - current
     if (delta === 0) {

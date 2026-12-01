@@ -1,5 +1,4 @@
 import PDFDocument from 'pdfkit'
-import { asc, sql } from 'drizzle-orm'
 import { db } from './db/client'
 import * as schema from './db/schema'
 import { logger } from './logger'
@@ -32,9 +31,6 @@ export async function collectDues(): Promise<CustomerDue[]> {
       oldestDate: sql<string | null>`min(${schema.salesInvoices.date})::text`,
     })
     .from(schema.salesInvoices)
-    .where(OPEN_INVOICE_WHERE)
-    .groupBy(sql`coalesce(nullif(trim(${schema.salesInvoices.customer}), ''), 'Unknown')`)
-    .orderBy(sql`coalesce(sum(${UNPAID_INVOICE}), 0) desc`)
 
   const withInvoices = await db
     .select({
@@ -43,7 +39,6 @@ export async function collectDues(): Promise<CustomerDue[]> {
       date: schema.salesInvoices.date,
     })
     .from(schema.salesInvoices)
-    .where(OPEN_INVOICE_WHERE)
     .orderBy(asc(schema.salesInvoices.date))
 
   const numbersByCustomer = new Map<string, string[]>()
