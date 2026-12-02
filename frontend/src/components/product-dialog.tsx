@@ -9,7 +9,7 @@ import { Switch } from '@/components/ui/switch'
 import { AppDialog } from '@/components/ui/app-dialog'
 import { toast } from '@/components/ui/confirm'
 import { dbApi, shopifyApi, uploadsApi } from '@/lib/api'
-import { hasRealOptions } from '@/lib/productVariants'
+import { hasRealOptions, variantAddOn } from '@/lib/productVariants'
 import { formatLocationLabel, rowLocationLabel } from '@/lib/locations'
 import {
   CATEGORY_PREFIX,
@@ -423,7 +423,9 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
             title: v.title ?? '',
             optionValues: Array.isArray(v.optionValues) ? v.optionValues : [],
             sku: v.sku ?? '',
-            price: v.sellingPrice != null ? String(v.sellingPrice) : '',
+            // Re-open on the ADD-ON, never on the effective price stored in
+            // sellingPrice — otherwise a second Save would add ₹200 twice.
+            price: String(variantAddOn(v)),
             compareAtPrice: v.compareAtPrice != null ? String(v.compareAtPrice) : '',
             stock: String(Math.floor(Number(v.stock) || 0)),
           })),
@@ -961,15 +963,22 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
       if (hasVariants) {
         const res = await dbApi.saveProductVariants(saved.id, {
           options: options.map((o) => ({ name: o.name.trim(), values: o.values.map((v) => v.trim()).filter(Boolean) })),
-          variants: variants.map((v) => ({
-            id: v.id,
-            title: v.title,
-            optionValues: v.optionValues,
-            sku: v.sku.trim(),
-            sellingPrice: parseFloat(v.price) || undefined,
-            compareAtPrice: parseFloat(v.compareAtPrice) || undefined,
-            stock: Math.max(0, Math.floor(parseInt(v.stock, 10) || 0)),
-          })),
+          variants: variants.map((v) => {
+            // The input is the ADD-ON, not the final price. Persist both the
+            // durable delta and the effective price so every consumer (detail,
+            // Shopify, sales) reads one unambiguous number.
+            const addOn = Math.max(0, Math.round((parseFloat(v.price) || 0) * 100) / 100)
+            return {
+              id: v.id,
+              title: v.title,
+              optionValues: v.optionValues,
+              sku: v.sku.trim(),
+              priceAdjustment: addOn,
+              sellingPrice: Math.round((sellingPrice + addOn) * 100) / 100,
+              compareAtPrice: parseFloat(v.compareAtPrice) || undefined,
+              stock: Math.max(0, Math.floor(parseInt(v.stock, 10) || 0)),
+            }
+          }),
         })
         saved = { ...saved, stock: res.stock, options: res.options }
       } else if (mode === 'edit' && product) {
@@ -1052,7 +1061,7 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
   // Validation + duplicate panels live in the footer so they are always
   // visible — the body of this dialog scrolls, the footer does not.
   const duplicatePanel = duplicate ? (
-    <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50/60 px-3 py-2 text-sm text-amber-900">
+    <div className="space-y-2 rounded-lg border border-amber-300 bg-amber-50/60 px-3 py-2 text-sm text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200">
       <p>
         <span className="font-medium">SKU</span>{' '}
         <span className="font-mono">{form.sku}</span> is already used
@@ -1079,7 +1088,7 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
   ) : null
 
   const errorPanel = error ? (
-    <div className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50/60 px-3 py-2 text-sm text-red-700">
+    <div className="flex items-start gap-2.5 rounded-lg border border-red-200 bg-red-50/60 px-3 py-2 text-sm text-red-700 dark:border-red-700/60 dark:bg-red-950/40 dark:text-red-200">
       <span className="mt-0.5 block h-2 w-2 shrink-0 rounded-full bg-red-600" />
       <p>{error}</p>
     </div>

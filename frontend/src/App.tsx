@@ -75,7 +75,7 @@ const UpdatesPage = lazy(() => import('@/pages/Updates'))
 
 function NotFound() {
   return (
-    <div className="mx-auto w-full max-w-[1100px] px-4 py-6 lg:px-6">
+    <div className="mx-auto w-full max-w-[1600px] px-5 py-6 lg:px-7">
       <div className="rounded-lg border bg-card shadow-card">
         <EmptyState
           icon={FileQuestion}
@@ -124,7 +124,7 @@ function App() {
             <Route path="/sales/pipeline" element={guarded('sales', <OrderBoardPage />)} />
             <Route path="/sales/dispatch" element={guarded('sales', <DispatchPage />)} />
             <Route path="/sales/customers" element={guarded('sales', <CustomersPage />)} />
-            <Route path="/sales/customers/:name" element={guarded('sales', <Customer360Page />)} />
+            <Route path="/sales/customers/:id" element={guarded('sales', <Customer360Page />)} />
             <Route path="/sales/loyalty" element={guarded('sales', <LoyaltyPage />)} />
             <Route path="/sales/returns" element={guarded('sales', <ReturnsPage />)} />
             <Route path="/sales/bookings" element={guarded('sales', <BookingsPage />)} />

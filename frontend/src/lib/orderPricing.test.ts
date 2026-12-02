@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { perUnitLinePrice, orderLinesTotal } from './orderPricing'
+import { perUnitLinePrice, orderLinesTotal, orderLinePriceBreakdown } from './orderPricing'
 
 // Regression suite for the Sales Order dialog double-count: the pricing
 // engine was once called with the line's full quantity and the returned
@@ -109,3 +109,44 @@ test('falls back to the catalog selling price without a rate or billable weight'
 test('orderLinesTotal guards non-finite inputs the way the dialog subtotal did', () => {
   assert.equal(orderLinesTotal([{ price: Number.NaN, qty: 3 }, { price: UNIT_PRICE, qty: 2 }]), 2 * UNIT_PRICE)
 })
+
+test('a variant add-on is shown in the breakdown and the total matches the stored line total', () => {
+  // 10 g/unit at ₹100/g, no making, ₹103 add-on/unit (incl. 3% GST), qty 2.
+  // Base = ₹2000 + ₹60 GST; the add-on contributes ₹200 taxable + ₹6 GST.
+  const unitPrice = perUnitLinePrice({ silverRate: 100, netWeight: 10, makingCharge: 0, fallback: null })! + 103
+  const parts = orderLinePriceBreakdown({
+    silverRate: 100,
+    grams: 20,
+    makingCharge: 0,
+    priceAdjustment: 103,
+    qty: 2,
+    unitPrice,
+  })
+  assert.equal(parts.silver, 2000)
+  assert.equal(parts.making, 0)
+  assert.equal(parts.addOn, 206, 'the GST-inclusive add-on is shown for the whole line')
+  assert.equal(parts.taxableAddOn, 200, 'only its ex-GST share enters the taxable subtotal')
+  assert.equal(parts.taxable, 2200)
+  assert.equal(parts.gst, 66)
+  assert.equal(parts.total, unitPrice * 2)
+  assert.equal(parts.total, orderLinesTotal([{ price: unitPrice, qty: 2 }]))
+})
+
+test('the breakdown stays balanced when a manually overridden price rounds to the paisa', () => {
+  const parts = orderLinePriceBreakdown({
+    silverRate: 60,
+    grams: 30,
+    makingCharge: 5,
+    priceAdjustment: 30.9,
+    qty: 3,
+    unitPrice: 700.01,
+  })
+  assert.equal(parts.addOn, 92.7)
+  assert.equal(parts.taxable, round(1800 + 150 + 90))
+  assert.equal(parts.total, 2100.03)
+  assert.equal(round(parts.taxable + parts.gst), parts.total, 'GST row absorbs the override rounding')
+})
+
+function round(value: number) {
+  return Math.round((value + Number.EPSILON) * 100) / 100
+}

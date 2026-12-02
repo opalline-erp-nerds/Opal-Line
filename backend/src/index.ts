@@ -1,4 +1,4 @@
-import express from 'express'
+﻿import express from 'express'
 import cors from 'cors'
 import helmet from 'helmet'
 import rateLimit, { ipKeyGenerator } from 'express-rate-limit'
@@ -8,8 +8,15 @@ import { readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { and, desc, eq, inArray, ne, or, sql } from 'drizzle-orm'
 import { config, isConfigured, loadSecretsFromDb } from './config'
-import { applyPriceSync, applySilverRate, createShopifyDraftOrder, DraftOrderAddressInput, DraftOrderResult, draftOrderInputLines, ensureSynced, getLatestSilverRate, getSilverRateProgress, importShopifyOrders, purgeProducts, pushInventoryToShopify, pushProductPriceToShopify, pushProductsToShopify, runSync, store, syncProductsToDb, testShopifyConnection, updateShopifyOrder } from './shopify'
-import { buildPricedOrder, ORDER_GST_RATE, type ValidatedOrderItem } from './orderPricing'
+import {
+  getOrderAutoSyncStatus,
+  getOrderSyncIntervalSeconds,
+  parseOrderSyncIntervalSeconds,
+  startOrderAutoSync,
+  stopOrderAutoSync,
+} from './orderAutoSync'
+import { applyPriceSync, applySilverRate, createShopifyDraftOrder, DraftOrderAddressInput, DraftOrderResult, draftOrderInputLines, ensureSynced, getLatestSilverRate, getSilverRateProgress, importShopifyOrders, isDefaultVariantRow, purgeProducts, pushInventoryToShopify, pushProductPriceToShopify, pushProductsToShopify, resolveShopifyVariantTargets, runSync, store, syncProductsToDb, testShopifyConnection, updateShopifyOrder } from './shopify'
+import { buildPricedOrder, fixedPieceRateFor, ORDER_GST_RATE, type OrderCatalogueRow, type ValidatedOrderItem } from './orderPricing'
 import type { SyncResource } from './types'
 import { db, schema, checkDbHealth, getDbStats } from './db/client'
 import { deductOrderLineStock, resolveMovementLocation, restoreOrderLineStock } from './stock'
@@ -29,7 +36,8 @@ import { logger } from './logger'
 import { CONSTANTS } from './constants'
 import { applyTrustProxy } from './proxyTrust'
 import { PgRateLimitStore, pruneExpiredRateLimits } from './pgRateLimitStore'
-import { verifyShopifyWebhook, rejectReplayedWebhook, releaseWebhookId } from './webhooks'
+import { captureWebhookRawBody, verifyShopifyWebhook, verifyRazorpayWebhook, rejectReplayedWebhook, releaseWebhookId } from './webhooks'
+import { handleRazorpayWebhook } from './razorpayReconciliation'
 import { recountCustomerStats } from './customerStats'
 import { startAutoBackup, startDailySummary } from './autoBackup'
 import { startOrderEmailIngest, stopOrderEmailIngest, pollOrderMailbox, isEmailIngestConfigured } from './orderEmailIngest'
@@ -48,6 +56,8 @@ import { mountFrontend, resolveFrontendDist } from './frontendStatic'
 import { HostedConfigError, isPublicHost, publicHostStartupError } from './hostedMode'
 import { routeParam } from './lib/routeParams'
 import { dbErrorInfo, describeDbError } from './lib/dbErrors'
+import type { CustomerIdentityInput } from './lib/customerIdentity'
+
 
 const app = express()
 
@@ -119,7 +129,7 @@ function getCsrfSecret(): string {
 }
 const CSRF_SECRET = getCsrfSecret()
 const CSRF_COOKIE = 'XSRF-TOKEN'
-const CSRF_HEADER = 'x-csrf-token'
+
 
 function generateCsrfToken(sessionId: string): string {
   const timestamp = Date.now().toString()
@@ -134,14 +144,14 @@ function verifyCsrfToken(token: string): boolean {
     const [storedSessionId, timestamp, signature] = decoded.split(':')
     const payload = `${storedSessionId}:${timestamp}`
     const expectedSignature = createHmac('sha256', CSRF_SECRET).update(payload).digest('hex')
-    
+
     const sigBuf = Buffer.from(signature, 'hex')
     const expBuf = Buffer.from(expectedSignature, 'hex')
     if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) return false
-    
+
     const tokenAge = Date.now() - parseInt(timestamp)
     if (tokenAge > 3600000) return false
-    
+
     return true
   } catch {
     return false
@@ -166,19 +176,18 @@ const PUBLIC_AUTH_PATHS = new Set([
   '/api/v1/auth/resend-verification',
   '/api/v1/webhooks/shopify',
   '/api/v1/shopify/flow-webhook',
+  '/api/v1/webhooks/razorpay',
 ])
 
 const csrfProtection = (req: express.Request, res: express.Response, next: express.NextFunction) => {
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
     return next()
   }
-  
+
   if (PUBLIC_AUTH_PATHS.has(req.path)) {
     return next()
   }
-  
-  const token = req.headers[CSRF_HEADER] as string || req.body?.csrfToken
-  
+  const token = (req.headers['x-csrf-token'] as string | undefined) || req.body?.csrfToken
   if (!token || !verifyCsrfToken(token)) {
     return res.status(403).json({ error: 'Invalid CSRF token' })
   }
@@ -197,13 +206,8 @@ app.use(csrfProtection)
 
 const jsonBodyParser = express.json({
   limit: CONSTANTS.REQUEST_SIZE_LIMIT,
-  verify: (req, _res, buf) => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const r = req as any
-    if (r.path === '/api/v1/webhooks/shopify') {
-      r.rawBody = buf
-    }
-  },
+  // Capture the exact bytes for both signed webhook routes before JSON parsing.
+  verify: captureWebhookRawBody,
 })
 // Image-upload routes carry up to 25mb data-URL bodies and register their own
 // express.json({ limit: '25mb' }); the global 1mb parser must not reject them
@@ -260,13 +264,8 @@ const emailSendLimiter = rateLimit({
   // express-rate-limit ERR_ERL_KEY_GEN_IPV6 fired on every boot).
   keyGenerator: (req) => (req.userId != null ? String(req.userId) : ipKeyGenerator(req.ip ?? 'unknown')),
 })
-app.use('/api/v1/backup/email', emailSendLimiter)
-app.use('/api/v1/backup/email-separate', emailSendLimiter)
-app.use('/api/v1/backup/notifications', emailSendLimiter)
-app.use('/api/v1/db/dues/email', emailSendLimiter)
-app.use('/api/v1/db/notifications/resend', emailSendLimiter)
-
-
+// Mounted after session resolution (below) so `req.userId` is present and
+// these budgets are per user, not per IP.
 
 app.get('/api/v1/health', async (_req, res) => {
   const dbHealth = await checkDbHealth()
@@ -322,10 +321,12 @@ app.post('/api/v1/webhooks/shopify', verifyShopifyWebhook, rejectReplayedWebhook
     return
   }
 
-  // Order / fulfillment events are applied BEFORE acknowledging so Shopify can
-  // retry when the authoritative state could not be persisted. These handlers
-  // are deliberately targeted and idempotent; they never run the order import's
-  // stock deduction path for an already-known order.
+  // Order / fulfillment events are acknowledged IMMEDIATELY. Shopify treats a
+  // delivery as failed after ~5s, and this branch can do a FULL order import
+  // (paging, invoices, email enrichment) — far too slow to keep the connection
+  // open. The background order poll is the backstop for work that fails after
+  // the ack; releasing the delivery id below still allows a genuine Shopify
+  // retry to process the same payload again.
   const ORDER_EVENT_TOPICS = new Set([
     'orders/create',
     'orders/updated',
@@ -337,75 +338,76 @@ app.post('/api/v1/webhooks/shopify', verifyShopifyWebhook, rejectReplayedWebhook
   ])
   const FULFILLMENT_EVENT_TOPICS = new Set(['fulfillments/create', 'fulfillments/update'])
   if (ORDER_EVENT_TOPICS.has(topic) || FULFILLMENT_EVENT_TOPICS.has(topic)) {
-    try {
-      const pipeline = await import('./shopifyOrderPipeline')
-      const orderPayload = req.body as { id?: number; name?: string; admin_graphql_api_id?: string; cancelled_at?: string | null } | undefined
-      let applied
-      if (FULFILLMENT_EVENT_TOPICS.has(topic)) {
-        applied = await pipeline.applyFulfillmentWebhook(req.body, { actor: 'shopify' })
-      } else {
-        const shopifyId = orderPayload?.name ? `#${String(orderPayload.name).replace(/^#/, '')}` : null
-        applied = await pipeline.applyShopifyOrderPayload(req.body, { actor: 'shopify' })
-        // A new order can arrive before the scheduled/manual import. Import only
-        // when it is not a cancellation, and let the importer own its one-time
-        // stock deduction. Existing rows are updated by the diff-only mapper.
-        if (!applied.found && topic !== 'orders/cancelled') {
-          const { importShopifyOrders } = await import('./shopify')
-          const imported = await importShopifyOrders()
-          applied = await pipeline.applyShopifyOrderPayload(req.body, { actor: 'shopify' })
-          if (imported.ok) {
-            // Redacted API payloads are completed from the notification email
-            // (never redacted) and by a targeted GraphQL enrichment. Both were
-            // part of the previous order-webhook path and must keep running so
-            // new orders do not land with a blank customer.
-            const { kickEmailIngest } = await import('./orderEmailIngest')
-            kickEmailIngest()
-            try {
-              const { enrichOrdersFromShopify } = await import('./shopifyDataEnhance')
-              const enriched = await enrichOrdersFromShopify()
-              logger.info({ enriched: enriched.enriched, failed: enriched.failed }, 'Auto-enrich: orders updated with full customer data')
-            } catch (err) {
-              logger.error({ err }, 'Auto-enrich after order webhook failed')
+    const payload = req.body
+    res.json({ ok: true, accepted: true })
+    void (async () => {
+      try {
+        const pipeline = await import('./shopifyOrderPipeline')
+        const orderPayload = payload as { id?: number; name?: string; admin_graphql_api_id?: string; cancelled_at?: string | null } | undefined
+        let applied
+        if (FULFILLMENT_EVENT_TOPICS.has(topic)) {
+          applied = await pipeline.applyFulfillmentWebhook(payload, { actor: 'shopify' })
+        } else {
+          const shopifyId = orderPayload?.name ? `#${String(orderPayload.name).replace(/^#/, '')}` : null
+          applied = await pipeline.applyShopifyOrderPayload(payload, { actor: 'shopify' })
+          // A new order can arrive before the scheduled/manual import. Import only
+          // when it is not a cancellation, and let the importer own its one-time
+          // stock deduction. Existing rows are updated by the diff-only mapper.
+          if (!applied.found && topic !== 'orders/cancelled') {
+            const imported = await importShopifyOrders()
+            applied = await pipeline.applyShopifyOrderPayload(payload, { actor: 'shopify' })
+            if (imported.ok) {
+              // Redacted API payloads are completed from the notification email
+              // (never redacted) and by a targeted GraphQL enrichment. Both were
+              // part of the previous order-webhook path and must keep running so
+              // new orders do not land with a blank customer.
+              const { kickEmailIngest } = await import('./orderEmailIngest')
+              kickEmailIngest()
+              try {
+                const { enrichOrdersFromShopify } = await import('./shopifyDataEnhance')
+                const enriched = await enrichOrdersFromShopify()
+                logger.info({ enriched: enriched.enriched, failed: enriched.failed }, 'Auto-enrich: orders updated with full customer data')
+              } catch (err) {
+                logger.error({ err }, 'Auto-enrich after order webhook failed')
+              }
             }
           }
-        }
-        // Restock + loyalty reversal hang off the applied cancellation, not the
-        // topic: a cancellation can first surface through `orders/updated` when
-        // the `orders/cancelled` subscription was missing for a period.
-        if (applied.orderId && applied.changed?.includes('cancelled')) {
-          const actions = await import('./shopifyOrderActions')
-          const restored = await actions.cancelLocalOrderOnce(applied.orderId)
-          if (restored.itemsRestored > 0) logger.info({ topic, orderId: applied.orderId, ...restored }, 'Order Pipeline: stock restored after cancellation')
-          if (shopifyId) {
-            const { handleShopifyOrderCancelled } = await import('./shopifyLoyalty')
-            const loyalty = await handleShopifyOrderCancelled(shopifyId)
-            if (loyalty.reversed > 0) logger.info({ topic, shopifyId, ...loyalty }, 'Loyalty: order cancellation reversed points')
+          // Restock + loyalty reversal hang off the applied cancellation, not the
+          // topic: a cancellation can first surface through `orders/updated` when
+          // the `orders/cancelled` subscription was missing for a period.
+          if (applied.orderId && applied.changed?.includes('cancelled')) {
+            const { cancelLocalOrderOnce } = await import('./shopifyOrderActions')
+            const restored = await cancelLocalOrderOnce(applied.orderId)
+            if (restored.itemsRestored > 0) logger.info({ topic, orderId: applied.orderId, ...restored }, 'Order Pipeline: stock restored after cancellation')
+            if (shopifyId) {
+              const { handleShopifyOrderCancelled } = await import('./shopifyLoyalty')
+              const loyalty = await handleShopifyOrderCancelled(shopifyId)
+              if (loyalty.reversed > 0) logger.info({ topic, shopifyId, ...loyalty }, 'Loyalty: order cancellation reversed points')
+            }
+          }
+          if (topic === 'orders/paid') {
+            const { awardLoyaltyForShopifyOrders } = await import('./shopifyLoyalty')
+            await awardLoyaltyForShopifyOrders({ limit: 50 })
           }
         }
-        if (topic === 'orders/paid') {
-          const { awardLoyaltyForShopifyOrders } = await import('./shopifyLoyalty')
-          await awardLoyaltyForShopifyOrders({ limit: 50 })
+        if (!applied.ok) throw new Error(applied.error ?? 'Order update could not be applied')
+        if (applied.orderId && applied.changed?.includes('became-fulfilled')) {
+          const [row] = await db!.select().from(schema.salesOrders).where(eq(schema.salesOrders.id, applied.orderId)).limit(1)
+          if (row) {
+            const { autoInvoiceFulfilledOrder } = await import('./routes/db')
+            const { notifyOrderFulfilled } = await import('./statusNotifications')
+            await autoInvoiceFulfilledOrder(row, { userId: 'shopify' })
+            const { kickEmailIngest } = await import('./orderEmailIngest')
+            kickEmailIngest()
+            void notifyOrderFulfilled({ ...row, trackingId: row.trackingNumber, carrier: row.trackingCompany })
+          }
         }
+        logger.info({ topic, ...applied }, 'Order Pipeline: Shopify event applied')
+      } catch (err) {
+        if (webhookId) await releaseWebhookId(webhookId)
+        logger.error({ topic, webhookId, err: { message: err instanceof Error ? err.message : 'Unknown error' } }, 'Order Pipeline: background webhook processing failed — the order poll will retry')
       }
-      if (!applied.ok) throw new Error(applied.error ?? 'Order update could not be applied')
-      if (applied.orderId && applied.changed?.includes('became-fulfilled')) {
-        const [row] = await db!.select().from(schema.salesOrders).where(eq(schema.salesOrders.id, applied.orderId)).limit(1)
-        if (row) {
-          const { autoInvoiceFulfilledOrder } = await import('./routes/db')
-          const { notifyOrderFulfilled } = await import('./statusNotifications')
-          await autoInvoiceFulfilledOrder(row, { userId: 'shopify' })
-          const { kickEmailIngest } = await import('./orderEmailIngest')
-          kickEmailIngest()
-          void notifyOrderFulfilled({ ...row, trackingId: row.trackingNumber, carrier: row.trackingCompany })
-        }
-      }
-      logger.info({ topic, ...applied }, 'Order Pipeline: Shopify event applied')
-      res.json({ ...applied, ok: true })
-    } catch (err) {
-      if (webhookId) await releaseWebhookId(webhookId)
-      logger.error({ topic, webhookId, err: { message: err instanceof Error ? err.message : 'Unknown error' } }, 'Order Pipeline: webhook failed — Shopify will retry')
-      res.status(500).json({ ok: false, error: 'Order update could not be applied' })
-    }
+    })()
     return
   }
 
@@ -443,11 +445,30 @@ app.post('/api/v1/webhooks/shopify', verifyShopifyWebhook, rejectReplayedWebhook
   }
 })
 
+// Signed Razorpay webhook. Registered in the public webhook region (before
+// requireAuth) and CSRF-exempt, but the signature middleware above is the
+// gate: an unsigned delivery never reaches the reconciliation helper.
+app.post('/api/v1/webhooks/razorpay', verifyRazorpayWebhook, async (req, res) => {
+  const event = String((req.body as { event?: unknown } | null)?.event ?? '')
+  try {
+    const result = await handleRazorpayWebhook(req.body as never, req.userId ?? null)
+    logger.info(result, 'Razorpay webhook processed')
+    res.json(result)
+  } catch (err) {
+    // Answer non-2xx so Razorpay retries a delivery whose money write failed.
+    logger.error({ event, err: { message: err instanceof Error ? err.message : 'Unknown error' } }, 'Razorpay webhook failed')
+    res.status(500).json({ ok: false, error: 'Failed to reconcile Razorpay payment' })
+  }
+})
+
 // Product image uploads: authenticated users with inventory edit rights.
 // Files are stored on disk and served from /uploads (see static mount below).
 app.post('/api/v1/uploads/image', requireAuth, requirePermission('inventory', 'edit'), express.json({ limit: '25mb' }), uploadImageHandler)
 
 app.use('/api/v1/db', requireAuth, enforceRbac)
+// Per-user email budgets: session is already resolved by the mount above.
+app.use('/api/v1/db/dues/email', emailSendLimiter)
+app.use('/api/v1/db/notifications/resend', emailSendLimiter)
 import { feedRouter } from './notificationFeed'
 app.use('/api/v1/db', feedRouter)
 import { registerEnvConfigRoutes } from './routes/envConfig'
@@ -467,8 +488,16 @@ app.use('/api/v1/db', requireAuth, dashboardRouter)
 app.get('/api/v1/sales/followups', requireAuth, requirePermission('sales', 'view'), async (req, res) => {
   try {
     const { collectSalesFollowUps, summariseSalesFollowUps } = await import('./salesFollowups')
-    const customer = typeof req.query.customer === 'string' && req.query.customer.trim() ? req.query.customer.trim() : null
-    const followUps = await collectSalesFollowUps(customer)
+    const query = (key: string) => String(req.query[key] ?? '').trim()
+    const customer = query('customer')
+    const identity: CustomerIdentityInput = {
+      customerId: query('customerId'),
+      shopifyId: query('shopifyId'),
+      email: query('email'),
+      phone: query('phone'),
+      name: customer || query('name'),
+    }
+    const followUps = await collectSalesFollowUps(identity)
     const summary = await summariseSalesFollowUps(followUps)
     res.json({ followUps, summary, customer })
   } catch (err) {
@@ -478,6 +507,10 @@ app.get('/api/v1/sales/followups', requireAuth, requirePermission('sales', 'view
   }
 })
 app.use('/api/v1/rbac', requireAuth, rbacRouter)
+// Resolve the session before the limiter so these are per-user budgets.
+app.use('/api/v1/backup/email', requireAuth, emailSendLimiter)
+app.use('/api/v1/backup/email-separate', requireAuth, emailSendLimiter)
+app.use('/api/v1/backup/notifications', requireAuth, emailSendLimiter)
 app.use('/api/v1/backup', requireAuth, enforceRbac, backupRouter)
 app.use('/api/v1/print-templates', requireAuth, enforceRbac, printTemplatesRouter)
 app.use('/api/v1/auth', authRouter)
@@ -489,29 +522,11 @@ app.use('/api/v1/silver', requireAuth, enforceRbac)
 // caller, session or not.
 app.use('/api/v1/gold', requireAuth, enforceRbac)
 
-// Shopify Flow webhook — must be BEFORE requireAuth since it's called from Shopify servers (no browser session)
-app.post('/api/v1/shopify/flow-webhook', express.json({ limit: '1mb' }), async (req, res) => {
+// Shopify Flow webhook — must be BEFORE requireAuth since it's called from Shopify servers (no browser session).
+// The shared verifier hashes the raw bytes captured by the global JSON parser;
+// there is no "skip verification when unconfigured" path.
+app.post('/api/v1/shopify/flow-webhook', verifyShopifyWebhook, async (req, res) => {
   try {
-    // ── HMAC signature verification ────────────────────────────────────────
-    const SHOPIFY_WEBHOOK_SECRET = process.env.SHOPIFY_WEBHOOK_SECRET?.trim()
-    if (SHOPIFY_WEBHOOK_SECRET) {
-      const hmacHeader = req.headers['x-shopify-hmac-sha256'] as string | undefined
-      if (!hmacHeader) {
-        logger.warn('Flow webhook missing X-Shopify-Hmac-SHA256 header')
-        return res.status(401).json({ ok: false, error: 'Unauthorized' })
-      }
-      const rawBody = JSON.stringify(req.body)
-      const expected = createHmac('sha256', SHOPIFY_WEBHOOK_SECRET).update(rawBody).digest('base64')
-      const sigBuf = Buffer.from(hmacHeader, 'base64')
-      const expBuf = Buffer.from(expected, 'base64')
-      if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) {
-        logger.warn('Flow webhook HMAC mismatch')
-        return res.status(401).json({ ok: false, error: 'Unauthorized' })
-      }
-    } else {
-      logger.warn('SHOPIFY_WEBHOOK_SECRET not set — flow-webhook HMAC verification skipped')
-    }
-
     const body = req.body
 
     // ── Input validation ───────────────────────────────────────────────────
@@ -1004,11 +1019,11 @@ app.post('/api/v1/shopify/products/:id/pull', requirePermission('shopify', 'edit
 
     const price = Number(shop.price)
     await dbh.update(dbMod.schema.products).set({
-      // A Piece Rate Product's price is fixed — a Shopify pull may refresh
-      // stock and the title, but never the selling price.
-      sellingPrice: local.pieceRateProduct
-        ? local.sellingPrice
-        : Number.isFinite(price) ? price : local.sellingPrice,
+      // Shopify's `price` is the FINAL first-variant price — ERP base + the
+      // variant's "Add to price" delta. It must never overwrite the ERP BASE:
+      // doing so compounded the add-on on every pull (618+200 → base 818 →
+      // display 1018 → …). Piece-rate products were already protected; this
+      // protects every variant product the same way. The base is ERP-owned.
       // Stock is deliberately NOT written here: only the difference to what
       // the ledger already holds is posted below, so per-location and
       // per-variant balances stay intact instead of being overwritten by one
@@ -1632,9 +1647,16 @@ app.patch('/api/v1/orders/pipeline/:id/tracking', requirePermission('sales', 'ed
 
 app.post('/api/v1/orders/pipeline/:id/cancel', requirePermission('sales', 'edit'), async (req, res) => {
   try {
-    const { cancelOrderInShopify } = await import('./shopifyOrderActions')
+    const { cancelOrderInShopify, isCancelReason, CANCEL_REASONS } = await import('./shopifyOrderActions')
+    const reason = String(req.body?.reason ?? 'OTHER').trim().toUpperCase()
+    if (!isCancelReason(reason)) {
+      return res.status(400).json({ ok: false, error: `reason must be one of: ${CANCEL_REASONS.join(', ')}` })
+    }
+    if (req.body?.restock !== undefined && typeof req.body.restock !== 'boolean') {
+      return res.status(400).json({ ok: false, error: 'restock must be a boolean' })
+    }
     const result = await cancelOrderInShopify(String(routeParam(req.params.id) ?? '').trim(), {
-      reason: typeof req.body?.reason === 'string' ? req.body.reason : 'OTHER',
+      reason,
       restock: req.body?.restock === true,
       refund: req.body?.refund === true,
       notifyCustomer: req.body?.notifyCustomer === true,
@@ -1872,6 +1894,38 @@ app.post('/api/v1/shopify/products/auto-sync/interval', requirePermission('shopi
   }
 })
 
+// Order auto-sync: how fresh the Sales Orders feed is, and the interval knob.
+app.get('/api/v1/shopify/orders/auto-sync', requirePermission('shopify', 'view'), async (_req, res) => {
+  try {
+    const intervalSeconds = await getOrderSyncIntervalSeconds()
+    res.json({ ...getOrderAutoSyncStatus(), intervalSeconds, enabled: intervalSeconds > 0 })
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Unknown error' })
+  }
+})
+
+app.post('/api/v1/shopify/orders/auto-sync', requirePermission('shopify', 'edit'), async (req, res) => {
+  try {
+    const raw = (req.body ?? {}).intervalSeconds
+    if (raw === undefined || raw === null || raw === '') {
+      return res.status(400).json({ error: 'intervalSeconds is required (0 disables)' })
+    }
+    const intervalSeconds = parseOrderSyncIntervalSeconds(raw)
+    const { db } = await import('./db/client')
+    const schemaMod = await import('./db/schema')
+    const { eq } = await import('drizzle-orm')
+    if (!db) return res.status(503).json({ error: 'Database unavailable' })
+    const [row] = await db.select({ notificationSettings: schemaMod.settings.notificationSettings }).from(schemaMod.settings).where(eq(schemaMod.settings.id, 'app')).limit(1)
+    const current = (row?.notificationSettings ?? {}) as Record<string, unknown>
+    await db.update(schemaMod.settings).set({ notificationSettings: { ...current, orderAutoSyncIntervalSeconds: intervalSeconds } }).where(eq(schemaMod.settings.id, 'app'))
+    stopOrderAutoSync()
+    if (intervalSeconds > 0) startOrderAutoSync()
+    res.json({ ok: true, intervalSeconds: await getOrderSyncIntervalSeconds(), ...getOrderAutoSyncStatus() })
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Unknown error' })
+  }
+})
+
 // Email (SMTP) connection test
 app.post('/api/v1/settings/test-email', requireAuth, requirePermission('system', 'edit'), async (req, res) => {
   try {
@@ -2041,6 +2095,105 @@ async function linkShopifyOrderToRow(input: {
   }
 }
 
+/**
+ * Catalogue inputs for order lines, answered for WHATEVER code a line carries.
+ *
+ * A variant line sends its parent SKU as `productSku` — and a scan path may
+ * send only the variant's own code — so both are answered from the parent row:
+ * net weight, making charge, and the piece-rate flag a fixed-price line must
+ * bill from. The result carries one entry per code it answers (parent SKU and
+ * every matched variant SKU), which is exactly what `buildPricedOrder`'s
+ * sku map looks up.
+ */
+async function loadOrderProductData(codes: Array<string | null | undefined>): Promise<OrderCatalogueRow[]> {
+  const skus = [...new Set(codes.map((c) => String(c ?? '').trim()).filter(Boolean))]
+  if (skus.length === 0 || !db) return []
+  const variantRows = await db
+    .select({
+      sku: schema.productVariants.sku,
+      productId: schema.productVariants.productId,
+      title: schema.productVariants.title,
+      optionValues: schema.productVariants.optionValues,
+      priceAdjustment: schema.productVariants.priceAdjustment,
+      sellingPrice: schema.productVariants.sellingPrice,
+    })
+    .from(schema.productVariants)
+    .where(inArray(schema.productVariants.sku, skus))
+  const parentIds = [...new Set(variantRows.map((v) => v.productId))]
+  const rows = await db
+    .select({
+      id: schema.products.id,
+      sku: schema.products.sku,
+      netWeight: schema.products.netWeight,
+      makingCharge: schema.products.makingCharge,
+      pieceRateProduct: schema.products.pieceRateProduct,
+      fixedPieceRate: schema.products.fixedPieceRate,
+      sellingPrice: schema.products.sellingPrice,
+    })
+    .from(schema.products)
+    .where(
+      parentIds.length > 0
+        ? or(inArray(schema.products.sku, skus), inArray(schema.products.id, parentIds))
+        : inArray(schema.products.sku, skus),
+    )
+  const toRow = (r: (typeof rows)[number]): OrderCatalogueRow => ({
+    sku: r.sku,
+    netWeight: r.netWeight,
+    makingCharge: r.makingCharge,
+    pieceRateProduct: r.pieceRateProduct,
+    fixedPieceRate: r.fixedPieceRate,
+    sellingPrice: r.sellingPrice,
+  })
+  const out = rows.map(toRow)
+  const byId = new Map(rows.map((r) => [r.id, r]))
+  for (const v of variantRows) {
+    const parent = byId.get(v.productId)
+    // The variant's own code answers with the parent's pricing inputs: a
+    // variant carries no weight/charge/flag columns of its own. Its ADD-ON is
+    // the one exception, and travels with the alias so a scan (which sends
+    // only the variant SKU) still prices at base + add-on.
+    if (parent) {
+      const legacyAddOn = isDefaultVariantRow(v.title, v.optionValues) ? 0 : v.sellingPrice
+      out.push({
+        ...toRow(parent),
+        sku: v.sku,
+        priceAdjustment: v.priceAdjustment ?? legacyAddOn,
+      })
+    }
+  }
+  return out
+}
+
+/**
+ * Order lines shaped for the Shopify draft: a line that billed a variant must
+ * target THAT Shopify variant (`product_variants.shopify_variant_id`), never
+ * the local row id — wrapping a local UUID in `gid://shopify/ProductVariant/…`
+ * names a variant the shop does not have. A variant with no Shopify id falls
+ * back to the historic title/sku/price line instead of a bogus gid.
+ */
+async function shopifyDraftLines(lines: ReadonlyArray<unknown> | null | undefined): Promise<ReturnType<typeof draftOrderInputLines>> {
+  if (!Array.isArray(lines)) return []
+  const localIds = [
+    ...new Set(
+      lines
+        .map((li) => String((li as { variantId?: unknown } | null)?.variantId ?? '').trim())
+        .filter(Boolean),
+    ),
+  ]
+  const shopifyIds = new Map<string, string>()
+  if (localIds.length > 0 && db) {
+    const rows = await db
+      .select({ id: schema.productVariants.id, shopifyVariantId: schema.productVariants.shopifyVariantId })
+      .from(schema.productVariants)
+      .where(inArray(schema.productVariants.id, localIds))
+    for (const r of rows) {
+      const gid = String(r.shopifyVariantId ?? '').trim()
+      if (gid) shopifyIds.set(r.id, gid)
+    }
+  }
+  return draftOrderInputLines(resolveShopifyVariantTargets(lines, shopifyIds))
+}
+
 // Shopify Flow webhook — receives full order + customer data from a Shopify Flow
 // This bypasses the Admin API PII limitations on development stores.
 // The Flow sends: order name, customer name, email, phone, billing/shipping addresses
@@ -2062,21 +2215,18 @@ app.post('/api/v1/shopify/orders/create', requirePermission('shopify', 'create')
     return res.status(503).json({ error: 'Database unavailable' })
   }
 
-  // Calculate item prices using the current silver rate and product data
-  // Load product data (netWeight, makingCharge) keyed by SKU
-  const productData = await db
-    .select({
-      sku: schema.products.sku,
-      netWeight: schema.products.netWeight,
-      makingCharge: schema.products.makingCharge,
-    })
-    .from(schema.products)
-    .where(inArray(schema.products.sku, items.map((li: { sku?: string; productSku?: string }) => String(li.productSku ?? li.sku ?? '')).filter(Boolean)))
+  // Calculate item prices using the current silver rate and product data.
+  // The catalogue rows answer for the parent SKU AND any variant code the
+  // lines carry, so a variant line prices (and piece-rates) like its parent.
+  const productData = await loadOrderProductData(
+    items.map((li: { sku?: string; productSku?: string }) => li.productSku ?? li.sku),
+  )
   // Price the lines with the authoritative silver rate — canonical invoice
   // formula, extracted so the per-unit convention is unit-testable. Each
   // line's stored price is PER-UNIT and GST-inclusive: every consumer (the
   // edit dialog's subtotal, the print doc, the update handler's value)
-  // multiplies it by quantity exactly once.
+  // multiplies it by quantity exactly once. Piece Rate lines take their fixed
+  // ₹/pc instead (see buildPricedOrder).
   const priced = buildPricedOrder(items as ValidatedOrderItem[], productData, silverRate)
   const itemsWithCalculatedPrice = priced.lines
   const value = priced.grandTotal
@@ -2089,7 +2239,8 @@ app.post('/api/v1/shopify/orders/create', requirePermission('shopify', 'create')
   // GST-inclusive — exactly what a draft line's originalUnitPrice expects.
   // (Remapping it to the full line total amount × 1.03 made Shopify bill that
   // total per unit, so a qty-3 manual order arrived on Shopify at ~3× its value.)
-  const shopifyLineItems = draftOrderInputLines(itemsWithCalculatedPrice)
+  // A variant line resolves to the shop's own variant id here.
+  const shopifyLineItems = await shopifyDraftLines(itemsWithCalculatedPrice)
 
   if (!db) {
     return res.status(503).json({ error: 'Service temporarily unavailable' })
@@ -2136,7 +2287,7 @@ app.post('/api/v1/shopify/orders/create', requirePermission('shopify', 'create')
           payment: payment ?? 'pending',
           fulfillment: fulfillment ?? 'unfulfilled',
           invoice: null,
-          status: status ?? 'confirmed',
+          status: String(status ?? '').trim() || 'confirmed',
           date: date ? new Date(date).toISOString() : now.toISOString(),
           items: itemCount,
           tags: 'manual-order',
@@ -2161,31 +2312,74 @@ app.post('/api/v1/shopify/orders/create', requirePermission('shopify', 'create')
       // Accept any id form (bare numeric or gid://shopify/Customer/…) and
       // store/match only the bare numeric form — mixed formats defeat the
       // shopifyId identity match and duplicate customers.
-      const identityConditions = []
-      if (email) identityConditions.push(eq(schema.customers.email, email))
-      if (phone) identityConditions.push(eq(schema.customers.phone, phone))
-      const [existing] = identityConditions.length
-        ? await tx.select().from(schema.customers).where(or(...identityConditions)).limit(1)
+
+      // Resolve the customer conservatively. Never choose an arbitrary row
+      // when email and phone match different customers or either is duplicated.
+      const normalizedEmail = String(email ?? '').trim().toLowerCase()
+      const normalizedPhone = String(phone ?? '').replace(/\D/g, '')
+
+      const emailMatches = normalizedEmail
+        ? await tx
+            .select()
+            .from(schema.customers)
+            .where(
+              sql`lower(btrim(coalesce(${schema.customers.email}, ''))) = ${normalizedEmail}`,
+            )
+            .limit(2)
         : []
+
+      const phoneMatches = normalizedPhone
+        ? await tx
+            .select()
+            .from(schema.customers)
+            .where(
+              sql`regexp_replace(coalesce(${schema.customers.phone}, ''), '\\D', '', 'g') = ${normalizedPhone}`,
+            )
+            .limit(2)
+        : []
+
+      if (emailMatches.length > 1) {
+        throw new Error('Customer email matches multiple records. Resolve the duplicate customer records before creating this order.')
+      }
+
+      if (phoneMatches.length > 1) {
+        throw new Error('Customer phone matches multiple records. Resolve the duplicate customer records before creating this order.')
+      }
+
+      const emailCustomer = emailMatches[0]
+      const phoneCustomer = phoneMatches[0]
+
+      if (
+        emailCustomer &&
+        phoneCustomer &&
+        emailCustomer.id !== phoneCustomer.id
+      ) {
+        throw new Error('Customer email and phone belong to different records. Resolve the customer identity before creating this order.')
+      }
+
+      const existing = emailCustomer ?? phoneCustomer
+
       if (existing) {
         orderCustomerId = existing.id
+
         await tx
           .update(schema.customers)
           .set({
             name: customer,
-            ...(email ? { email } : {}),
-            ...(phone ? { phone } : {}),
+            ...(normalizedEmail ? { email: normalizedEmail } : {}),
+            ...(phone ? { phone: String(phone).trim() } : {}),
             ...(customerCity ? { city: customerCity } : {}),
             status: existing.status ?? 'active',
           })
           .where(eq(schema.customers.id, existing.id))
       } else {
         orderCustomerId = randomUUID()
+
         await tx.insert(schema.customers).values({
           id: orderCustomerId,
           name: customer,
-          email: email ?? null,
-          phone: phone ?? null,
+          email: normalizedEmail || null,
+          phone: phone ? String(phone).trim() : null,
           city: customerCity ?? null,
           shopifyId: null,
           orders: 0,
@@ -2194,6 +2388,7 @@ app.post('/api/v1/shopify/orders/create', requirePermission('shopify', 'create')
           joined: now.toISOString().slice(0, 10),
         })
       }
+
     })
   } catch (err) {
     // Log the driver error whole (code, constraint, column, detail) and give the
@@ -2207,13 +2402,27 @@ app.post('/api/v1/shopify/orders/create', requirePermission('shopify', 'create')
     return res.status(400).json({ error: `Could not save the order: ${describeDbError(err)}` })
   }
 
+  // A manual order explicitly created as cancelled never becomes a Shopify
+  // order. Its stock was deducted a moment ago, so release it exactly once and
+  // stamp the cancellation instead of leaving an unmarked cancelled row.
+  const cancelledOnCreate = String((order as Record<string, unknown> | null)?.status ?? '').toLowerCase() === 'cancelled'
+  if (cancelledOnCreate) {
+    const id = String((order as Record<string, unknown> | null)?.id ?? '')
+    if (id) {
+      const { cancelLocalOrderOnce } = await import('./shopifyOrderActions')
+      await cancelLocalOrderOnce(id, { restoreEvenIfCancelled: true })
+      const [fresh] = await db.select().from(schema.salesOrders).where(eq(schema.salesOrders.id, id)).limit(1)
+      if (fresh) order = fresh as unknown as Record<string, unknown>
+    }
+  }
+
   // ── Shopify sync (after the order is stored) ────────────────────────────
   // The local order is the source of truth. Only once it exists do we push it
   // to Shopify with the payment mode the operator picked (`payment` drives
   // draftOrderComplete's paymentPending), then record the Shopify identity on
   // the row. A sync failure is reported, never rolled back over the sale.
   let shopifySync: DraftOrderResult | null = null
-  if (syncToShopify) {
+  if (syncToShopify && !cancelledOnCreate) {
     const draft = await createShopifyDraftOrder({
       customerName: customer,
       customerEmail: email,
@@ -2255,6 +2464,38 @@ app.post('/api/v1/shopify/orders/create', requirePermission('shopify', 'create')
     }
   }
 
+  // The ERP sale owns its invoice: raise it in the same request through the
+  // same idempotent pipeline the Shopify import uses. Stock was already
+  // deducted above, so the invoice must not move it a second time. A cancelled
+  // (or booking) order is never invoiced; the order itself stays at the stage
+  // the operator chose.
+  let autoInvoice: string | null = null
+  let autoInvoiceError: string | null = null
+  {
+    const savedRow = order as typeof schema.salesOrders.$inferSelect | null
+    if (savedRow && String(savedRow.status ?? '').toLowerCase() !== 'cancelled' && !savedRow.isBooking) {
+      try {
+        if (savedRow.invoice) {
+          autoInvoice = savedRow.invoice
+        } else {
+          const { createInvoiceForOrderRow } = await import('./orderEmailIngest')
+          autoInvoice = await createInvoiceForOrderRow(savedRow, { deductStock: false })
+        }
+        if (autoInvoice) {
+          const [fresh] = await db
+            .select()
+            .from(schema.salesOrders)
+            .where(eq(schema.salesOrders.id, savedRow.id))
+            .limit(1)
+          if (fresh) order = fresh as unknown as Record<string, unknown>
+        }
+      } catch (err) {
+        autoInvoiceError = err instanceof Error ? err.message : 'Invoice generation failed'
+        logger.error({ err, orderId: savedRow.id }, 'ERP order auto-invoice failed')
+      }
+    }
+  }
+
   // Stats are derived, never accumulated: recount from real orders so the
   // numbers can never drift from the underlying data.
   try {
@@ -2279,7 +2520,7 @@ app.post('/api/v1/shopify/orders/create', requirePermission('shopify', 'create')
     ip: actor.ip,
   })
 
-  res.status(201).json({ order, shopifySync })
+  res.status(201).json({ order, shopifySync, autoInvoice, autoInvoiceError })
 })
 
 app.patch('/api/v1/shopify/orders/:id', requirePermission('shopify', 'edit'), validate(updateOrderSchema), async (req, res) => {
@@ -2300,34 +2541,34 @@ app.patch('/api/v1/shopify/orders/:id', requirePermission('shopify', 'edit'), va
     // Normalize payment and fulfillment values
     const payment = rawPayment === 'Online' || rawPayment === 'online' ? 'paid' : rawPayment
     const fulfillment = rawFulfillment === 'pending' ? 'unfulfilled' : rawFulfillment
+    const requestedStatus = status === undefined ? null : String(status).trim().toLowerCase()
+    const cancelling = requestedStatus === 'cancelled'
+    const wasCancelled = String(existing.status ?? '').toLowerCase() === 'cancelled'
+
+    // The edit dialog used to write status='cancelled' straight to the row:
+    // no Shopify cancellation, no stock restore and no cancelled_at. Route the
+    // transition through the same lifecycle as the dedicated Cancel action.
+    if (cancelling && !wasCancelled) {
+      const { cancelOrderLifecycle } = await import('./shopifyOrderActions')
+      const cancelled = await cancelOrderLifecycle(existing.id)
+      if (!cancelled.ok) return res.status(502).json({ error: cancelled.error ?? 'Order could not be cancelled' })
+    }
 
     let value = Number(existing.value ?? 0)
     let itemCount = Number(existing.items ?? 0)
     let mappedLineItems: Array<Record<string, unknown>> | null = null
-    if (items) {
+    // A cancellation restores the existing lines exactly once. Applying edited
+    // lines first would deduct the new basket and then restock it, leaving the
+    // cancelled order's stock wrong.
+    if (items && !cancelling) {
       // Lines carry their weight & pricing snapshot — the order→invoice
       // generator reads weight/silverValue/makingValue/amount straight off
       // manual orders, so an edit must keep that snapshot coherent instead of
       // stripping it to {title, sku, qty, price} and invoicing ₹0 later.
-      const productSkus: string[] = Array.from(
-        new Set<string>(
-          items
-            .map((li: any) => String(li.productSku ?? li.sku ?? '').trim())
-            .filter(Boolean),
-        ),
-      )
-      const productRows = productSkus.length
-        ? await db
-            .select({ sku: schema.products.sku, netWeight: schema.products.netWeight, makingCharge: schema.products.makingCharge })
-            .from(schema.products)
-            .where(inArray(schema.products.sku, productSkus))
-        : []
-      const productMap = new Map(
-        productRows.map((p) => [
-          String(p.sku ?? '').trim(),
-          { netWeight: Number(p.netWeight ?? 0), makingCharge: Number(p.makingCharge ?? 0) },
-        ]),
-      )
+      // The catalogue rows answer for the parent SKU and any variant code, so
+      // a variant line keeps its parent's piece-rate flag through an edit.
+      const productRows = await loadOrderProductData(items.map((li: any) => li.productSku ?? li.sku))
+      const productMap = new Map(productRows.map((p) => [String(p.sku ?? '').trim(), p]))
       const latestRate = await getLatestSilverRate()
       const currentRate = latestRate && latestRate.rate && latestRate.rate > 0 ? latestRate.rate : 0
 
@@ -2339,11 +2580,15 @@ app.patch('/api/v1/shopify/orders/:id', requirePermission('shopify', 'edit'), va
           const price = Number(li.price ?? 0)
           // Same weight rules as create: the form's value wins, the catalogue
           // fills in when the form sent none, total = qty × weight per piece.
-          const product = productMap.get(String(li.productSku ?? sku).trim()) ?? { netWeight: 0, makingCharge: 0 }
+          const product: OrderCatalogueRow = productMap.get(String(li.productSku ?? sku).trim()) ?? { sku: null, netWeight: 0, makingCharge: 0 }
           const formWeightPerPiece = Number(li.netWeight ?? 0)
-          const netWeight = formWeightPerPiece > 0 ? formWeightPerPiece : product.netWeight
+          const netWeight = formWeightPerPiece > 0 ? formWeightPerPiece : Number(product.netWeight ?? 0)
+          const isPieceRate = fixedPieceRateFor(product) != null
+          const addOn = Math.round((Number(li.priceAdjustment ?? product.priceAdjustment ?? 0) || 0) * 100) / 100
           const makingCharge =
-            li.makingCharge === undefined || li.makingCharge === null ? product.makingCharge : Number(li.makingCharge)
+            li.makingCharge === undefined || li.makingCharge === null
+              ? Number(product.makingCharge ?? 0)
+              : Number(li.makingCharge)
           const formTotalWeight = Number(li.weight ?? 0)
           const weight =
             formTotalWeight > 0
@@ -2355,22 +2600,25 @@ app.patch('/api/v1/shopify/orders/:id', requirePermission('shopify', 'edit'), va
           // edited order reproduces its order value exactly (amount is the
           // ex-GST half of price × qty; the silver/making split follows the
           // current rate — identical to create's split while the rate holds).
+          // A Piece Rate line has no silver/making split to follow: its whole
+          // taxable amount sits in silverValue, exactly as create stores it.
           const lineTotal = Math.round(price * quantity * 100) / 100
           const amount = Math.round((lineTotal / (1 + ORDER_GST_RATE / 100)) * 100) / 100
           const splitBase = currentRate + Math.max(makingCharge, 0)
-          const silverValue =
-            weight > 0 && currentRate > 0 && splitBase > 0
-              ? Math.round(amount * (currentRate / splitBase) * 100) / 100
-              : amount
-          const makingValue = Math.round((amount - silverValue) * 100) / 100
+          const splitByRate = weight > 0 && currentRate > 0 && splitBase > 0
+          const silverValue = isPieceRate || !splitByRate
+            ? amount
+            : Math.round(amount * (currentRate / splitBase) * 100) / 100
+          const makingValue = isPieceRate ? 0 : Math.round((amount - silverValue) * 100) / 100
           return {
             title,
             sku,
             quantity,
             price,
-            makingCharge,
+            priceAdjustment: addOn,
+            makingCharge: isPieceRate ? 0 : makingCharge,
             ...(netWeight > 0 ? { netWeight } : {}),
-            ...(weight > 0 ? { weight, silverRate: currentRate } : { silverRate: 0 }),
+            ...(weight > 0 ? { weight, silverRate: isPieceRate ? 0 : currentRate } : { silverRate: 0 }),
             ...(weight > 0 ? { silverValue, makingValue } : { silverValue: amount, makingValue: 0 }),
             amount,
             ...(li.variantId !== undefined && li.variantId !== null ? { variantId: li.variantId } : {}),
@@ -2393,6 +2641,11 @@ app.patch('/api/v1/shopify/orders/:id', requirePermission('shopify', 'edit'), va
       value,
       items: itemCount,
       ...(mappedLineItems ? { lineItems: mappedLineItems } : {}),
+      ...(cancelling
+        ? { cancelledAt: new Date().toISOString() }
+        : wasCancelled
+          ? { cancelledAt: null }
+          : {}),
     }
     if (date) updates.date = new Date(String(date)).toISOString()
     // Contact & address edits made in the order dialog must survive the save
@@ -2454,7 +2707,7 @@ app.patch('/api/v1/shopify/orders/:id', requirePermission('shopify', 'edit'), va
     }
 
     let shopifySync: DraftOrderResult | null = null
-    if (syncToShopify) {
+    if (syncToShopify && !cancelling) {
       const storedShopifyId = typeof updated.shopifyId === 'string' ? updated.shopifyId : ''
       if (storedShopifyId.startsWith('#')) {
         const result = await updateShopifyOrder({
@@ -2498,7 +2751,7 @@ app.patch('/api/v1/shopify/orders/:id', requirePermission('shopify', 'edit'), va
           shippingAddress: ((shippingAddress ?? updated.shippingAddress) as DraftOrderAddressInput | null | undefined) ?? undefined,
           note: note ? String(note).trim() : undefined,
           tags: 'manual-order',
-          lineItems: draftOrderInputLines(updated.lineItems as ReadonlyArray<unknown> | null),
+          lineItems: await shopifyDraftLines(updated.lineItems as ReadonlyArray<unknown> | null),
         })
         shopifySync = draft
         if (draft.ok) {
@@ -2647,6 +2900,9 @@ async function startServer() {
     void import('./autoBackup').then((m) => m.startBackupVerification())
     // Periodic Shopify product pull (interval from settings; 0 = disabled).
     void import('./productAutoSync').then((m) => m.startProductAutoSync())
+    // Periodic Shopify order pull: webhooks cannot reach the desktop app, and a
+    // sleeping/deploying server misses deliveries. This is the backstop.
+    startOrderAutoSync()
     // Durable ERP → Shopify queue: drains product/price/stock pushes recorded by
     // ERP writes, with retries, so an edit is never waiting on a UI button.
     startShopifyOutboundWorker()
@@ -2657,7 +2913,11 @@ async function startServer() {
     rateLimitPruneTimer.unref()
     // Monthly customer statements (1st, 08:30) and due-date reminders (daily 09:15).
     void import('./monthlyStatements').then((m) => m.startMonthlyStatements())
-    void import('./dueReminders').then((d) => d.startDueReminders())
+    // Arm the durable post-commit side-effect recovery next to the other
+  // schedulers: an invoice whose loyalty/journal/IRN failed AFTER the commit
+  // is repaired here within one interval instead of being lost forever.
+  void import('./invoiceSideEffects').then((m) => m.startSideEffectRecovery())
+  void import('./dueReminders').then((d) => d.startDueReminders())
     // Daily sales follow-up sweep (10:05): lapses quotations, logs what to chase.
     void import('./salesFollowups').then((f) => f.startSalesFollowUps())
     // Daily supplier payables summary (09:20): one email, never per-supplier.
@@ -2740,6 +3000,7 @@ async function startServer() {
     logger.info({ signal }, 'Shutting down gracefully')
     stopOrderEmailIngest()
     stopShopifyOutboundWorker()
+    stopOrderAutoSync()
     server.close(() => {
       shutdownSessions()
       logger.info('Server closed')

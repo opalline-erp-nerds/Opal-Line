@@ -189,7 +189,18 @@ export const productVariants = pgTable('product_variants', {
   sku: text('sku').notNull(),
   barcode: text('barcode'),
   shopifyVariantId: text('shopify_variant_id'),
+  /**
+   * The variant's EFFECTIVE price (base selling price + priceAdjustment), kept
+   * in sync by the variant save and every silver-rate reprice. A Default-Title
+   * mirror row keeps its legacy absolute value here.
+   */
   sellingPrice: numericNumber('selling_price'),
+  /**
+   * The Shopify-style "Add to price (₹)" amount: 0 = the product's base price,
+   * 200 = base + ₹200. Stored separately from `sellingPrice` so a rate change
+   * can rebuild the effective price without ever losing the delta.
+   */
+  priceAdjustment: numericNumber('price_adjustment'),
   compareAtPrice: numericNumber('compare_at_price'),
   costPrice: numericNumber('cost_price'),
   grossWeight: numericNumber('gross_weight'),
@@ -263,6 +274,21 @@ export const salesOrders = pgTable('sales_orders', {
   shippingAddress: jsonb('shipping_address'),
   isBooking: boolean('is_booking'),
   advancePaid: numericNumber('advance_paid'),
+  /** Latest Razorpay payment link issued for this booking's outstanding advance. */
+  paymentLinkId: text('payment_link_id'),
+  /**
+   * Booking-form fields (also written by other local orders where set).
+   * `note` already existed as a column but was never exposed here; the
+   * booking workflow reads and writes all three.
+   */
+  note: text('note'),
+  /** When the customer expects the booking to be delivered. */
+  expectedDelivery: ts('expected_delivery'),
+  /**
+   * GST rate the document was booked at. NULL on legacy rows — conversion
+   * then falls back to the store-wide settings rate, exactly as before.
+   */
+  gst: numericNumber('gst'),
   /**
    * Where this order was rung up, so its stock movements — and every reversal
    * of them — land on the same location's balance rather than the default one.
@@ -310,6 +336,60 @@ export const salesOrders = pgTable('sales_orders', {
   statusIdx: index('sales_orders_status_idx').on(table.status),
 }))
 
+/**
+ * Explicit per-store allocation PLANNING for a booking line (Bookings Phase 3).
+ *
+ * Pure planning records: creating or editing them never moves or reserves
+ * stock — the ledger only changes when an invoice is raised, and the existing
+ * conversion guard re-validates the fulfilment store at that moment. One row
+ * per (booking line, store); the unique index is what makes duplicate or
+ * conflicting allocations impossible at the database level.
+ *
+ * Bookings without rows here — every legacy and single-store booking — keep
+ * behaving exactly as before: `sales_orders.location_id` remains the store
+ * conversion validates and deducts against, and nothing is ever auto-written
+ * into this table for them.
+ */
+export const bookingAllocations = pgTable('booking_allocations', {
+  id: text('id').primaryKey(),
+  /** The booking — `sales_orders.id`. */
+  orderId: text('order_id').notNull(),
+  /** Index of the exact line inside `sales_orders.line_items`. */
+  lineIndex: integer('line_index').notNull(),
+  /**
+   * Stable identity of the booked line (Phase 4): the `id` inside
+   * `line_items[].id`, assigned on create/edit/first-allocation for every
+   * catalogue-tracked line. NULL only on Phase-3 rows written before this
+   * column existed — those still resolve by `line_index` + an identity
+   * cross-check (product/variant/sku), so history is never remapped. Resolution
+   * prefers this column and REFUSES when it no longer matches a line, rather
+   * than silently fulfilling a different product.
+   */
+  lineId: text('line_id'),
+  productId: text('product_id').notNull(),
+  /** NULL for a product-level (flat) line — never another variant's id. */
+  variantId: text('variant_id'),
+  /** The line's own SKU (the variant SKU when a variant is allocated). */
+  sku: text('sku').notNull(),
+  locationId: text('location_id').notNull(),
+  quantity: integer('quantity').notNull(),
+  createdAt: timestamp('created_at', { mode: 'string' }),
+  /**
+   * Set inside the conversion transaction when this allocation is fulfilled —
+   * the invoice number it became part of. Together with
+   * `sales_invoice_items.booking_allocation_id` this makes fulfilment traceable
+   * in both directions. NULL until converted (planning rows) and on every
+   * pre-Phase-4 row that was never converted.
+   */
+  invoiceId: text('invoice_id'),
+  /** When the allocation was consumed — written in the same transaction as the invoice. */
+  fulfilledAt: timestamp('fulfilled_at', { mode: 'string' }),
+}, (table) => ({
+  orderIdx: index('booking_allocations_order_idx').on(table.orderId),
+  /** One row per line per store — the database's duplicate/conflict guard. */
+  lineStoreUq: uniqueIndex('booking_allocations_line_store_idx').on(table.orderId, table.lineIndex, table.locationId),
+}))
+
 export const salesInvoices = pgTable('sales_invoices', {
   id: text('id').primaryKey(),
   number: text('number').notNull().unique(),
@@ -339,6 +419,8 @@ export const salesInvoices = pgTable('sales_invoices', {
   paymentMethod: text('payment_method'),
   paymentStatus: text('payment_status'),
   paymentId: text('payment_id'),
+  /** Latest Razorpay payment link issued for this invoice's outstanding dues. */
+  paymentLinkId: text('payment_link_id'),
   status: text('status'),
   date: ts('date'),
   dueDate: ts('due_date'),
@@ -357,15 +439,49 @@ export const salesInvoiceItems = pgTable('sales_invoice_items', {
   invoiceId: text('invoice_id').notNull(),
   product: text('product'),
   sku: text('sku'),
+  /**
+   * The exact `product_variants` row this line billed, when the product has
+   * variants — so a converted booking (or any variant-aware invoice) keeps
+   * pointing at the variant its stock was deducted from. NULL on flat lines
+   * and on every historical invoice; a NULL always means "resolve through the
+   * SKU", never a fabricated variant.
+   */
+  variantId: text('variant_id'),
+  /** The variant "Add to price (₹)" amount carried on this line, when any. */
+  priceAdjustment: numericNumber('price_adjustment'),
   qty: integer('qty'),
   weight: numericNumber('weight'),
   silverRate: numericNumber('silver_rate'),
   makingCharge: numericNumber('making_charge'),
   tax: numericNumber('tax'),
   amount: numericNumber('amount'),
+  /**
+   * Where THIS line's units were fulfilled from (Phase 4, Option A). Written
+   * on new invoices whenever this call moved stock — one row per allocated
+   * store when a booking line was split across stores — and left NULL on every
+   * historical invoice and on callers that did not deduct (the Shopify import),
+   * so a NULL always means "legacy: resolve exactly as before"
+   * (`resolveMovementLocation(order.location_id)`), never a fabricated store.
+   * Every reversal (invoice edit / delete / re-invoice, credit note, RMA)
+   * restores to this column first.
+   */
+  locationId: text('location_id'),
+  /**
+   * The booking line this item fulfils (`line_items[].id`). NULL on invoices
+   * that did not come from a booking line and on all pre-Phase-4 invoices.
+   */
+  bookingLineId: text('booking_line_id'),
+  /**
+   * The exact `booking_allocations` row this item consumed — one allocation
+   * maps to at most one invoice item, making fulfilment traceable in both
+   * directions (the allocation also records the invoice number). NULL unless
+   * the invoice was raised from explicit allocations.
+   */
+  bookingAllocationId: text('booking_allocation_id'),
 }, (table) => ({
   invoiceIdIdx: index('sales_invoice_items_invoice_id_idx').on(table.invoiceId),
   skuIdx: index('sales_invoice_items_sku_idx').on(table.sku),
+  bookingLineIdx: index('sales_invoice_items_booking_line_idx').on(table.bookingLineId),
   invoiceFk: foreignKey({ columns: [table.invoiceId], foreignColumns: [salesInvoices.id], name: 'sales_invoice_items_invoice_id_fk' }).onDelete('cascade'),
 }))
 
@@ -443,6 +559,14 @@ export const purchaseInvoiceItems = pgTable('purchase_invoice_items', {
   invoiceId: text('invoice_id').notNull(),
   product: text('product'),
   sku: text('sku'),
+  /**
+   * Catalogue identity of the line — so a received/returned unit keeps pointing
+   * at the exact product and, below, the exact variant its stock moved from.
+   * NULL on hand-typed lines and on every historical row.
+   */
+  productId: text('product_id'),
+  /** The variant received/returned; NULL = the product itself (flat line). */
+  variantId: text('variant_id'),
   qty: numericNumber('qty').default(1),
   weight: numericNumber('weight'),
   /** Silver rate per gram this was bought at. */
@@ -463,6 +587,10 @@ export const purchaseOrderItems = pgTable('purchase_order_items', {
   orderId: text('order_id').notNull(),
   product: text('product'),
   sku: text('sku'),
+  /** Catalogue identity of the ordered line (see purchase_invoice_items). */
+  productId: text('product_id'),
+  /** The variant ordered; NULL = the product itself (flat line). */
+  variantId: text('variant_id'),
   qty: numericNumber('qty').default(1),
   weight: numericNumber('weight'),
   rate: numericNumber('rate'),
@@ -695,6 +823,9 @@ export const shipments = pgTable('shipments', {
   createdAt: ts('created_at'),
 }, (table) => ({
   orderIdIdx: index('shipments_order_id_idx').on(table.orderId),
+  // One shipment per order. Created by bootstrap/migration with dedupe first;
+  // the application's dispatch upsert relies on this as its final backstop.
+  orderIdUniqueIdx: uniqueIndex('shipments_order_id_unique_idx').on(table.orderId),
 }))
 
 export const notificationLog = pgTable('notification_log', {
@@ -737,6 +868,10 @@ export const purchaseReturnItems = pgTable('purchase_return_items', {
   returnId: text('return_id').notNull(),
   product: text('product'),
   sku: text('sku'),
+  /** Catalogue identity of the returned line (see purchase_invoice_items). */
+  productId: text('product_id'),
+  /** The variant returned; NULL = the product itself (flat line). */
+  variantId: text('variant_id'),
   qty: numericNumber('qty').default(1),
   weight: numericNumber('weight'),
   rate: numericNumber('rate'),
@@ -927,12 +1062,18 @@ export const payments = pgTable('payments', {
   status: text('status'),
   date: ts('date'),
   reconciled: boolean('reconciled'),
+  /** Razorpay `pay_…` settlement id — the strict gateway idempotency key. */
+  gatewayPaymentId: text('gateway_payment_id'),
+  /** Razorpay `pl_…` / `plink_…` link that produced this row. */
+  paymentLinkId: text('payment_link_id'),
 }, (table) => ({
   refIdx: index('payments_ref_idx').on(table.ref),
   invoiceIdx: index('payments_invoice_idx').on(table.invoice),
   customerIdx: index('payments_customer_idx').on(table.customer),
   dateIdx: index('payments_date_idx').on(table.date),
   reconciledIdx: index('payments_reconciled_idx').on(table.reconciled),
+  gatewayPaymentIdx: uniqueIndex('payments_gateway_payment_id_unique').on(table.gatewayPaymentId).where(sql`${table.gatewayPaymentId} is not null`),
+  paymentLinkIdx: index('payments_payment_link_id_idx').on(table.paymentLinkId).where(sql`${table.paymentLinkId} is not null`),
 }))
 
 export const auditLogs = pgTable('audit_logs', {
@@ -1127,6 +1268,8 @@ export const settings = pgTable('settings', {
   autoUpdateMcx: boolean('auto_update_mcx'),
   requireRateApproval: boolean('require_rate_approval'),
   autoReconcileRazorpay: boolean('auto_reconcile_razorpay'),
+  /** Encrypted Razorpay webhook signing secret (never returned in plaintext). */
+  razorpayWebhookSecretEncrypted: text('razorpay_webhook_secret_encrypted'),
   notificationSettings: jsonb('notification_settings'),
   paymentReminders: boolean('payment_reminders'),
   lowStockAlerts: boolean('low_stock_alerts'),
@@ -1266,6 +1409,8 @@ export const quotationItems = pgTable('quotation_items', {
   quotationId: text('quotation_id').notNull(),
   product: text('product'),
   sku: text('sku'),
+  /** GST-inclusive variant "Add to price (₹)" carried onto the quotation line. */
+  priceAdjustment: numericNumber('price_adjustment'),
   qty: integer('qty'),
   weight: numericNumber('weight'),
   silverRate: numericNumber('silver_rate'),

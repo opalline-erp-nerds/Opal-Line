@@ -25,9 +25,16 @@ import {
 import { backupApi, dbApi, shopifyApi } from '@/lib/api'
 import { describeSyncResult } from '@/lib/syncResult'
 import { exportTable } from '@/lib/export'
-import type { Customer, Invoice, LoyaltyEntry, SalesOrder } from '@/types'
+import type { Customer, Customer360, Invoice, LoyaltyEntry, SalesOrder } from '@/types'
 import { formatCurrency, formatDate, formatNumber } from '@/lib/format'
 import { initials } from '@/lib/utils'
+
+/** Shopify-redacted customers can have a blank name; show a usable label. */
+function customerLabel(name: string | null | undefined, email?: string | null, phone?: string | null): string {
+  const trimmed = String(name ?? '').trim()
+  if (trimmed) return trimmed
+  return String(email ?? '').trim() || String(phone ?? '').trim() || '—'
+}
 
 export default function CustomersPage() {
   const navigate = useNavigate()
@@ -55,6 +62,10 @@ export default function CustomersPage() {
   const [viewCustomer, setViewCustomer] = useState<Customer | null>(null)
   const [customerOrders, setCustomerOrders] = useState<SalesOrder[]>([])
   const [customerInvoices, setCustomerInvoices] = useState<Invoice[]>([])
+  // Server-computed outstanding (grandTotal − collected, Phase 5.2): the one
+  // number the Dues page and the payment endpoint also use, so this dialog
+  // can never quote more than the customer actually owes.
+  const [custSummary, setCustSummary] = useState<Customer360 | null>(null)
   const [loyaltyBalance, setLoyaltyBalance] = useState<number | null>(null)
   const [loyaltyEntries, setLoyaltyEntries] = useState<LoyaltyEntry[]>([])
   const [adjustingPoints, setAdjustingPoints] = useState(false)
@@ -66,6 +77,7 @@ export default function CustomersPage() {
       queueMicrotask(() => {
         setCustomerOrders([])
         setCustomerInvoices([])
+        setCustSummary(null)
         setLoyaltyBalance(null)
         setLoyaltyEntries([])
       })
@@ -73,6 +85,9 @@ export default function CustomersPage() {
     }
     let cancelled = false
     // Resolve by id: Shopify-created customers can have a blank name.
+    dbApi.customer360(viewCustomer.id)
+      .then((r) => { if (!cancelled) setCustSummary(r) })
+      .catch(() => undefined)
     dbApi.loyaltyBalance(viewCustomer.id)
       .then((r) => { if (!cancelled) setLoyaltyBalance(r.found ? (r.balance ?? 0) : null) })
       .catch(() => undefined)
@@ -332,19 +347,22 @@ export default function CustomersPage() {
         accessorKey: 'name',
         header: 'Customer',
         meta: { headerClassName: 'min-w-[200px]' },
-        cell: ({ row }) => (
-          <div className="flex items-center gap-3">
-            <Avatar className="h-8 w-8">
-              <AvatarFallback className="bg-primary-100 text-primary-700">{initials(row.original.name)}</AvatarFallback>
-            </Avatar>
-            <div>
-              <p className="font-medium text-foreground">{row.original.name}</p>
-              <p className="flex items-center gap-1 text-[11px] text-muted-foreground">
-                <Mail className="h-2.5 w-2.5" /> {row.original.email}
-              </p>
+        cell: ({ row }) => {
+          const label = customerLabel(row.original.name, row.original.email, row.original.phone)
+          return (
+            <div className="flex items-center gap-3">
+              <Avatar className="h-8 w-8">
+                <AvatarFallback className="bg-primary-100 text-primary-700">{initials(label)}</AvatarFallback>
+              </Avatar>
+              <div>
+                <p className="font-medium text-foreground">{label}</p>
+                <p className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                  <Mail className="h-2.5 w-2.5" /> {row.original.email}
+                </p>
+              </div>
             </div>
-          </div>
-        ),
+          )
+        },
       },
       {
         accessorKey: 'phone',
@@ -402,7 +420,7 @@ export default function CustomersPage() {
               </Tooltip>
               <Tooltip>
                 <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon-sm" aria-label={`Customer 360 for ${c.name}`} onClick={() => navigate(`/sales/customers/${encodeURIComponent(c.name)}`)}>
+                <Button variant="ghost" size="icon-sm" aria-label={`Customer 360 for ${customerLabel(c.name, c.email, c.phone)}`} onClick={() => navigate(`/sales/customers/${encodeURIComponent(c.id)}`)}>
                   <FileText className="h-3.5 w-3.5" />
                 </Button>
                 </TooltipTrigger>
@@ -437,7 +455,7 @@ export default function CustomersPage() {
   )
 
   return (
-    <div className="mx-auto w-full max-w-[1600px] space-y-5 px-4 py-4 sm:py-6 lg:px-6">
+    <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
       <PageHeader
         title="Customers"
         subtitle="Ecommerce customers who purchased through the Opal Line Shopify store."
@@ -551,10 +569,10 @@ export default function CustomersPage() {
         size="md"
         titleAdornment={
           <Avatar className="h-8 w-8">
-            <AvatarFallback className="bg-primary-100 text-primary-700">{initials(viewCustomer?.name ?? '')}</AvatarFallback>
+            <AvatarFallback className="bg-primary-100 text-primary-700">{initials(viewCustomer ? customerLabel(viewCustomer.name, viewCustomer.email, viewCustomer.phone) : '')}</AvatarFallback>
           </Avatar>
         }
-        title={viewCustomer?.name ?? 'Customer'}
+        title={viewCustomer ? customerLabel(viewCustomer.name, viewCustomer.email, viewCustomer.phone) : 'Customer'}
         description="Customer details and activity"
         footer={
           <DialogFooter>
@@ -641,7 +659,7 @@ export default function CustomersPage() {
                   </Button>
                 </div>
               </div>
-              <div className={`rounded-md border px-2 py-1.5 text-center ${loyaltyBalance && loyaltyBalance > 0 ? 'border-violet-500/40 bg-violet-500/10' : 'border-border/60 bg-muted/30'}`}>
+              <div className={`rounded-md border px-2 py-1.5 text-center ${loyaltyBalance && loyaltyBalance > 0 ? 'border-primary/40 bg-primary/10' : 'border-border/60 bg-muted/30'}`}>
                 <p className="text-[10px] uppercase tracking-wide text-muted-foreground">Available Balance</p>
                 <p className="text-lg font-semibold tabular-nums text-foreground">
                   {loyaltyBalance === null ? '—' : `${loyaltyBalance.toLocaleString('en-IN')} pts`}
@@ -667,12 +685,19 @@ export default function CustomersPage() {
               <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Statement</p>
               {(() => {
                 const totalInvoiced = customerInvoices.reduce((a, inv) => a + (inv.grandTotal ?? 0), 0)
-                const totalPaid = customerInvoices
-                  .filter((inv) => inv.paymentStatus === 'paid')
+                const billedActive = customerInvoices
+                  .filter((inv) => inv.status !== 'cancelled' && inv.status !== 'refunded')
                   .reduce((a, inv) => a + (inv.grandTotal ?? 0), 0)
-                const outstanding = customerInvoices
-                  .filter((inv) => inv.paymentStatus !== 'paid' && inv.status !== 'cancelled' && inv.status !== 'refunded')
-                  .reduce((a, inv) => a + (inv.grandTotal ?? 0), 0)
+                // Outstanding = grandTotal − collected, per invoice, computed
+                // by the server (Phase 5.2) — a booking advance credited at
+                // conversion or any partial payment reduces it. The gross
+                // open-invoice sum is only the pre-summary-load fallback.
+                const outstanding = custSummary
+                  ? custSummary.outstanding
+                  : customerInvoices
+                      .filter((inv) => inv.paymentStatus !== 'paid' && inv.status !== 'cancelled' && inv.status !== 'refunded')
+                      .reduce((a, inv) => a + (inv.grandTotal ?? 0), 0)
+                const totalPaid = Math.max(0, Math.round((billedActive - outstanding) * 100) / 100)
                 return (
                   <div>
                     <div className="mb-2 grid grid-cols-3 gap-2">

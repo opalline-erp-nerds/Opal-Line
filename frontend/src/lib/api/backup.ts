@@ -283,6 +283,9 @@ export const backupApi = {
       showWeight?: boolean
       showQR?: boolean
       showBrand?: boolean
+      showName?: boolean
+      showSku?: boolean
+      showCategory?: boolean
       brandName?: string
     },
   ): Promise<string> => {

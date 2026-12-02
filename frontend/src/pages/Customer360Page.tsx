@@ -17,8 +17,15 @@ function initials(name: string): string {
   return name.split(/\s+/).map((p) => p[0]).filter(Boolean).slice(0, 2).join('').toUpperCase()
 }
 
+/** Shopify-redacted customers can have a blank name; use contact detail instead. */
+function customerLabel(name: string | null | undefined, email?: string | null, phone?: string | null): string {
+  const trimmed = String(name ?? '').trim()
+  if (trimmed) return trimmed
+  return String(email ?? '').trim() || String(phone ?? '').trim() || '—'
+}
+
 export default function Customer360Page() {
-  const { name } = useParams()
+  const { id } = useParams()
   const navigate = useNavigate()
   const [customer, setCustomer] = useState<Customer | null>(null)
   const [data, setData] = useState<Customer360 | null>(null)
@@ -26,19 +33,18 @@ export default function Customer360Page() {
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
-    if (!name) return
+    if (!id) return
     let cancelled = false
     Promise.all([
-      dbApi.customer360(decodeURIComponent(name)).catch(() => null),
+      dbApi.customer360(id).catch(() => null),
       dbApi.getCustomers().catch(() => [] as Customer[]),
     ]).then(async ([d, cs]) => {
       if (cancelled) return
-      const match = cs.find((c) => c.name === name) ?? null
+      const match = cs.find((c) => c.id === id) ?? null
       setData(d)
       setCustomer(match)
-      // Resolve loyalty by customer id: Shopify-created customers can have a
-      // blank name, which never resolves by name.
-      const lb = await dbApi.loyaltyBalance(match ? match.id : decodeURIComponent(name)).catch(() => ({ found: false, balance: null }))
+      // Loyalty is keyed by id too: a blank or renamed name must not matter.
+      const lb = await dbApi.loyaltyBalance(id).catch(() => ({ found: false, balance: null }))
       if (cancelled) return
       setLoyalty(lb.found ? (lb.balance ?? 0) : null)
       setLoading(false)
@@ -46,11 +52,11 @@ export default function Customer360Page() {
     return () => {
       cancelled = true
     }
-  }, [name])
+  }, [id])
 
   if (loading) {
     return (
-      <div className="mx-auto w-full max-w-[1300px] space-y-5 px-4 py-4 sm:py-6 lg:px-6">
+      <div className="mx-auto w-full max-w-[1300px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
         <Skeleton className="h-10 w-72" />
         <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
           <Skeleton className="h-40 rounded-lg" />
@@ -62,7 +68,7 @@ export default function Customer360Page() {
 
   if (!data) {
     return (
-      <div className="mx-auto w-full max-w-[1300px] space-y-5 px-4 py-4 sm:py-6 lg:px-6">
+      <div className="mx-auto w-full max-w-[1300px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
         <Button variant="outline" size="sm" onClick={() => navigate(-1)}>
           <ArrowLeft className="h-4 w-4" /> Back
         </Button>
@@ -71,10 +77,12 @@ export default function Customer360Page() {
     )
   }
 
+  const displayLabel = customerLabel(data.customer, customer?.email, customer?.phone)
+
   return (
-    <div className="mx-auto w-full max-w-[1300px] space-y-5 px-4 py-4 sm:py-6 lg:px-6">
+    <div className="mx-auto w-full max-w-[1300px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
       <PageHeader
-        title={data.customer}
+        title={displayLabel}
         subtitle="Single view of orders, invoices, dues, payments and loyalty."
         actions={
           <Button variant="outline" size="sm" onClick={() => navigate(-1)}>
@@ -90,10 +98,10 @@ export default function Customer360Page() {
           </CardHeader>
           <CardContent className="flex items-start gap-3">
             <Avatar className="h-10 w-10">
-              <AvatarFallback className="bg-primary-100 text-primary-700">{initials(data.customer)}</AvatarFallback>
+              <AvatarFallback className="bg-primary-100 text-primary-700">{initials(displayLabel)}</AvatarFallback>
             </Avatar>
             <div className="min-w-0 space-y-1 text-sm">
-              <p className="font-medium text-foreground">{data.customer}</p>
+              <p className="font-medium text-foreground">{displayLabel}</p>
               {customer?.email ? (
                 <p className="flex items-center gap-1.5 text-muted-foreground"><Mail className="h-3 w-3 shrink-0" /> <span className="truncate">{customer.email}</span></p>
               ) : null}

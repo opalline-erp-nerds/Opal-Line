@@ -24,6 +24,8 @@ import type {
   GstReportResult,
   Invoice,
   InventoryLocation,
+  LocationStockAvailability,
+  BookingAllocationSummary,
   ShopifyStoreLocation,
   LocationStockSummary,
   InvoiceItem,
@@ -242,8 +244,8 @@ export const dbApi = {
     request(filterPath(rangePath('/db/dashboard/recent-invoices', range), { source })),
   getProductMargins: (months = 12): Promise<{ months: number; rows: Array<{ sku: string; name: string; qty: number; revenue: number; cost: number; profit: number; marginPct: number }>; totals: { revenue: number; cost: number; profit: number; marginPct: number } }> =>
     request(`/db/reports/product-margins?months=${months}`),
-  getProfitAnalytics: (months = 12): Promise<ProfitAnalytics> =>
-    request(`/db/dashboard/profit?months=${months}`),
+  getProfitAnalytics: (months = 12, locationId?: string): Promise<ProfitAnalytics> =>
+    request(filterPath('/db/dashboard/profit', { months: String(months), locationId })),
   getPaymentStatus: (range?: DashboardRangeInput, source?: 'all' | 'shopify' | 'erp'): Promise<{ segments: PaymentStatusSegment[]; total: number }> =>
     request(filterPath(rangePath('/db/dashboard/payment-status', range), { source })),
   getReceivablesAging: (): Promise<ReceivablesAging> => request('/db/dashboard/aging'),
@@ -269,7 +271,7 @@ export const dbApi = {
   getLowStock: (): Promise<LowStockItem[]> => request('/db/dashboard/low-stock'),
   getRecentActivities: (
     range?: DashboardRangeInput | string,
-    params?: { limit?: number; cursor?: string | null; latest?: boolean },
+    params?: { limit?: number; cursor?: string | null; latest?: boolean; count?: boolean },
   ): Promise<{ items: Activity[]; total: number; nextCursor: string | null }> => {
     const query = new URLSearchParams()
     if (typeof range === 'string') {
@@ -282,6 +284,9 @@ export const dbApi = {
     if (typeof params?.limit === 'number') query.set('limit', String(params.limit))
     if (params?.cursor) query.set('cursor', params.cursor)
     if (params?.latest) query.set('scope', 'latest')
+    // Callers that only render the newest rows (header bell, dashboard widget)
+    // opt out of the two COUNT(*) scans the paged log needs for its total.
+    if (params?.count === false) query.set('count', '0')
     const qs = query.toString()
     return request(qs ? `/db/dashboard/activities?${qs}` : '/db/dashboard/activities')
   },
@@ -347,11 +352,16 @@ export const dbApi = {
   /** Email the owner a summary of what is owed to suppliers. */
   sendSupplierDuesSummary: (to?: string): Promise<{ ok: boolean; sent: number; to?: string; message?: string; error?: string }> =>
     request('/db/supplier-dues/remind', { method: 'POST', body: JSON.stringify({ to }) }),
-  createPaymentLink: (customer: string, amount: number) =>
-    request<{ url: string; id: string; configured: boolean }>('/db/dues/payment-link', {
+  createPaymentLink: (customer: string, amount: number, invoiceNumber?: string) =>
+    request<{ url: string; id: string; configured: boolean; invoiceNumber?: string | null; entityType?: string | null; entityId?: string | null }>('/db/dues/payment-link', {
       method: 'POST',
-      body: JSON.stringify({ customer, amount }),
+      body: JSON.stringify({ customer, amount, ...(invoiceNumber ? { invoiceNumber } : {}) }),
     }),
+  syncPaymentLink: (linkId: string) =>
+    request<{
+      ok: boolean; linkId: string; status: string; paid: boolean; timeout?: boolean
+      reconciled: Array<{ ok: boolean; duplicate: boolean; paymentId?: string; amount?: number; entityType?: string; reason?: string }>
+    }>(`/db/payment-links/${encodeURIComponent(linkId)}/sync`, { method: 'POST', body: JSON.stringify({}) }),
   sendWhatsApp: (phone: string, message: string) =>
     request<{ ok: boolean; messageId: string; configured: boolean }>('/db/send-whatsapp', {
       method: 'POST',
@@ -455,14 +465,109 @@ export const dbApi = {
   /** Per-line sold / previously returned / remaining quantities for the return dialog. */
   getInvoiceReturnStatus: (invoiceId: string) =>
     request<{ invoiceId: string; number: string; status: Invoice['status']; returnStatus: 'partially_returned' | 'fully_returned' | null; anyReturnable: boolean; totalReturnedAmount: number; lines: Array<{ sku: string; product: string; sold: number; returned: number; remaining: number }> }>(`/db/invoices/${encodeURIComponent(invoiceId)}/return-status`),
-  createBooking: (payload: { customer: string; items: Array<{ product: string; sku?: string; qty: number; price: number }>; advanceAmount?: number; discount?: number }) =>
+  createBooking: (payload: {
+    customer: string
+    email?: string
+    phone?: string
+    /** The `customers` row the picker chose — linked, never duplicated. */
+    customerId?: string
+    /** Booking date (any JS-parseable form; stored as ISO). */
+    date?: string
+    /** Expected delivery, date-only `YYYY-MM-DD`. */
+    expectedDate?: string | null
+    /** The single store the booking sells from; omit for the default store. */
+    locationId?: string
+    /** GST rate (%) the booking is taken at; omit to use the store rate. */
+    gst?: number | null
+    note?: string | null
+    items: Array<{
+      product: string
+      sku?: string
+      qty: number
+      /** PER-UNIT, GST-inclusive — the sales_orders convention. */
+      price: number
+      productId?: string
+      variantId?: string
+    }>
+    advanceAmount?: number
+    discount?: number
+  }) =>
     request<SalesOrder>('/db/bookings', { method: 'POST', body: JSON.stringify(payload) }),
-  updateBooking: (orderId: string, payload: { customer?: string; items?: Array<{ product: string; sku?: string; qty: number; price: number }>; advanceAmount?: number; discount?: number }) =>
+  updateBooking: (
+    orderId: string,
+    payload: {
+      customer?: string
+      email?: string
+      phone?: string
+      customerId?: string
+      date?: string
+      expectedDate?: string | null
+      locationId?: string
+      gst?: number | null
+      note?: string | null
+      /** The only transitions a form may perform (fulfilled/cancelled are actions). */
+      status?: 'confirmed' | 'processing'
+      items?: Array<{
+        product: string
+        sku?: string
+        qty: number
+        price: number
+        productId?: string
+        variantId?: string
+      }>
+      advanceAmount?: number
+      discount?: number
+    },
+  ) =>
     request<SalesOrder>(`/db/bookings/${orderId}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  /** All booking rows (server-side predicate), newest first. */
+  getBookings: (): Promise<SalesOrder[]> => list<SalesOrder>('/db/bookings', PAGED),
+  /**
+   * Per-store availability for one booking line's product/variant — display
+   * only: creating or editing a booking never reserves or deducts stock, and
+   * the `combined` total it returns is informational, never spendable.
+   */
+  getBookingStockByLocation: (productId: string, variantId?: string): Promise<LocationStockAvailability> =>
+    request<LocationStockAvailability>(
+      `/db/bookings/stock-by-location?productId=${encodeURIComponent(productId)}${variantId ? `&variantId=${encodeURIComponent(variantId)}` : ''}`,
+    ),
+  /** The booking's allocation plan: derived status, stored rows, current availability. */
+  getBookingAllocations: (orderId: string): Promise<BookingAllocationSummary> =>
+    request<BookingAllocationSummary>(`/db/bookings/${encodeURIComponent(orderId)}/allocations`),
+  /**
+   * Replace a booking's allocation set (edit / redistribute / clear).
+   * Planning only — allocations never reserve or move stock; the server
+   * validates every row against that store's real availability.
+   */
+  putBookingAllocations: (
+    orderId: string,
+    items: Array<{
+      lineIndex: number
+      locationId: string
+      quantity: number
+      productId?: string
+      variantId?: string | null
+      sku?: string
+    }>,
+  ): Promise<BookingAllocationSummary> =>
+    request<BookingAllocationSummary>(`/db/bookings/${encodeURIComponent(orderId)}/allocations`, {
+      method: 'PUT',
+      body: JSON.stringify({ items }),
+    }),
   convertBooking: (orderId: string) =>
     request<{ invoiceNumber: string; advanceApplied: number; balance: number }>(`/db/bookings/${orderId}/convert`, {
       method: 'POST',
       body: JSON.stringify({}),
+    }),
+  /**
+   * Record an ACTUAL advance refund on a cancelled booking — the only way an
+   * `Advance Refund` entry is ever written. Capped at what the ledger still
+   * holds; omit `amount` to refund the whole remaining balance.
+   */
+  refundBookingAdvance: (orderId: string, amount?: number) =>
+    request<{ ok: true; amount: number; refundable: number }>(`/db/bookings/${orderId}/refund-advance`, {
+      method: 'POST',
+      body: JSON.stringify(amount !== undefined ? { amount } : {}),
     }),
   bookingPaymentLink: (bookingId: string) =>
     request<{ url: string; id: string; amount: number; configured: boolean }>(`/db/bookings/${bookingId}/payment-link`, {
@@ -500,8 +605,8 @@ export const dbApi = {
         body: JSON.stringify(orderIds ? { orderIds } : {}),
       },
     ),
-  customer360: (name: string) =>
-    request<Customer360>(`/db/customers/${encodeURIComponent(name)}/summary`),
+  customer360: (id: string) =>
+    request<Customer360>(`/db/customers/${encodeURIComponent(id)}/summary`),
   bulkOrderStatus: (ids: string[], status: string) =>
     request<{ updated: number; status: string; invoicesCreated?: number; newInvoices?: string[] }>('/db/sales-orders/bulk-status', {
       method: 'POST',
@@ -645,7 +750,7 @@ export const dbApi = {
       options: ProductOption[]
       variants: Array<
         Pick<ProductVariant, 'title' | 'optionValues' | 'sku' | 'stock'> &
-          Partial<Pick<ProductVariant, 'id' | 'sellingPrice' | 'compareAtPrice' | 'costPrice' | 'grossWeight' | 'reorderLevel' | 'status'>>
+          Partial<Pick<ProductVariant, 'id' | 'sellingPrice' | 'priceAdjustment' | 'compareAtPrice' | 'costPrice' | 'grossWeight' | 'reorderLevel' | 'status'>>
       >
     },
   ) =>
@@ -760,7 +865,19 @@ export const dbApi = {
     supplier: string
     invoiceId?: string | null
     status?: string
-    items: Array<{ product: string; sku: string; qty: number; weight: number; rate: number }>
+    items: Array<{
+      product: string
+      sku: string
+      /** Catalogue identity — null on hand-typed and legacy lines. */
+      productId?: string | null
+      /** The variant returned; null = the product itself (flat line). */
+      variantId?: string | null
+      qty: number
+      weight: number
+      rate: number
+      /** Line total; a piece-rate line sends this with weight/rate at 0. */
+      amount?: number
+    }>
   }): Promise<PurchaseReturn & { linesSaved: number; reversedSkus: number }> =>
     request('/db/purchase-returns', { method: 'POST', body: JSON.stringify(payload) }),
   /** Receiving a return takes the goods out of stock; leaving that state puts them back. */

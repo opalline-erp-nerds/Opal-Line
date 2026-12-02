@@ -18,8 +18,10 @@ import type { SilverRateStepLog, SilverRateStepRecord } from './db/schema'
 import type { SyncCustomer, SyncLogEntry, SyncOrder, SyncPrice, SyncProduct, SyncResource, SyncStore } from './types'
 import { CONSTANTS } from './constants'
 import { logger } from './logger'
+import { FetchTimeoutError, fetchWithTimeout } from './lib/fetchTimeout'
 import { recordAudit } from './activity'
 import { listLocationMappings, resolveErpLocationForShopify } from './shopifyLocations'
+import { importedErpStatus } from './shopifyOrderPipeline'
 import { applyStockMovement, resolveMovementLocation, setStockTotalTo } from './stock'
 function escapeHtml(str: string): string {
   return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
@@ -160,6 +162,18 @@ class ShopifyError extends Error {
   }
 }
 
+const SHOPIFY_REQUEST_TIMEOUT_MS = 20_000
+
+/** Every Admin API call gets a deadline; a timeout becomes a clear 502-class error. */
+async function shopifyFetch(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
+  try {
+    return await fetchWithTimeout(input, init, SHOPIFY_REQUEST_TIMEOUT_MS, 'Shopify')
+  } catch (err) {
+    if (err instanceof FetchTimeoutError) throw new ShopifyError(err.message, 504)
+    throw err
+  }
+}
+
 function apiPath(version: string, resource: string) {
   return `https://${config.shop}.myshopify.com/admin/api/${version}/${resource}.json`
 }
@@ -186,7 +200,7 @@ async function shopifyRequest<T>(resource: string, query = '', _attempt = 0): Pr
   const baseDelay = CONSTANTS.SHOPIFY_BASE_RETRY_DELAY_MS
 
   for (let tryNum = 0; tryNum <= maxRetries; tryNum++) {
-    const res = await fetch(url, {
+    const res = await shopifyFetch(url, {
       headers: {
         'X-Shopify-Access-Token': config.accessToken,
         'Content-Type': 'application/json',
@@ -245,7 +259,7 @@ async function adminFetch(input: RequestInfo | URL, init?: RequestInit): Promise
   const maxRetries = CONSTANTS.SHOPIFY_MAX_RETRIES
   const baseDelay = CONSTANTS.SHOPIFY_BASE_RETRY_DELAY_MS
   for (let tryNum = 0; tryNum <= maxRetries; tryNum++) {
-    const res = await fetch(input, init)
+    const res = await shopifyFetch(input, init)
     const retryable = res.status === 429 || res.status >= 500
     if (!retryable || tryNum === maxRetries) return res
     // Drain the body before waiting so the connection is released.
@@ -314,7 +328,7 @@ export async function testShopifyConnection(overrides?: {
   try {
     const start = Date.now()
     const url = `https://${shop}.myshopify.com/admin/api/${config.apiVersion}/shop.json`
-    const res = await fetch(url, {
+    const res = await shopifyFetch(url, {
       headers: { 'X-Shopify-Access-Token': accessToken, 'Content-Type': 'application/json', Accept: 'application/json' },
     })
     if (res.status === 401) {
@@ -333,7 +347,7 @@ export async function testShopifyConnection(overrides?: {
     // mid-flow, so name the gaps here, at configuration time. Token types
     // that cannot answer simply skip this check.
     try {
-      const scopesRes = await fetch(
+      const scopesRes = await shopifyFetch(
         `https://${shop}.myshopify.com/admin/api/${config.apiVersion}/access_scopes.json`,
         { headers: { 'X-Shopify-Access-Token': accessToken, 'Content-Type': 'application/json', Accept: 'application/json' } },
       )
@@ -1005,8 +1019,6 @@ export interface CatalogPatch {
   productType: string | null
   description: string | null
   compareAtPrice: number | null
-  /** Present only on a two-way mirror of a non-piece-rate product. */
-  sellingPrice?: number | null
   image: string | null
   images: string[] | null
   netWeight: number | null
@@ -1125,7 +1137,6 @@ export async function applyLiveCatalog(
       // still queued to be pushed (that edit is newer).
       const pendingOutbound = options.pendingProductIds?.has(existing.id) === true
       const mirror = options.mirrorFromShopify === true && !pendingOutbound
-      const pieceRate = existing.pieceRateProduct === true
       const patch: CatalogPatch = {
         name: mirror && p.title ? p.title : existing.name,
         // A blank ERP barcode is a gap, not a value: filling it from the
@@ -1151,7 +1162,10 @@ export async function applyLiveCatalog(
         chargeOnTax: existing.chargeOnTax,
       }
       if (mirror && Number.isFinite(p.inventoryQuantity)) patch.stock = p.inventoryQuantity
-      if (mirror && !pieceRate && price > 0) patch.sellingPrice = price
+      // `p.price` is Shopify's FINAL first-variant price (base + variant
+      // add-on). Writing it into products.selling_price — the BASE — made the
+      // next push/display add the add-on again and compounded on every 10-min
+      // mirror. The ERP base is authoritative; a mirror must never touch it.
       await io.update(existing, patch)
       // The option/variant set is ERP-owned as well: the pull only records
       // which listing variant each ERP row points at, so the outbound push can
@@ -1324,8 +1338,14 @@ export async function mergeProductVariantsFromShopify(
           preserve.barcode && String(prior.barcode ?? '').trim() !== ''
             ? prior.barcode
             : claimUniqueBarcode(v.barcode, takenVariantBarcodes) ?? prior.barcode
+        const adopted = adoptVariantAdditional(basePrice, v.price)
+        const additional = preserve.price && prior.priceAdjustment != null ? prior.priceAdjustment : adopted
         const sellingPrice =
-          preserve.price && prior.sellingPrice != null ? prior.sellingPrice : Number(v.price) || prior.sellingPrice
+          preserve.price && prior.sellingPrice != null
+            ? prior.sellingPrice
+            : adopted == null
+              ? Number(v.price) || prior.sellingPrice
+              : round2(Number(basePrice || 0) + adopted)
         const stock =
           preserve.stock && prior.stock != null
             ? prior.stock
@@ -1338,6 +1358,7 @@ export async function mergeProductVariantsFromShopify(
             sku,
             barcode,
             sellingPrice,
+            priceAdjustment: additional,
             compareAtPrice:
               preserve.price && prior.compareAtPrice != null
                 ? prior.compareAtPrice
@@ -1352,6 +1373,7 @@ export async function mergeProductVariantsFromShopify(
       } else {
         const sku = claimUniqueVariantSku(preferredSku, takenVariantSkus)
         const barcode = claimUniqueBarcode(v.barcode, takenVariantBarcodes)
+        const additional = adoptVariantAdditional(basePrice, v.price)
         await tx.insert(schema.productVariants).values({
           id: randomUUID(),
           productId,
@@ -1360,7 +1382,8 @@ export async function mergeProductVariantsFromShopify(
           sku,
           barcode,
           shopifyVariantId,
-          sellingPrice: adoptVariantAdditional(basePrice, v.price),
+          priceAdjustment: additional,
+          sellingPrice: additional == null ? null : round2(Number(basePrice || 0) + additional),
           compareAtPrice: v.compareAtPrice != null && Number(v.compareAtPrice) > 0 ? Number(v.compareAtPrice) : null,
           costPrice: null,
           grossWeight: null,
@@ -1558,6 +1581,7 @@ export async function syncProductsToDb(options: SyncProductsToDbOptions = {}): P
                     'Variant barcode already used by another product — stored without a barcode',
                   )
                 }
+                const additional = adoptVariantAdditional(basePrice, v.price)
                 return {
                   id: randomUUID(),
                   productId,
@@ -1566,7 +1590,8 @@ export async function syncProductsToDb(options: SyncProductsToDbOptions = {}): P
                     .filter((x): x is string => Boolean(x) && String(x).trim() !== ''),
                   sku,
                   barcode,
-                  sellingPrice: adoptVariantAdditional(basePrice, v.price),
+                  priceAdjustment: additional,
+                  sellingPrice: additional == null ? null : round2(Number(basePrice || 0) + additional),
                   compareAtPrice: v.compareAtPrice != null && Number(v.compareAtPrice) > 0 ? Number(v.compareAtPrice) : null,
                   costPrice: null,
                   grossWeight: null,
@@ -1738,6 +1763,7 @@ interface LocalCatalogEntry {
     sku: string
     title: string
     optionValues: string[]
+    /** Durable delta (legacy fallback: the old selling_price add-on). */
     additional: number
   }>
 }
@@ -1761,6 +1787,7 @@ async function getLocalCatalog(): Promise<LocalCatalogEntry[]> {
         title: schema.productVariants.title,
         optionValues: schema.productVariants.optionValues,
         sellingPrice: schema.productVariants.sellingPrice,
+        priceAdjustment: schema.productVariants.priceAdjustment,
         shopifyVariantId: schema.productVariants.shopifyVariantId,
       })
       .from(schema.productVariants)
@@ -1773,7 +1800,9 @@ async function getLocalCatalog(): Promise<LocalCatalogEntry[]> {
         sku: String(v.sku ?? '').trim(),
         title: String(v.title ?? '').trim(),
         optionValues: Array.isArray(v.optionValues) ? (v.optionValues as string[]).map((x) => String(x ?? '')) : [],
-        additional: Number(v.sellingPrice ?? 0) || 0,
+        // New rows carry the delta explicitly; older ones still store it in
+        // selling_price, which the bootstrap backfill migrates once on boot.
+        additional: Number(v.priceAdjustment ?? v.sellingPrice ?? 0) || 0,
       })
       variantsByProduct.set(v.productId, list)
     }
@@ -1933,7 +1962,7 @@ async function syncPrices(): Promise<number> {
 
 async function setVariantPrice(variantId: number, price: number) {
   const url = new URL(apiPath(config.apiVersion, `variants/${variantId}`))
-  const res = await fetch(url, {
+  const res = await shopifyFetch(url, {
     method: 'PUT',
     headers: {
       'X-Shopify-Access-Token': config.accessToken,
@@ -1968,14 +1997,15 @@ export function exceedsShopifyPriceCap(value: unknown): boolean {
 /**
  * Final price pushed for a variant of a priced product.
  *
- * The ERP-calculated selling price is the BASE for every variant and
- * `product_variants.selling_price` stores only the additional amount
- * configured for that row (base 618 + additional 200 → 818). The two stored
- * numbers are recombined here at push time and the result is never written
- * back, so a repeated edit or sync re-derives the same final price instead of
- * adding the amount a second time. Invalid inputs degrade to whatever is
- * valid (both invalid → 0), matching the "skip a price we cannot read" guards
- * around each call site.
+ * The ERP-calculated selling price is the BASE for every variant. The durable
+ * delta lives in `product_variants.price_adjustment`, and `selling_price` is
+ * now the EFFECTIVE price (base + delta). Rows saved before the dedicated
+ * column still have the delta in `selling_price`, so that legacy shape is
+ * accepted here too (base 618 + additional 200 → 818). The final price is
+ * derived, never written back into the base, so repeated edits/syncs cannot
+ * compound the add-on. Invalid inputs degrade to whatever is valid (both
+ * invalid → 0), matching the "skip a price we cannot read" guards at each
+ * call site.
  */
 export function finalVariantPrice(basePrice: unknown, additionalPrice: unknown): number {
   const base = Number(basePrice)
@@ -2020,21 +2050,31 @@ export function isDefaultVariantRow(title: unknown, optionValues: unknown): bool
  * this rule):
  *   - Default-Title mirror row → the BASE alone (its stored value is a legacy
  *     absolute price; adding it would double the product);
- *   - real option row          → base + the row's configured additional amount.
+ *   - real option row          → base + `priceAdjustment`. Legacy rows without
+ *     that column stored the add-on directly in `sellingPrice`, which is the
+ *     fallback when no explicit delta is present.
  * When the base itself is unusable the stored row value is the only price we
  * have, so it is sent as-is (the old fallback).
  */
 export function variantPushPrice(
   basePrice: unknown,
-  variant: { title?: unknown; optionValues?: unknown; sellingPrice?: unknown },
+  variant: {
+    title?: unknown
+    optionValues?: unknown
+    sellingPrice?: unknown
+    priceAdjustment?: unknown
+  },
 ): number {
   const base = Number(basePrice)
   const b = Number.isFinite(base) ? base : 0
-  const additional = Number(variant.sellingPrice)
+  const legacy = Number(variant.sellingPrice)
+  const stored = Number.isFinite(legacy) ? legacy : 0
+  const explicit = variant.priceAdjustment != null ? Number(variant.priceAdjustment) : NaN
+  const additional = Number.isFinite(explicit) ? explicit : stored
   const a = Number.isFinite(additional) ? additional : 0
   if (isDefaultVariantRow(variant.title, variant.optionValues)) {
     if (b > 0) return Math.round(b * 100) / 100
-    return a > 0 ? Math.round(a * 100) / 100 : 0
+    return stored > 0 ? Math.round(stored * 100) / 100 : 0
   }
   return finalVariantPrice(b, a)
 }
@@ -2155,7 +2195,7 @@ export async function pushProductPriceToShopify(localProductId: string): Promise
     const body: Record<string, unknown> = { id: variantId, price: amount.toFixed(2) }
     if (Number.isFinite(cmp) && cmp > 0) body.compare_at_price = cmp.toFixed(2)
     const url = new URL(apiPath(config.apiVersion, `variants/${variantId}`))
-    const put = await fetch(url, {
+    const put = await shopifyFetch(url, {
       method: 'PUT',
       headers: {
         'X-Shopify-Access-Token': config.accessToken,
@@ -2289,7 +2329,10 @@ export interface LocalVariantForPush {
   optionValues: string[]
   sku: string
   barcode: string | null
+  /** Effective price (base + add-on) on new rows; legacy add-on on old rows. */
   sellingPrice: number | null
+  /** Durable "Add to price (₹)" delta; absent on legacy rows. */
+  priceAdjustment?: number | null
   compareAtPrice: number | null
   stock: number | null
 }
@@ -2417,7 +2460,7 @@ async function createShopifyProduct(local: LocalProductForPush): Promise<{
     body.product = { ...(body.product as object), images }
   }
 
-  const res = await fetch(url, {
+  const res = await shopifyFetch(url, {
     method: 'POST',
     headers: {
       'X-Shopify-Access-Token': config.accessToken,
@@ -2478,7 +2521,7 @@ async function updateShopifyProductContent(local: LocalProductForPush): Promise<
   let previousCollection: string | null = null
   let listingVariants: Array<{ id?: number; sku?: string | null }> = []
   try {
-    const get = await fetch(url, {
+    const get = await shopifyFetch(url, {
       headers: { 'X-Shopify-Access-Token': config.accessToken, Accept: 'application/json' },
     })
     if (get.ok) {
@@ -2513,7 +2556,7 @@ async function updateShopifyProductContent(local: LocalProductForPush): Promise<
     tags: buildShopifyTags(local),
   }
 
-  const res = await fetch(url, {
+  const res = await shopifyFetch(url, {
     method: 'PUT',
     headers: {
       'X-Shopify-Access-Token': config.accessToken,
@@ -2567,7 +2610,7 @@ async function updateShopifyProductContent(local: LocalProductForPush): Promise<
       }
       return entry
     })
-    const variantRes = await fetch(url, {
+    const variantRes = await shopifyFetch(url, {
       method: 'PUT',
       headers: {
         'X-Shopify-Access-Token': config.accessToken,
@@ -2591,7 +2634,7 @@ async function updateShopifyProductContent(local: LocalProductForPush): Promise<
     for (const v of listingVariants) {
       if (!v.id || keptSkus.has(String(v.id))) continue
       try {
-        await fetch(new URL(apiPath(config.apiVersion, `variants/${v.id}`)), {
+        await shopifyFetch(new URL(apiPath(config.apiVersion, `variants/${v.id}`)), {
           method: 'DELETE',
           headers: { 'X-Shopify-Access-Token': config.accessToken, Accept: 'application/json' },
         })
@@ -2605,7 +2648,7 @@ async function updateShopifyProductContent(local: LocalProductForPush): Promise<
     if (img.attachment) image.attachment = img.attachment
     if (img.src) image.src = img.src
     if (img.alt) image.alt = img.alt
-    const r = await fetch(new URL(apiPath(config.apiVersion, `products/${id}/images`)), {
+    const r = await shopifyFetch(new URL(apiPath(config.apiVersion, `products/${id}/images`)), {
       method: 'POST',
       headers: {
         'X-Shopify-Access-Token': config.accessToken,
@@ -2672,7 +2715,7 @@ export async function reconcileListingImages(
     }
   }
   try {
-    const get = await fetch(url, {
+    const get = await shopifyFetch(url, {
       headers: { 'X-Shopify-Access-Token': config.accessToken, Accept: 'application/json' },
     })
     if (get.ok) {
@@ -2712,7 +2755,7 @@ export async function reconcileListingImages(
         for (let r = 0; r < 4 && has(finalImgs) < justAddedPathnames.size; r++) {
           await new Promise((res) => setTimeout(res, 1500))
           try {
-            const g2 = await fetch(url, { headers: { 'X-Shopify-Access-Token': config.accessToken, Accept: 'application/json' } })
+            const g2 = await shopifyFetch(url, { headers: { 'X-Shopify-Access-Token': config.accessToken, Accept: 'application/json' } })
             if (g2.ok) {
               const j2 = (await g2.json()) as { product?: { images?: Array<{ src?: string }> } }
               finalImgs = j2.product?.images ?? []
@@ -2744,7 +2787,7 @@ async function writebackShopifyImageUrls(
   try {
     let imgs = prefetched
     if (!imgs) {
-      const res = await fetch(apiPath(config.apiVersion, `products/${id}`), {
+      const res = await shopifyFetch(apiPath(config.apiVersion, `products/${id}`), {
         headers: { 'X-Shopify-Access-Token': config.accessToken, Accept: 'application/json' },
       })
       if (!res.ok) return
@@ -2775,7 +2818,7 @@ export async function deleteShopifyImageWithRetry(productId: number, imageId: nu
   for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt) await new Promise((r) => setTimeout(r, 500 * attempt))
     try {
-      const res = await fetch(url, {
+      const res = await shopifyFetch(url, {
         method: 'DELETE',
         headers: { 'X-Shopify-Access-Token': config.accessToken, Accept: 'application/json' },
       })
@@ -2792,7 +2835,7 @@ export async function deleteShopifyImageWithRetry(productId: number, imageId: nu
 
 export async function deleteShopifyProduct(productId: number): Promise<void> {
   const url = new URL(apiPath(config.apiVersion, `products/${productId}`))
-  const res = await fetch(url, {
+  const res = await shopifyFetch(url, {
     method: 'DELETE',
     headers: {
       'X-Shopify-Access-Token': config.accessToken,
@@ -2910,6 +2953,7 @@ export async function pushProductsToShopify(ids?: string[]): Promise<ShopifyPush
           sku: v.sku,
           barcode: v.barcode,
           sellingPrice: v.sellingPrice,
+          priceAdjustment: v.priceAdjustment,
           compareAtPrice: v.compareAtPrice,
           stock: v.stock,
         })
@@ -3027,7 +3071,7 @@ export interface ShopifyInventoryPushResult {
 
 async function setInventoryItemTracked(inventoryItemId: number) {
   const url = new URL(apiPath(config.apiVersion, `inventory_items/${inventoryItemId}`))
-  const res = await fetch(url, {
+  const res = await shopifyFetch(url, {
     method: 'PUT',
     headers: {
       'X-Shopify-Access-Token': config.accessToken,
@@ -3044,7 +3088,7 @@ async function setInventoryItemTracked(inventoryItemId: number) {
 
 async function setInventoryLevel(inventoryItemId: number, locationId: number, available: number) {
   const url = new URL(apiPath(config.apiVersion, 'inventory_levels/set'))
-  const res = await fetch(url, {
+  const res = await shopifyFetch(url, {
     method: 'POST',
     headers: {
       'X-Shopify-Access-Token': config.accessToken,
@@ -3702,6 +3746,28 @@ export async function applySilverRate(
     const rows = await db
       .select({ id: schema.products.id, netWeight: schema.products.netWeight, makingCharge: schema.products.makingCharge, sellingPrice: schema.products.sellingPrice, pieceRateProduct: schema.products.pieceRateProduct })
       .from(schema.products)
+    // Variants keep their own add-on across a rate change. Fetch them once for
+    // the whole batch so their EFFECTIVE prices can be rebuilt from the NEW
+    // base instead of leaving a stale ₹618+₹200 = ₹818 behind.
+    const variantRows = rows.length > 0
+      ? await db
+          .select({
+            id: schema.productVariants.id,
+            productId: schema.productVariants.productId,
+            title: schema.productVariants.title,
+            optionValues: schema.productVariants.optionValues,
+            sellingPrice: schema.productVariants.sellingPrice,
+            priceAdjustment: schema.productVariants.priceAdjustment,
+          })
+          .from(schema.productVariants)
+          .where(inArray(schema.productVariants.productId, rows.map((r) => r.id)))
+      : []
+    const variantsByProduct = new Map<string, typeof variantRows>()
+    for (const v of variantRows) {
+      const list = variantsByProduct.get(v.productId) ?? []
+      list.push(v)
+      variantsByProduct.set(v.productId, list)
+    }
 
     const snapshotAt = previous?.updatedAt ?? now
     for (const row of rows) {
@@ -3724,13 +3790,26 @@ export async function applySilverRate(
       const netWeight = Number(row.netWeight)
       const makingCharge = Number(row.makingCharge)
       if (!netWeight || netWeight <= 0) continue
-      const sellingPrice = computeSellingPrice(rate, netWeight, makingCharge)
-      await db.update(schema.products).set({ sellingPrice, silverRate: rate }).where(eq(schema.products.id, row.id))
+      const newBase = computeSellingPrice(rate, netWeight, makingCharge)
+      await db.update(schema.products).set({ sellingPrice: newBase, silverRate: rate }).where(eq(schema.products.id, row.id))
+      const variants = variantsByProduct.get(row.id) ?? []
+      for (const v of variants) {
+        // The add-on is durable in priceAdjustment; legacy rows still have it
+        // in selling_price. Re-derive the effective price on the NEW base and
+        // never add again: base 700 + add-on 200 = ₹900, not 818 + 700.
+        const addOn = isDefaultVariantRow(v.title, v.optionValues)
+          ? 0
+          : round2(Number(v.priceAdjustment ?? v.sellingPrice ?? 0) || 0)
+        await db
+          .update(schema.productVariants)
+          .set({ priceAdjustment: addOn, sellingPrice: round2(newBase + addOn) })
+          .where(eq(schema.productVariants.id, v.id))
+      }
       try {
         await db.insert(schema.productPriceHistory).values({
           id: randomUUID(),
           productId: row.id,
-          sellingPrice,
+          sellingPrice: newBase,
           recordedAt: now,
         })
       } catch { /* history must not block a rate change */ }
@@ -3874,6 +3953,12 @@ export interface DraftOrderLineInput {
   sku?: string
   /** Shopify ProductVariant id (numeric or gid:// form) when the line was billed against a specific variant. */
   variantId?: string | number
+  /**
+   * The shop's own id for the variant the line sold, resolved from
+   * `product_variants.shopify_variant_id`. Wins over `variantId`: a local row
+   * id wrapped in a gid names a variant the shop does not have.
+   */
+  shopifyVariantId?: string | number
 }
 
 /**
@@ -3899,13 +3984,17 @@ export function draftOrderInputLines(
       const quantity = Math.max(0, Math.floor(Number(li.quantity ?? 0)))
       if (!title || quantity <= 0) return null
       const price = Number(li.price)
+      // The shop's own variant id wins; a bare `variantId` is only trusted
+      // when the caller already resolved it to a Shopify id (see
+      // shopifyDraftLines in index.ts — a local row id is not one).
+      const variantTarget = li.shopifyVariantId ?? li.variantId
       return {
         title,
         quantity,
         price: Number.isFinite(price) ? Math.round(price * 100) / 100 : null,
         ...(li.sku != null && String(li.sku).trim() !== '' ? { sku: String(li.sku).trim() } : {}),
-        ...(li.variantId != null && String(li.variantId).trim() !== ''
-          ? { variantId: li.variantId as string | number }
+        ...(variantTarget != null && String(variantTarget).trim() !== ''
+          ? { variantId: variantTarget as string | number }
           : {}),
       }
     })
@@ -3919,24 +4008,52 @@ export function toShopifyVariantGid(variantId: string | number): string {
 }
 
 /**
+ * Swap LOCAL `product_variants.id` values for the shop's own ids before a
+ * draft is built.
+ *
+ * The order form stores the local row id on the line; wrapping THAT in a gid
+ * names a variant the shop does not have, so the caller resolves the map from
+ * `product_variants.shopify_variant_id` and hands it here. A variant with no
+ * Shopify id loses its target entirely — the line falls back to the historic
+ * title/sku/price shape instead of shipping a bogus gid.
+ */
+export function resolveShopifyVariantTargets(
+  lines: ReadonlyArray<unknown>,
+  shopifyIdByVariantId: ReadonlyMap<string, string>,
+): Array<Record<string, unknown>> {
+  return (lines ?? []).map((raw) => {
+    const li = (raw ?? null) as Record<string, unknown> | null
+    if (!li) return {}
+    const localId = String(li.variantId ?? '').trim()
+    if (!localId) return li
+    const resolved = shopifyIdByVariantId.get(localId)
+    const rest = { ...li }
+    delete rest.variantId
+    return resolved ? { ...rest, variantId: resolved } : rest
+  })
+}
+
+/**
  * Draft-order line mapping, kept pure so the variant plumbing is testable:
- * a line with a variantId targets that exact Shopify variant (so multi-variant
- * products sync the right SKU/price), while flat lines keep the historic
- * title/sku/price shape.
+ * a line with a variant target (the shop's resolved `shopifyVariantId`, or a
+ * plain `variantId` the caller already translated) targets that exact Shopify
+ * variant so multi-variant products sync the right SKU/price, while flat lines
+ * keep the historic title/sku/price shape.
  */
 export function buildDraftOrderLineItems(lineItems: DraftOrderLineInput[]): Array<Record<string, unknown>> {
   return (lineItems ?? [])
     .filter((li) => li.title && li.quantity > 0)
-    .map((li) => ({
-      ...(li.variantId != null && String(li.variantId).trim() !== ''
-        ? { variantId: toShopifyVariantGid(li.variantId) }
-        : {}),
-      title: li.title,
-      quantity: li.quantity,
-      sku: li.sku || undefined,
-      originalUnitPrice:
-        li.price != null && Number.isFinite(li.price) && li.price >= 0 ? li.price.toFixed(2) : '0.00',
-    }))
+    .map((li) => {
+      const target = li.shopifyVariantId ?? li.variantId
+      return {
+        ...(target != null && String(target).trim() !== '' ? { variantId: toShopifyVariantGid(target) } : {}),
+        title: li.title,
+        quantity: li.quantity,
+        sku: li.sku || undefined,
+        originalUnitPrice:
+          li.price != null && Number.isFinite(li.price) && li.price >= 0 ? li.price.toFixed(2) : '0.00',
+      }
+    })
 }
 
 export interface DraftOrderAddressInput {
@@ -3972,7 +4089,7 @@ interface ResolveCustomerInput {
 async function findShopifyCustomerId(query: string): Promise<string | undefined> {
   try {
     const url = `https://${config.shop}.myshopify.com/admin/api/${config.apiVersion}/customers/search.json?limit=5&query=${encodeURIComponent(query)}`
-    const res = await fetch(url, {
+    const res = await shopifyFetch(url, {
       headers: {
         'X-Shopify-Access-Token': config.accessToken,
         'Content-Type': 'application/json',
@@ -4016,7 +4133,7 @@ async function createShopifyCustomer(input: ResolveCustomerInput): Promise<strin
   }
   try {
     const url = `https://${config.shop}.myshopify.com/admin/api/${config.apiVersion}/customers.json`
-    const res = await fetch(url, {
+    const res = await shopifyFetch(url, {
       method: 'POST',
       headers: {
         'X-Shopify-Access-Token': config.accessToken,
@@ -4131,7 +4248,7 @@ export async function createShopifyDraftOrder(payload: DraftOrderPayload): Promi
   }`
 
   try {
-    const res = await fetch(url, {
+    const res = await shopifyFetch(url, {
       method: 'POST',
       headers: {
         'X-Shopify-Access-Token': config.accessToken,
@@ -4181,7 +4298,7 @@ export async function createShopifyDraftOrder(payload: DraftOrderPayload): Promi
     let completionError: string | null = null
 
     try {
-      const completeRes = await fetch(url, {
+      const completeRes = await shopifyFetch(url, {
         method: 'POST',
         headers: {
           'X-Shopify-Access-Token': config.accessToken,
@@ -4291,7 +4408,7 @@ async function findShopifyOrderIdByName(name: string): Promise<string | undefine
   }
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const res = await fetch(url, {
+      const res = await shopifyFetch(url, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -4337,7 +4454,7 @@ export async function updateShopifyOrder(payload: ShopifyOrderUpdateInput): Prom
     if (Object.keys(input).length <= 1) return { ok: true, errors: [] }
 
     const url = `https://${config.shop}.myshopify.com/admin/api/${config.apiVersion}/graphql.json`
-    const res = await fetch(url, {
+    const res = await shopifyFetch(url, {
       method: 'POST',
       headers: {
         'X-Shopify-Access-Token': config.accessToken,
@@ -4391,6 +4508,12 @@ export interface ShopifyOrdersImportResult {
   message?: string
   /** Present when Shopify redacted customer PII on the REST payloads (plan-gated). */
   piiRedacted?: { count: number; example: string; message: string } | null
+  /**
+   * This caller joined an import that was already running (webhook, timer and
+   * manual Sync Orders overlap constantly) and received its result instead of
+   * starting a second pass.
+   */
+  coalesced?: boolean
 }
 
 function mapImportedPayment(status: string | null | undefined): string {
@@ -4423,16 +4546,147 @@ function mapImportedFulfillment(status: string | null | undefined): string {
   }
 }
 
-function mapImportedStatus(raw: any): string {
-  if (raw.cancelled_at || String(raw.financial_status ?? '') === 'voided') return 'cancelled'
-  if (raw.fulfillment_status === 'fulfilled') return 'fulfilled'
-  if (raw.fulfillment_status === 'partial') return 'processing'
-  // Shopify closed_at means archived, not fulfilled. Archive is persisted in
-  // its own column and does not change the ERP's manual processing stage.
-  return 'imported'
+// NOTE: the old `mapImportedStatus(raw)` helper is intentionally gone. Both
+// import call sites (row status and the cancelled-before-invoicing check) now
+// derive from the canonical parsed snapshot via `importedErpStatus`, so a
+// `financial_status=voided` payload no longer cancels an order on its own —
+// only a parsed Shopify cancellation timestamp does (see
+// shopifyOrderPipeline.test.ts).
+
+type ShopifyStockClient = Pick<NonNullable<typeof db>, 'select'>
+
+type ResolvedOrderStockTarget = {
+  /** The PARENT sku — stock movements are ledgered under it. */
+  sku: string
+  productId: string
+  productStock: number
+  variantId: string | null
+  variantStock: number | null
+}
+
+/**
+ * Resolve one Shopify line to the stock bucket that actually sold.
+ *
+ * `shopify_variant_id` is immutable; SKUs get renamed. It therefore wins over
+ * any SKU match, including a Shopify SKU that happens to equal a parent SKU.
+ * SKU is only a fallback (variant SKU first, then parent SKU), and a blank SKU
+ * is fine when a variant id resolves — the parent's SKU is returned so the
+ * ledger movement and later cancellation restock still have a usable key.
+ */
+async function resolveOrderStockTarget(
+  client: ShopifyStockClient,
+  line: { sku: string; shopifyVariantId: string | null },
+): Promise<ResolvedOrderStockTarget | null> {
+  const rawSku = String(line.sku ?? '').trim()
+  const shopifyVariantId = String(line.shopifyVariantId ?? '').trim()
+  let variant: { id: string; productId: string; stock: number } | null = null
+
+  if (shopifyVariantId) {
+    const [byId] = await client
+      .select({ id: schema.productVariants.id, productId: schema.productVariants.productId, stock: schema.productVariants.stock })
+      .from(schema.productVariants)
+      .where(eq(schema.productVariants.shopifyVariantId, shopifyVariantId))
+      .limit(1)
+    variant = byId ?? null
+  }
+  if (!variant && rawSku) {
+    const [bySku] = await client
+      .select({ id: schema.productVariants.id, productId: schema.productVariants.productId, stock: schema.productVariants.stock })
+      .from(schema.productVariants)
+      .where(eq(schema.productVariants.sku, rawSku))
+      .limit(1)
+    variant = bySku ?? null
+  }
+
+  if (variant) {
+    const [parent] = await client
+      .select({ id: schema.products.id, sku: schema.products.sku, stock: schema.products.stock })
+      .from(schema.products)
+      .where(eq(schema.products.id, variant.productId))
+      .limit(1)
+    if (!parent?.sku) return null
+    return {
+      sku: parent.sku,
+      productId: parent.id,
+      productStock: Number(parent.stock ?? 0),
+      variantId: variant.id,
+      variantStock: Number(variant.stock ?? 0),
+    }
+  }
+
+  if (!rawSku) return null
+  const [product] = await client
+    .select({ id: schema.products.id, sku: schema.products.sku, stock: schema.products.stock })
+    .from(schema.products)
+    .where(eq(schema.products.sku, rawSku))
+    .limit(1)
+  if (!product?.sku) return null
+  return {
+    sku: product.sku,
+    productId: product.id,
+    productStock: Number(product.stock ?? 0),
+    variantId: null,
+    variantStock: null,
+  }
+}
+
+/** Lock parent-then-variant (the same order as every other stock writer) and refresh balances. */
+async function lockOrderStockTarget(
+  tx: ShopifyStockClient,
+  target: ResolvedOrderStockTarget,
+): Promise<ResolvedOrderStockTarget | null> {
+  const [product] = await tx
+    .select({ sku: schema.products.sku, stock: schema.products.stock })
+    .from(schema.products)
+    .where(eq(schema.products.id, target.productId))
+    .limit(1)
+    .for('update')
+  if (!product?.sku) return null
+  let variantStock: number | null = null
+  if (target.variantId) {
+    const [variant] = await tx
+      .select({ stock: schema.productVariants.stock })
+      .from(schema.productVariants)
+      .where(eq(schema.productVariants.id, target.variantId))
+      .limit(1)
+      .for('update')
+    if (!variant) return null
+    variantStock = Number(variant.stock ?? 0)
+  }
+  return { ...target, sku: product.sku, productStock: Number(product.stock ?? 0), variantStock }
+}
+
+/**
+ * Shared order import.
+ *
+ * Every path — the Shopify webhook, the background order poll and the manual
+ * Sync Orders button — lands here, and any of them can fire while another is
+ * still running. Two concurrent passes both see an order as unknown and race
+ * the insert (the transaction guard stops the double deduction, but the loser
+ * reports a confusing duplicate error). Coalescing makes the second caller
+ * await the in-flight pass and reuse its result: one import at a time, and a
+ * deterministic answer for every caller.
+ */
+let ordersImportInFlight: Promise<ShopifyOrdersImportResult> | null = null
+
+export function isOrderImportInProgress(): boolean {
+  return ordersImportInFlight !== null
 }
 
 export async function importShopifyOrders(options?: { updatedAtMin?: string | null }): Promise<ShopifyOrdersImportResult> {
+  if (ordersImportInFlight) {
+    const shared = await ordersImportInFlight.catch(() => null)
+    if (shared) return { ...shared, coalesced: true }
+  }
+  let run: Promise<ShopifyOrdersImportResult>
+  run = importShopifyOrdersUncoalesced(options).finally(() => {
+    if (ordersImportInFlight === run) ordersImportInFlight = null
+  })
+  ordersImportInFlight = run
+  return run
+}
+
+async function importShopifyOrdersUncoalesced(options?: { updatedAtMin?: string | null }): Promise<ShopifyOrdersImportResult> {
   if (!isConfigured()) {
     return { ok: false, imported: 0, updated: 0, errors: ['Shopify is not configured. Set SHOPIFY_STORE_URL and SHOPIFY_ACCESS_TOKEN in server/.env'], message: 'Shopify is not configured' }
   }
@@ -4524,6 +4778,10 @@ export async function importShopifyOrders(options?: { updatedAtMin?: string | nu
             // insert so the deduction — and every later reversal — lands on the
             // same balance; kept on the row for auditability.
             locationId: li.location_id != null ? String(li.location_id) : null,
+            // Shopify sells VARIANTS: the line's SKU is usually a variant SKU,
+            // so its Shopify variant id is what pins the local variant when a
+            // store renames SKUs.
+            shopifyVariantId: li.variant_id != null ? String(li.variant_id) : null,
           }))
           .filter((li: { title: string }) => li.title) ?? []
       const tags = String(o.tags ?? '').trim() || null
@@ -4624,6 +4882,15 @@ export async function importShopifyOrders(options?: { updatedAtMin?: string | nu
         updated++
       } else {
         try {
+          // Resolve stock buckets BEFORE inserting the order. The stored
+          // lineItems then carry the parent SKU even when Shopify sent a blank
+          // SKU, so a later cancellation restock can find the same bucket.
+          const stockTargets: Array<ResolvedOrderStockTarget | null> = []
+          for (const li of lineItems) {
+            const target = await resolveOrderStockTarget(db!, li)
+            stockTargets.push(target)
+            if (target) li.sku = target.sku
+          }
           // The order's Shopify location, mapped to an ERP stock location by
           // ID (never by name). Unmapped or absent → null, which resolves to
           // the default store — where the old rollup-only deduction landed.
@@ -4641,32 +4908,19 @@ export async function importShopifyOrders(options?: { updatedAtMin?: string | nu
           let deductionLocation: string | null = null
           if (erpLocationId) {
             deductionLocation = erpLocationId
-            for (const li of lineItems) {
-              const sku = String(li.sku ?? '').trim()
+            for (let i = 0; i < lineItems.length; i++) {
+              const li = lineItems[i]!
+              const target = stockTargets[i]
               const qty = Math.floor(Number(li.quantity ?? 0))
-              if (!sku || qty <= 0) continue
-              const [p] = await db!
-                .select({ id: schema.products.id })
-                .from(schema.products)
-                .where(eq(schema.products.sku, sku))
-                .limit(1)
-              // Shopify sells VARIANTS, so the line SKU usually belongs to
-              // product_variants — resolve through it rather than treating a
-              // variant line as "no product" and keeping the mapped location.
-              let productId = p?.id ?? null
-              if (!productId) {
-                const [variant] = await db!
-                  .select({ productId: schema.productVariants.productId })
-                  .from(schema.productVariants)
-                  .where(eq(schema.productVariants.sku, sku))
-                  .limit(1)
-                productId = variant?.productId ?? null
-              }
-              if (!productId) continue
+              if (!target || qty <= 0) continue
               const [lvl] = await db!
                 .select({ locationId: schema.stockLevels.locationId })
                 .from(schema.stockLevels)
-                .where(eq(schema.stockLevels.productId, productId))
+                .where(
+                  target.variantId
+                    ? and(eq(schema.stockLevels.productId, target.productId), eq(schema.stockLevels.variantId, target.variantId))
+                    : eq(schema.stockLevels.productId, target.productId),
+                )
                 .limit(1)
               if (!lvl) {
                 deductionLocation = null
@@ -4690,7 +4944,10 @@ export async function importShopifyOrders(options?: { updatedAtMin?: string | nu
                 payment,
                 fulfillment,
                 invoice: null,
-                status: mapImportedStatus(o),
+                // The same canonical snapshot as `cancelledAt` below: status
+                // and cancellation can never disagree, and only a parsed
+                // Shopify cancellation date cancels a new order.
+                status: importedErpStatus(orderSnapshot),
                 shopifyGid: orderSnapshot.gid,
                 shopifyFinancialStatus: orderSnapshot.financialStatus,
                 shopifyFulfillmentStatus: orderSnapshot.fulfillmentStatus,
@@ -4726,13 +4983,18 @@ export async function importShopifyOrders(options?: { updatedAtMin?: string | nu
             insertedRow = true
 
             const targetLocation = deductionLocation ?? (await resolveMovementLocation(null, tx))
-            for (const li of lineItems) {
-              const sku = String(li.sku ?? '').trim()
+            for (let i = 0; i < lineItems.length; i++) {
+              const li = lineItems[i]!
               const qty = Math.max(0, Math.floor(Number(li.quantity ?? 0)))
-              if (!sku || qty <= 0) continue
-              const [product] = await tx.select({ id: schema.products.id, stock: schema.products.stock }).from(schema.products).where(eq(schema.products.sku, sku)).limit(1).for('update')
-              if (!product) continue
-              const current = Number(product.stock ?? 0)
+              const preResolved = stockTargets[i]
+              if (qty <= 0 || !preResolved) continue
+              // Re-lock under the transaction and refresh balances: another
+              // order may have consumed stock since the pre-insert resolution.
+              const target = await lockOrderStockTarget(tx as ShopifyStockClient, preResolved)
+              if (!target) continue
+              const current = target.variantId
+                ? Number(target.variantStock ?? 0)
+                : Number(target.productStock ?? 0)
               if (current - qty < 0) continue
               // Through the ledger now: the movement posts at the order's
               // chosen location and recomputes the rollup from the levels —
@@ -4741,7 +5003,8 @@ export async function importShopifyOrders(options?: { updatedAtMin?: string | nu
               // guard above keeps it exactly-once for concurrent syncs and
               // webhook retries.
               await applyStockMovement({
-                sku,
+                sku: target.sku,
+                variantId: target.variantId,
                 qty: -qty,
                 type: 'sale_out',
                 refType: 'shopify_order',
@@ -4880,7 +5143,9 @@ export async function importShopifyOrders(options?: { updatedAtMin?: string | nu
       // left alone (zero-amount invoices are repaired after the loop), and the
       // import already moved stock on insert, so the invoice must not move it
       // again.
-      if (!linkedFromGid && mapImportedStatus(o) !== 'cancelled' && payment !== 'refunded' && value > 0) {
+      // Same canonical cancellation check as the row status: only a parsed
+      // Shopify cancellation timestamp skips invoicing.
+      if (!linkedFromGid && !orderSnapshot.cancelledAt && payment !== 'refunded' && value > 0) {
         try {
           const [orderRow] = await db
             .select()
@@ -4955,7 +5220,7 @@ export async function importShopifyOrders(options?: { updatedAtMin?: string | nu
           direction: 'out',
           action: 'Invoice Amount Repaired',
           status: 'success',
-          error: `${repair.repaired} zero-value Shopify invoice(s) repaired from their order totals`,
+          error: `${repair.repaired} Shopify invoice(s) reconciled to their order totals`,
         })
       }
       invoiceFailures.push(...repair.failed)

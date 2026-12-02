@@ -88,6 +88,10 @@ test(
       category: 'test',
       netWeight: 10,
       makingCharge: 5,
+      // The order dispatches ONE unit, so the fixture must actually hold it:
+      // since the inventory guard landed, an invoice can no longer be raised
+      // for stock the store never had (that used to leave products.stock at −1).
+      stock: 1,
     })
 
     const orderId = `${marker}-order`
@@ -232,6 +236,99 @@ test(
       const invoicesFinal = await db!.select().from(schema.salesInvoices).where(eqInvoiceOrder(orderId))
       assert.equal(invoicesFinal.length, 1)
 
+      // ── Concurrent first dispatch: one shipment, not a race-created pair ──
+      const concurrentId = `${marker}-concurrent`
+      await db!.insert(schema.salesOrders).values({
+        id: concurrentId,
+        shopifyId: `#${marker}-concurrent`,
+        internalId: `SO-${marker}-concurrent`,
+        customer: 'Concurrent Buyer',
+        value: 100,
+        payment: 'paid',
+        fulfillment: 'unfulfilled',
+        invoice: null,
+        status: 'imported',
+        date: new Date().toISOString(),
+        items: 0,
+        tags: 'manual-order',
+        currency: 'INR',
+        discount: 0,
+        lineItems: [],
+      })
+      const [raceA, raceB] = await Promise.all([
+        dispatchOrder(concurrentId, { courier: 'RaceA', trackingNumber: 'RACE-A' }, actor),
+        dispatchOrder(concurrentId, { courier: 'RaceB', trackingNumber: 'RACE-B' }, actor),
+      ])
+      assert.deepEqual(
+        [raceA.created, raceB.created].sort(),
+        [false, true],
+        'exactly one concurrent caller creates the shipment; the other updates it',
+      )
+      assert.equal(raceA.shipmentId, raceB.shipmentId, 'both callers return the SAME shipment id')
+      const racedRows = await db!.select().from(schema.shipments).where(eqShipmentOrder(concurrentId))
+      assert.equal(racedRows.length, 1, 'two simultaneous dispatches still produce one shipment row')
+
+      // ── Concurrent delivery: only the real transition writes an event ────
+      const deliveryId = `${marker}-delivery`
+      await db!.insert(schema.salesOrders).values({
+        id: deliveryId,
+        shopifyId: `#${marker}-delivery`,
+        internalId: `SO-${marker}-delivery`,
+        customer: 'Delivery Buyer',
+        value: 100,
+        payment: 'paid',
+        fulfillment: 'unfulfilled',
+        invoice: null,
+        status: 'imported',
+        date: new Date().toISOString(),
+        items: 0,
+        tags: 'manual-order',
+        currency: 'INR',
+        discount: 0,
+        lineItems: [],
+      })
+      await dispatchOrder(deliveryId, { courier: 'Delivery' }, actor)
+      const [deliveryShip] = await db!.select().from(schema.shipments).where(eqShipmentOrder(deliveryId))
+      const [confirmA, confirmB] = await Promise.all([
+        confirmShipmentDelivered(deliveryShip.id, actor),
+        confirmShipmentDelivered(deliveryShip.id, actor),
+      ])
+      assert.deepEqual(
+        [confirmA.alreadyDelivered, confirmB.alreadyDelivered].sort(),
+        [false, true],
+        'exactly one concurrent confirmation wins the delivered transition',
+      )
+      const deliveryEvents = await db!.select().from(schema.orderEvents).where(eqEvent(deliveryId))
+      assert.equal(deliveryEvents.filter((e) => e.event === 'Delivered').length, 1, 'no duplicate Delivered event under concurrency')
+      const [deliveredShip] = await db!.select().from(schema.shipments).where(eqShipmentOrder(deliveryId))
+      assert.ok(deliveredShip.deliveredAt, 'the winner persists the delivery timestamp')
+
+      // ── DB backstop: a raw second row for one order cannot be inserted ────
+      const rawId = `${marker}-raw`
+      await db!.insert(schema.shipments).values({
+        id: `${marker}-raw-1`,
+        orderId: rawId,
+        status: 'dispatched',
+        dispatchedAt: new Date().toISOString(),
+      })
+      await assert.rejects(
+        () => db!.insert(schema.shipments).values({
+          id: `${marker}-raw-2`,
+          orderId: rawId,
+          status: 'dispatched',
+          dispatchedAt: new Date().toISOString(),
+        }),
+        (err: unknown) => {
+          const message = err instanceof Error
+            ? `${err.message} ${err.cause instanceof Error ? err.cause.message : String(err.cause ?? '')}`
+            : String(err)
+          return /duplicate key|unique/i.test(message)
+        },
+        'the unique index is the final backstop even outside dispatchOrder',
+      )
+      const rawRows = await db!.select().from(schema.shipments).where(eqShipmentOrder(rawId))
+      assert.equal(rawRows.length, 1)
+
       // Clean the tables this test wrote (leave the tables themselves).
       await db!.delete(schema.salesInvoiceItems).where(inItems(invoicesFinal[0].id))
       await db!.delete(schema.salesInvoices).where(eqInvoiceOrder(orderId))
@@ -240,6 +337,20 @@ test(
       await db!.delete(schema.shipments).where(eqShipmentOrder(orderId))
       await db!.delete(schema.salesOrders).where(eqOrder(orderId))
       await db!.delete(schema.salesOrders).where(eqOrder(cancelledId))
+      for (const extraId of [concurrentId, deliveryId]) {
+        const extraShopifyId = `#${extraId}`
+        const [extraInvoice] = await db!.select({ id: schema.salesInvoices.id })
+          .from(schema.salesInvoices)
+          .where(eq(schema.salesInvoices.shopifyOrder, extraShopifyId))
+        if (extraInvoice) {
+          await db!.delete(schema.salesInvoiceItems).where(inItems(extraInvoice.id))
+          await db!.delete(schema.salesInvoices).where(eq(schema.salesInvoices.id, extraInvoice.id))
+        }
+        await db!.delete(schema.orderEvents).where(eqEvent(extraId))
+        await db!.delete(schema.shipments).where(eqShipmentOrder(extraId))
+        await db!.delete(schema.salesOrders).where(eqOrder(extraId))
+      }
+      await db!.delete(schema.shipments).where(eqShipmentOrder(rawId))
       await db!.delete(schema.products).where(eqProduct(productId))
     } finally {
       // Silver rate rows only exist in the scratch DB: leave them.

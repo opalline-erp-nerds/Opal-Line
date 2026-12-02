@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   ZPL_DOTS_PER_MM,
+  type ZplOptions,
   zplDimensionError,
   zplEscape,
   zplLabel,
@@ -164,6 +165,34 @@ test('all six reference template keys keep their brand and code layout in ZPL', 
   }
 })
 
+test('all six post-compact presets keep the reference-style layout in ZPL', () => {
+  const presets = [
+    { key: 'label-50x22', width: 50, height: 22 },
+    { key: 'avery-5160', width: 63.5, height: 25.4 },
+    { key: 'avery-8160', width: 38.1, height: 21.2 },
+    { key: 'dymo-30256', width: 51, height: 25 },
+    { key: 'zlabel-50x30', width: 50, height: 30 },
+    { key: 'zlabel-40x25', width: 40, height: 25 },
+  ]
+  for (const preset of presets) {
+    const zpl = zplLabel(product, zplOptionsForPreset(preset.key))
+    assert.ok(zpl, preset.key)
+    assert.ok(zpl!.includes(`^PW${Math.round(preset.width * ZPL_DOTS_PER_MM)}`), `${preset.key} width`)
+    assert.ok(zpl!.includes(`^LL${Math.round(preset.height * ZPL_DOTS_PER_MM)}`), `${preset.key} length`)
+    for (const text of [
+      '^FDOPAL LINE^FS',
+      '^FDDIAMOND RING^FS',
+      '^FDRate: 1234.50/-^FS',
+      '^FDCode: OL-RNG-001^FS',
+      '^FDWt: 3.2g^FS',
+      '^FDLA,OL-RNG-001^FS',
+    ]) {
+      assert.ok(zpl!.includes(text), `${preset.key} emits ${text}`)
+    }
+    assert.ok(!zpl!.includes('^BC'), `${preset.key} has no linear barcode`)
+  }
+})
+
 test('missing optional fields never produce an empty ZPL field', () => {
   const zpl = zplLabel({ name: '', sku: '', price: 0 }, { width: 50, height: 25, brand: '' })
   assert.ok(zpl)
@@ -171,4 +200,130 @@ test('missing optional fields never produce an empty ZPL field', () => {
   // name still falls back to a placeholder.
   assert.ok(!zpl!.includes('^FD^FS'))
   assert.ok(zpl!.includes('^FDPRODUCT^FS'))
+})
+
+// 17. Printed-field visibility toggles ---------------------------------------
+
+const visibilityProduct = {
+  name: 'Diamond Ring',
+  sku: 'OL-RNG-001',
+  price: 1234.5,
+  category: 'Rings',
+}
+
+test('preset defaults keep name, SKU and category visible for older callers', () => {
+  const defaults = zplOptionsForPreset('label-50x25')
+  assert.equal(defaults.showName, true)
+  assert.equal(defaults.showSku, true)
+  assert.equal(defaults.showCategory, true)
+
+  const hidden = zplOptionsForPreset('label-50x25', {
+    showName: false,
+    showSku: false,
+    showCategory: false,
+  })
+  assert.equal(hidden.showName, false)
+  assert.equal(hidden.showSku, false)
+  assert.equal(hidden.showCategory, false)
+})
+
+test('design ZPL hides name, SKU text and category without moving the surviving fields', () => {
+  const base = zplLabel(
+    visibilityProduct,
+    zplOptionsForPreset('label-50x25', { showWeight: false }),
+  )
+  assert.ok(base)
+  for (const text of ['^FDDIAMOND RING^FS', '^FDCode: OL-RNG-001^FS', '^FDRings^FS']) {
+    assert.ok(base!.includes(text), `visible by default: ${text}`)
+  }
+
+  const hidden = zplLabel(
+    visibilityProduct,
+    zplOptionsForPreset('label-50x25', {
+      showName: false,
+      showSku: false,
+      showCategory: false,
+      showWeight: false,
+    }),
+  )
+  assert.ok(hidden)
+  for (const text of ['^FDDIAMOND RING^FS', '^FDCode: OL-RNG-001^FS', '^FDRings^FS']) {
+    assert.ok(!hidden!.includes(text), `hidden when toggled off: ${text}`)
+  }
+  // The QR must still carry the SKU, and the remaining text/reference blocks
+  // must keep their exact saved coordinates — only field text was suppressed.
+  assert.ok(hidden!.includes('^FH\\^FDLA,OL-RNG-001^FS'))
+  for (const line of base!.split('\n')) {
+    if (!line.startsWith('^FT') || line.includes('^BQN')) continue
+    if (line.includes('DIAMOND RING') || line.includes('Code:') || line.includes('Rings')) continue
+    assert.ok(hidden!.includes(line), `surviving field keeps its geometry: ${line}`)
+  }
+  assert.ok(hidden!.includes('^PW400'))
+  assert.ok(hidden!.includes('^LL200'))
+  assert.ok(hidden!.includes('^PQ1,0,1,Y'))
+})
+
+test('each design visibility flag hides only its own field', () => {
+  const cases: Array<{ flag: keyof Pick<ZplOptions, 'showName' | 'showSku' | 'showCategory'>; off: Partial<ZplOptions>; hidden: string; kept: string[] }> = [
+    { flag: 'showName', off: { showName: false }, hidden: '^FDDIAMOND RING^FS', kept: ['^FDCode: OL-RNG-001^FS', '^FDRings^FS'] },
+    { flag: 'showSku', off: { showSku: false }, hidden: '^FDCode: OL-RNG-001^FS', kept: ['^FDDIAMOND RING^FS', '^FDRings^FS'] },
+    { flag: 'showCategory', off: { showCategory: false }, hidden: '^FDRings^FS', kept: ['^FDDIAMOND RING^FS', '^FDCode: OL-RNG-001^FS'] },
+  ]
+  for (const { flag, off, hidden, kept } of cases) {
+    const zpl = zplLabel(
+      visibilityProduct,
+      zplOptionsForPreset('label-50x25', { ...off, showWeight: false }),
+    )
+    assert.ok(zpl)
+    assert.ok(!zpl!.includes(hidden), `${flag}=false hides ${hidden}`)
+    for (const text of kept) assert.ok(zpl!.includes(text), `${flag}=false keeps ${text}`)
+    assert.ok(zpl!.includes('^FH\\^FDLA,OL-RNG-001^FS'), `${flag}=false keeps QR payload`)
+  }
+})
+
+test('fallback ZPL hides name, SKU text and category without moving the QR', () => {
+  const baseOptions = { width: 45, height: 18, brand: 'Opal Line', showWeight: false }
+  const base = zplLabel(visibilityProduct, baseOptions)
+  assert.ok(base)
+  for (const text of ['^FDDiamond Ring^FS', '^FDCode: OL-RNG-001^FS', '^FDRings^FS']) {
+    assert.ok(base!.includes(text), `visible by default: ${text}`)
+  }
+
+  const hidden = zplLabel(visibilityProduct, {
+    ...baseOptions,
+    showName: false,
+    showSku: false,
+    showCategory: false,
+  })
+  assert.ok(hidden)
+  for (const text of ['^FDDiamond Ring^FS', '^FDCode: OL-RNG-001^FS', '^FDRings^FS']) {
+    assert.ok(!hidden!.includes(text), `hidden when toggled off: ${text}`)
+  }
+  // The y cursor still advances for hidden fields, so later lines (and the
+  // independently anchored QR) stay exactly where they were in the baseline.
+  for (const line of base!.split('\n')) {
+    if (!line.startsWith('^FT') || line.includes('^BQN')) continue
+    if (line.includes('Diamond Ring') || line.includes('Code:') || line.includes('Rings')) continue
+    assert.ok(hidden!.includes(line), `surviving field keeps its geometry: ${line}`)
+  }
+  assert.ok(hidden!.includes('^FT225,135^BQN,2,4'))
+  assert.ok(hidden!.includes('^FH\\^FDLA,OL-RNG-001^FS'))
+  assert.ok(hidden!.includes('^PW360'))
+  assert.ok(hidden!.includes('^LL144'))
+})
+
+test('each fallback visibility flag hides only its own field', () => {
+  const baseOptions = { width: 45, height: 18, brand: 'Opal Line', showWeight: false }
+  const cases: Array<{ flag: keyof Pick<ZplOptions, 'showName' | 'showSku' | 'showCategory'>; off: Partial<ZplOptions>; hidden: string; kept: string[] }> = [
+    { flag: 'showName', off: { showName: false }, hidden: '^FDDiamond Ring^FS', kept: ['^FDCode: OL-RNG-001^FS', '^FDRings^FS'] },
+    { flag: 'showSku', off: { showSku: false }, hidden: '^FDCode: OL-RNG-001^FS', kept: ['^FDDiamond Ring^FS', '^FDRings^FS'] },
+    { flag: 'showCategory', off: { showCategory: false }, hidden: '^FDRings^FS', kept: ['^FDDiamond Ring^FS', '^FDCode: OL-RNG-001^FS'] },
+  ]
+  for (const { flag, off, hidden, kept } of cases) {
+    const zpl = zplLabel(visibilityProduct, { ...baseOptions, ...off })
+    assert.ok(zpl)
+    assert.ok(!zpl!.includes(hidden), `${flag}=false hides ${hidden}`)
+    for (const text of kept) assert.ok(zpl!.includes(text), `${flag}=false keeps ${text}`)
+    assert.ok(zpl!.includes('^FH\\^FDLA,OL-RNG-001^FS'), `${flag}=false keeps QR payload`)
+  }
 })

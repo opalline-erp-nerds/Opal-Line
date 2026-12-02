@@ -50,24 +50,28 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { dbApi, shopifyApi, printTemplatesApi, formatApiError } from '@/lib/api'
 import { computeLineStockErrors, stockErrorsFromApiError } from '@/lib/orderStock'
+import { useOrderAutoRefresh } from '@/hooks/use-order-auto-refresh'
+import { newOrdersMessage } from '@/lib/orderAutoRefresh'
+import { productVariants, variantOptions } from '@/lib/productVariants'
 import {
-  findVariantById,
-  matchProductByCode,
-  productVariants,
-  variantFinalPrice,
-  variantLabel,
-  variantOptions,
-} from '@/lib/productVariants'
+  flattenSellableItems,
+  parseSellableValue,
+  resolveSellableByCode,
+  sellableItemOptions,
+  sellableItemPrice,
+  sellableItemValue,
+  type SellableItem,
+} from '@/lib/sellableItems'
 import { printDocument, printDocuments, mergePrintConfig, DEFAULT_PRINT_CONFIG, type PrintDoc, type PrintDesignerConfig } from '@/lib/printTemplate'
 import { exportTable } from '@/lib/export'
 import type { Customer, Customer360, InventoryLocation, OrderEvent, OrderFullDetail, OrderStatus, Product, ProductVariant, SalesOrder } from '@/types'
 import { cn } from '@/lib/utils'
 import { formatCurrency, formatDate, formatDateTime, todayIST } from '@/lib/format'
-import { perUnitLinePrice, orderLinesTotal } from '@/lib/orderPricing'
+import { perUnitLinePrice, orderLinesTotal, orderLinePriceBreakdown } from '@/lib/orderPricing'
 
-const statusMeta: Record<OrderStatus, { label: string; variant: 'success' | 'warning' | 'danger' | 'muted' | 'info' | 'purple' }> = {
+const statusMeta: Record<OrderStatus, { label: string; variant: 'success' | 'warning' | 'danger' | 'muted' | 'info' | 'brand' }> = {
   imported: { label: 'Imported', variant: 'info' },
-  confirmed: { label: 'Confirmed', variant: 'purple' },
+  confirmed: { label: 'Confirmed', variant: 'brand' },
   processing: { label: 'Processing', variant: 'warning' },
   fulfilled: { label: 'Fulfilled', variant: 'success' },
   cancelled: { label: 'Cancelled', variant: 'muted' },
@@ -75,12 +79,14 @@ const statusMeta: Record<OrderStatus, { label: string; variant: 'success' | 'war
   refunded: { label: 'Refunded', variant: 'muted' },
 }
 
-const paymentMeta: Record<string, { label: string; variant: 'success' | 'warning' | 'muted' | 'info' }> = {
+const paymentMeta: Record<string, { label: string; variant: 'success' | 'warning' | 'muted' | 'info' | 'danger' }> = {
   paid: { label: 'Paid', variant: 'success' },
   pending: { label: 'Pending', variant: 'warning' },
   cod: { label: 'COD', variant: 'warning' },
   bank: { label: 'Bank Transfer', variant: 'info' },
   refunded: { label: 'Refunded', variant: 'muted' },
+  failed: { label: 'Failed', variant: 'danger' },
+  partial: { label: 'Partial', variant: 'warning' },
   Online: { label: 'Paid', variant: 'success' },
   online: { label: 'Paid', variant: 'success' },
   partially_paid: { label: 'Partial', variant: 'warning' },
@@ -111,6 +117,8 @@ interface OrderLineItem {
   productId: string
   /** Selected variant, when the product has variants. */
   variantId?: string | null
+  /** Variant "Add to price (₹)" snapshot — part of the line's unit price. */
+  priceAdjustment?: number | null
   title: string
   sku: string
   qty: number
@@ -125,6 +133,12 @@ interface OrderLineItem {
    * field keeps the typed value until one of them changes next.
    */
   totalWeight?: number | null
+  /**
+   * Fixed ₹/pc when the picked row is a Piece Rate product, else null. A line
+   * carrying it prices from that figure alone — weight and making never
+   * re-derive its unit price (see lineUnitPrice).
+   */
+  pieceRate?: number | null
 }
 
 interface CreateResult {
@@ -176,6 +190,9 @@ let lineSeq = 0
 function emptyLine(): OrderLineItem {
   return { key: `li-${++lineSeq}`, productId: '', title: '', sku: '', qty: 1, price: 0 }
 }
+
+/** Sentinel: the "New product…" row that opens the product dialog in place. */
+const NEW_PRODUCT = '__new_product__'
 
 /** Grams round to 3 dp — silver jewellery is billed to milligram precision. */
 const roundWeight = (g: number) => Math.round(g * 1000) / 1000
@@ -342,6 +359,22 @@ export default function SalesOrdersPage() {
     dbApi.getSalesOrders().then(setOrders).catch(() => {})
   }, [])
 
+  // Shopify orders also arrive from the server's background poll (webhooks
+  // cannot reach the desktop app), so the list refreshes itself. Search,
+  // filters, sort and pagination are untouched, and every dialog suspends the
+  // refresh so an order being typed or viewed is never reset underneath.
+  const autoRefreshPaused =
+    dialogOpen || custEditOpen || viewOrder !== null || viewDialogOpen || newProductLineKey !== null
+  useOrderAutoRefresh({
+    paused: autoRefreshPaused,
+    fetchOrders: useCallback(() => dbApi.getSalesOrders(), []),
+    onOrders: setOrders,
+    onNewShopifyOrders: (fresh) => {
+      const message = newOrdersMessage(fresh.length)
+      if (message) toast.info(message)
+    },
+  })
+
   const bulkInvoice = async () => {
     if (selectedOrders.length === 0) return
     if (!(await confirmDialog({ title: `Create invoices for ${selectedOrders.length} order(s)? Orders already invoiced are skipped.` }))) return
@@ -391,12 +424,19 @@ export default function SalesOrdersPage() {
     printTemplatesApi.getDefault('pick-list').then((r) => setPickConfig(mergePrintConfig(r.config))).catch(() => {})
   }, [])
 
+  
   const buildOrderPrintDoc = (o: SalesOrder): PrintDoc => {
     const items = o.lineItems ?? []
-    const subtotal = items.reduce((a, li) => a + (li.price ?? 0) * (li.quantity ?? 0), 0) || o.value
+    const subtotal =
+      items.reduce(
+        (a, li) => a + (li.price ?? 0) * (li.quantity ?? 0),
+        0,
+      ) || o.value
+
     const billing = (o.billingAddress ?? {}) as Record<string, string>
     const shipping = (o.shippingAddress ?? {}) as Record<string, string>
     const addr = shipping.address1 || billing.address1 || ''
+
     return {
       number: o.shopifyId,
       shopifyOrder: o.shopifyId,
@@ -415,21 +455,47 @@ export default function SalesOrdersPage() {
       paymentMethod: o.payment,
       paymentStatus: o.fulfillment,
       date: o.date,
-      items: items.map((li) => ({
-        product: li.title,
-        sku: li.sku ?? '',
-        hsn: '',
-        qty: li.quantity,
-        weight: 0,
-        silverRate: li.price,
-        makingCharge: 0,
-        tax: 0,
-        amount: (li.price ?? 0) * (li.quantity ?? 0),
-        // Product photo for fulfilment docs (packing slip / pick list).
-        image: products.find((p) => p.sku === (li.sku ?? ''))?.image ?? undefined,
-      })),
+      items: items.map((li) => {
+        const sku = (li.sku ?? '').trim().toLowerCase()
+
+        const productById = products.find(
+          (p) => li.productId && p.id === li.productId,
+        )
+
+        const productBySku = products.find(
+          (p) =>
+            sku &&
+            (
+              p.sku.trim().toLowerCase() === sku ||
+              (p.variants ?? []).some(
+                (variant) => variant.sku.trim().toLowerCase() === sku,
+              )
+            ),
+        )
+
+        const image =
+          productById?.image ||
+          productById?.images?.find(Boolean) ||
+          productBySku?.image ||
+          productBySku?.images?.find(Boolean) ||
+          undefined
+
+        return {
+          product: li.title,
+          sku: li.sku ?? '',
+          hsn: '',
+          qty: li.quantity,
+          weight: 0,
+          silverRate: li.price,
+          makingCharge: 0,
+          tax: 0,
+          amount: (li.price ?? 0) * (li.quantity ?? 0),
+          image,
+        }
+      }),
     }
   }
+
 
   const printOrder = (o: SalesOrder) => {
     printDocument(buildOrderPrintDoc(o), mergePrintConfig(printConfig), {
@@ -484,6 +550,43 @@ export default function SalesOrdersPage() {
       setOrders((prev) => prev.map((x) => (x.id === o.id ? { ...x, status: 'cancelled' } : x)))
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Could not cancel order')
+    }
+  }, [])
+
+  const fulfillOrder = useCallback(async (o: SalesOrder) => {
+    if (!(await confirmDialog({ title: `Fulfill order ${o.shopifyId}?` }))) return
+    setInvoiceSavingId(o.id)
+    try {
+      const gid = (o as { shopifyGid?: string | null }).shopifyGid
+      const linkedToShopify = Boolean(gid) || (o.shopifyId ?? '').startsWith('#')
+      if (!linkedToShopify) {
+        // A manual ERP order has no Shopify fulfilment to create; record the
+        // local pipeline stage instead of inventing a shipment.
+        await dbApi.update('sales-orders', o.id, { fulfillment: 'fulfilled', status: 'fulfilled' })
+        setOrders((prev) => prev.map((x) => (x.id === o.id ? { ...x, fulfillment: 'fulfilled', status: 'fulfilled' } : x)))
+        toast.success('Order marked fulfilled')
+        return
+      }
+      const read = await dbApi.getOrderShopifyState(o.id)
+      if (!read.ok || !read.state) throw new Error(read.error ?? 'Could not read this order from Shopify')
+      if ((read.state as { fulfillmentDataAvailable?: boolean }).fulfillmentDataAvailable === false) {
+        throw new Error('Shopify has not granted fulfillmentOrders access. Add read_fulfillments and write_fulfillments to the Shopify app.')
+      }
+      const items = (read.state.lines ?? [])
+        .filter((line) => Number(line.remaining) > 0)
+        .map((line) => ({ sku: line.sku, quantity: Math.floor(Number(line.remaining)) }))
+      if (items.length === 0) {
+        toast.info('Nothing left to fulfill on this order')
+        return
+      }
+      const result = await dbApi.fulfillOrder(o.id, { items })
+      if (!result.ok) throw new Error(result.error ?? 'Shopify fulfillment failed')
+      toast.success(result.message ?? 'Fulfillment created in Shopify')
+      setOrders(await dbApi.getSalesOrders())
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not fulfill order')
+    } finally {
+      setInvoiceSavingId(null)
     }
   }, [])
 
@@ -630,6 +733,7 @@ export default function SalesOrdersPage() {
           sku,
           qty: li.quantity,
           price: li.price,
+          priceAdjustment: li.priceAdjustment ?? undefined,
           netWeight: weightPerPiece ?? undefined,
           makingCharge: makingCharge ?? undefined,
           totalWeight: positiveOrNull(li.weight) ?? derivedTotalWeight(li.quantity, weightPerPiece),
@@ -873,6 +977,12 @@ export default function SalesOrdersPage() {
                   <RefreshCw className={`h-3.5 w-3.5 ${invoiceSavingId === row.original.id ? 'animate-spin' : ''}`} /> Refresh from Shopify
                 </DropdownMenuItem>
               )}
+              <DropdownMenuItem
+                disabled={invoiceSavingId === row.original.id || row.original.status === 'cancelled' || row.original.fulfillment === 'fulfilled'}
+                onClick={() => fulfillOrder(row.original)}
+              >
+                <Package className="h-3.5 w-3.5" /> Fulfill Order
+              </DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem className="text-red-600 dark:text-red-400 focus:text-red-600 dark:text-red-400" onClick={() => cancelOrder(row.original)}>Cancel Order</DropdownMenuItem>
             </DropdownMenuContent>
@@ -882,7 +992,7 @@ export default function SalesOrdersPage() {
         ),
       },
     ],
-    [navigate, cancelOrder, createInvoiceFor, viewOnShopify, refreshFromShopify, invoiceSavingId, startEdit, duplicateOrder],
+    [navigate, cancelOrder, fulfillOrder, createInvoiceFor, viewOnShopify, refreshFromShopify, invoiceSavingId, startEdit, duplicateOrder],
   )
 
   const snapshotForm = () =>
@@ -951,6 +1061,14 @@ export default function SalesOrdersPage() {
     [lineItems],
   )
 
+  /**
+   * Every row the Product dropdown can sell: one per VARIANT when the product
+   * has them (so a held code like `OL-GIF-001-RED` is its own selectable,
+   * searchable line), one per product when it does not — the same flattened
+   * helper the invoice and booking pickers use.
+   */
+  const sellables = useMemo(() => flattenSellableItems(products), [products])
+
   // Live stock check per line: mirrors the order endpoints' per-line
   // validation against the catalog already loaded, so an over-quantity shows
   // under its own Qty field the moment it is typed. Variant lines carry the
@@ -961,14 +1079,36 @@ export default function SalesOrdersPage() {
     for (const p of products) for (const v of productVariants(p)) m.set(v.id, v)
     return m
   }, [products])
-  const variantCountByProductId = useMemo(() => {
-    const m = new Map<string, number>()
-    for (const p of products) {
-      const n = productVariants(p).length
-      if (n > 0) m.set(p.id, n)
+  /**
+   * What the Product dropdown offers: every flattened row (variants included),
+   * plus a row for any line whose exact product/variant pair is no longer an
+   * option of its own — so opening the form for an untouched edit never
+   * blanks the picker — plus the manual "New product…" escape hatch.
+   */
+  const productOptions = useMemo(() => {
+    const options = sellableItemOptions(sellables)
+    for (const li of lineItems) {
+      if (!li.productId) continue
+      const value = sellableItemValue({ productId: li.productId, variantId: li.variantId ?? null })
+      if (options.some((o) => o.value === value)) continue
+      const p = products.find((x) => x.id === li.productId)
+      if (p) {
+        options.push({
+          value,
+          label: p.name,
+          subtitle: p.sku || undefined,
+          keywords: [p.sku, p.name].filter(Boolean).join(' '),
+        })
+      }
     }
-    return m
-  }, [products])
+    options.push({
+      value: NEW_PRODUCT,
+      label: 'New product…',
+      subtitle: 'Add it without leaving this order',
+      keywords: '',
+    })
+    return options
+  }, [sellables, lineItems, products])
   const stockCheckLines = useMemo(
     () =>
       lineItems.map((li) => ({
@@ -994,116 +1134,89 @@ export default function SalesOrdersPage() {
     })
   }
 
-  const selectProduct = (key: string, productId: string) => {
-    const p = products.find((x) => x.id === productId)
-    if (!p) return
+  /** Write one flattened row onto a line: identity, price and pricing mode. */
+  const applySellable = (key: string, item: SellableItem) => {
     clearServerStockError(key)
-    // Multi-variant products open on their first variant so the line is
-    // immediately billable; the Variant dropdown swaps it. Flat products keep
-    // the plain product values, exactly as before.
-    const first = productVariants(p)[0] ?? null
-    const price = perUnitLinePrice({
-      silverRate,
-      netWeight: p.netWeight,
-      makingCharge: p.makingCharge,
-      // A real variant row carries the ADDITIONAL amount — bill base + add-on,
-      // exactly what Shopify is told. A Default-Title mirror prices from base.
-      fallback: first
-        ? variantFinalPrice(p.sellingPrice, first.sellingPrice, first.name)
-        : p.sellingPrice,
-    })
+    const pieceRate = item.pricingType === 'piece_rate' ? item.fixedPieceRate : null
+    const price = sellableItemPrice(item, { silverRate })
     setLineItems((prev) =>
-      prev.map((li) => {
-        if (li.key !== key) return li
-        return {
-          ...li,
-          productId,
-          variantId: first?.id ?? null,
-          title: first && p ? `${p.name} — ${variantLabel(first)}` : (p?.name ?? li.title),
-          sku: first ? first.sku : (p?.sku ?? li.sku),
-          price: price ?? li.price,
-          netWeight: p.netWeight,
-          makingCharge: p.makingCharge,
-          // Picking a product re-applies Total = qty × weight per piece.
-          totalWeight: derivedTotalWeight(li.qty, p.netWeight),
-        }
-      }),
-    )
-  }
-
-  // Swap the variant on a line of a multi-variant product: its SKU, price and
-  // (via variantById) stock all follow the selection.
-  const selectVariant = (key: string, variantId: string) => {
-    const li = lineItems.find((x) => x.key === key)
-    const p = products.find((x) => x.id === (li?.productId ?? ''))
-    const v = findVariantById(p ?? null, variantId)
-    if (!p || !v) return
-    clearServerStockError(key)
-    setLineItems((prev) =>
-      prev.map((row) =>
-        row.key === key
+      prev.map((li) =>
+        li.key === key
           ? {
-              ...row,
-              variantId: v.id,
-              title: `${p.name} — ${variantLabel(v)}`,
-              sku: v.sku,
-              price: perUnitLinePrice({
-                silverRate,
-                netWeight: p.netWeight,
-                makingCharge: p.makingCharge,
-                fallback:
-                  v.sellingPrice == null
-                    ? row.price
-                    : variantFinalPrice(p.sellingPrice, v.sellingPrice, v.name),
-              }) ?? row.price,
-              netWeight: p.netWeight,
-              makingCharge: p.makingCharge,
-              // Same rule as product selection: the total follows the new line weight.
-              totalWeight: derivedTotalWeight(row.qty, p.netWeight),
+              ...li,
+              productId: item.productId,
+              variantId: item.variantId,
+              priceAdjustment: item.priceAdjustment,
+              title: item.variantName ? `${item.productName} — ${item.variantName}` : item.productName,
+              sku: item.sku,
+              price: price ?? li.price,
+              netWeight: item.netWeight ?? undefined,
+              makingCharge: item.makingCharge ?? undefined,
+              // Picking a product re-applies Total = qty × weight per piece.
+              totalWeight: derivedTotalWeight(li.qty, item.netWeight),
+              // A Piece Rate row keeps its fixed ₹/pc as the line's price and
+              // records it so later qty/weight edits can never re-derive a
+              // silver-weight figure from it.
+              pieceRate,
             }
-          : row,
+          : li,
       ),
     )
   }
 
+  /**
+   * Picking a row from the Product dropdown. A variant IS a row — searchable
+   * by its own SKU, its own name or its parent's name — while a flat product
+   * is its own row with `variantId: null`.
+   */
+  const selectProduct = (key: string, value: string) => {
+    const { productId, variantId } = parseSellableValue(value)
+    const item =
+      sellables.find((s) => s.productId === productId && (s.variantId ?? null) === variantId) ??
+      sellables.find((s) => s.productId === productId && s.variantId === null)
+    if (!item) return
+    applySellable(key, item)
+  }
+
+  // Swap the variant on a line of a multi-variant product: its SKU, price,
+  // pricing mode and (via variantById) stock all follow the selection.
+  const selectVariant = (key: string, variantId: string) => {
+    const li = lineItems.find((x) => x.key === key)
+    if (!li?.productId) return
+    const item = sellables.find((s) => s.productId === li.productId && s.variantId === variantId)
+    if (!item) return
+    applySellable(key, item)
+  }
+
   // Label scan: scanners type the code and press Enter instantly, so a plain
   // input with an Enter handler works. A label's QR encodes ONLY the SKU, so
-  // resolution is product SKU → variant SKU (exact, case-insensitive).
-  // Re-scanning the same product/variant pair bumps its quantity.
+  // resolution is an exact, case-insensitive match on the variant SKU, the
+  // variant name or the product name — `OL-GIF-001-RED` lands on
+  // `silver toy — red`. Re-scanning the same row bumps its quantity.
   const handleScan = () => {
     const code = scanInput.trim()
-    const match = matchProductByCode(products, code)
     setScanInput('')
-    if (!match) {
+    const item = resolveSellableByCode(sellables, code)
+    if (!item) {
       setScanFeedback({ ok: false, text: `No product matches "${code}"` })
       return
     }
-    const { product: p, variant } = match
-    const title = variant ? `${p.name} — ${variantLabel(variant)}` : p.name
-    const sku = variant ? variant.sku : p.sku
-    const price = perUnitLinePrice({
-      silverRate,
-      netWeight: p.netWeight,
-      makingCharge: p.makingCharge,
-      fallback: variant
-        ? variantFinalPrice(p.sellingPrice, variant.sellingPrice, variant.name)
-        : p.sellingPrice,
-    }) ?? 0
+    const title = item.variantName ? `${item.productName} — ${item.variantName}` : item.productName
+    const price = sellableItemPrice(item, { silverRate }) ?? 0
+    const pieceRate = item.pricingType === 'piece_rate' ? item.fixedPieceRate : null
     setScanFeedback({ ok: true, text: `Added ${title}${price ? ` · ₹${price.toFixed(2)}` : ''}` })
     setLineItems((prev) => {
-      const existing = prev.find((li) => li.productId === p.id && (li.variantId ?? null) === (variant?.id ?? null))
+      const existing = prev.find(
+        (li) => li.productId === item.productId && (li.variantId ?? null) === (item.variantId ?? null),
+      )
       if (existing) {
         // Re-scanning bumps the quantity; the price stays PER-UNIT (refreshed
-        // at the current rate). Pricing the full new quantity here and then
-        // multiplying by quantity in the subtotal double-counted every rescan.
+        // at the current rate — or held at the fixed ₹/pc on a Piece Rate
+        // line, which weight maths must never touch). Pricing the full new
+        // quantity here and then multiplying by quantity in the subtotal
+        // double-counted every rescan.
         const newQty = existing.qty + 1
-        const newPrice =
-          perUnitLinePrice({
-            silverRate,
-            netWeight: existing.netWeight,
-            makingCharge: existing.makingCharge,
-            fallback: existing.price,
-          }) ?? existing.price
+        const newPrice = lineUnitPrice(existing) ?? existing.price
         return prev.map((li) =>
           li.key === existing.key
             ? {
@@ -1117,15 +1230,17 @@ export default function SalesOrdersPage() {
         )
       }
       const fresh = {
-        productId: p.id,
-        variantId: variant?.id ?? null,
+        productId: item.productId,
+        variantId: item.variantId,
+        priceAdjustment: item.priceAdjustment,
         title,
-        sku,
+        sku: item.sku,
         price,
         qty: 1,
-        netWeight: p.netWeight,
-        makingCharge: p.makingCharge,
-        totalWeight: derivedTotalWeight(1, p.netWeight),
+        netWeight: item.netWeight ?? undefined,
+        makingCharge: item.makingCharge ?? undefined,
+        totalWeight: derivedTotalWeight(1, item.netWeight),
+        pieceRate,
       }
       // Fill the empty first line if it's untouched, otherwise append
       const firstEmpty = prev.length === 1 && !prev[0].productId && !prev[0].title
@@ -1140,17 +1255,28 @@ export default function SalesOrdersPage() {
    * Per-unit price for a line at the current silver rate. A manually
    * overridden total weight enters as its per-unit equivalent (total ÷ qty),
    * so the price can never disagree with the weight on the same line.
+   *
+   * A Piece Rate line answers with its fixed ₹/pc instead: its unit price does
+   * not depend on weight at all — a 200 g ₹2,000 toy would otherwise re-price
+   * itself as 200 × (rate + making) the moment qty or weight is touched.
    */
-  const lineUnitPrice = (li: OrderLineItem): number | undefined =>
-    perUnitLinePrice({
-      silverRate,
-      netWeight:
-        li.qty > 0 && li.totalWeight != null && li.totalWeight > 0
-          ? li.totalWeight / li.qty
-          : li.netWeight,
-      makingCharge: li.makingCharge,
-      fallback: null,
-    })
+  const lineUnitPrice = (li: OrderLineItem): number | undefined => {
+    // The add-on is GST-inclusive and rides ON TOP of the recomputed base, so
+    // a live-rate or qty edit must add — never replace — it.
+    const addOn = li.priceAdjustment ?? 0
+    const base = li.pieceRate && li.pieceRate > 0
+      ? li.pieceRate
+      : perUnitLinePrice({
+          silverRate,
+          netWeight:
+            li.qty > 0 && li.totalWeight != null && li.totalWeight > 0
+              ? li.totalWeight / li.qty
+              : li.netWeight,
+          makingCharge: li.makingCharge,
+          fallback: null,
+        })
+    return base == null ? undefined : Math.round((base + addOn) * 100) / 100
+  }
 
   const updateLineItem = (key: string, patch: Partial<OrderLineItem>) => {
     setLineItems((prev) =>
@@ -1199,6 +1325,13 @@ export default function SalesOrdersPage() {
         sku: li.sku,
         quantity: Math.max(0, Math.floor(li.qty) || 0),
         price: Number(li.price) || 0,
+        ...(li.priceAdjustment != null ? { priceAdjustment: li.priceAdjustment } : {}),
+        // Catalogue identity travels with the line: the exact product (so an
+        // edit still knows which row to price/flag) and, for a variant line,
+        // its variant. `sku` stays the code the line was sold under — the
+        // variant's own — while `productSku` names the parent the catalogue
+        // row (and its piece rate) is looked up by.
+        ...(li.productId ? { productId: li.productId } : {}),
         // Weight & pricing per line: the weight per piece (product value or
         // manual entry), the total weight (qty × weight per piece, or the
         // manual override) and the making charge. Omitted when unknown so the
@@ -1238,6 +1371,7 @@ export default function SalesOrdersPage() {
               String(oi.sku ?? '') !== cur.sku ||
               Number(oi.quantity ?? 0) !== cur.quantity ||
               Number(oi.price ?? 0) !== cur.price ||
+              Number(oi.priceAdjustment ?? 0) !== Number(cur.priceAdjustment ?? 0) ||
               // A weight-only edit must reach the API too — the stored line
               // keeps its own weight/making snapshot fields.
               Number(oi.netWeight ?? 0) !== Number(cur.netWeight ?? 0) ||
@@ -1376,7 +1510,7 @@ export default function SalesOrdersPage() {
   }
 
   return (
-    <div className="mx-auto w-full max-w-[1600px] space-y-5 px-4 py-6 lg:px-6">
+    <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-6 lg:px-7">
       <PageHeader
         title="Sales Orders"
         subtitle="Shopify orders imported into the ERP — tracked through confirmation, fulfillment and invoicing."
@@ -1404,7 +1538,7 @@ export default function SalesOrdersPage() {
           className={`flex items-center justify-between gap-3 rounded-md border px-3 py-2 text-xs ${
             syncMsg.ok
               ? 'border-success-100 bg-success-50/70 text-success-700'
-              : 'border-red-200 bg-red-50/60 text-red-700'
+              : 'border-red-200 bg-red-50/60 text-red-700 dark:border-red-500/30'
           }`}
         >
           <span className="flex items-center gap-2">
@@ -1511,7 +1645,14 @@ export default function SalesOrdersPage() {
 
       <AppDialog
         open={dialogOpen}
-        onOpenChange={setDialogOpen}
+        onOpenChange={(open) => {
+          // The customer editor is portalled to <body>, so clicking inside it
+          // looks like an outside interaction to this dialog. Keep the parent
+          // order form open until that nested save has finished; otherwise it
+          // vanishes mid-save and the caller can read stale customer data.
+          if (!open && custEditOpen) return
+          setDialogOpen(open)
+        }}
         size="lg"
         isDirty={dialogOpen && snapshotForm() !== formBaseline}
         title={editing ? `Edit Order ${editing.shopifyId}` : 'Create Manual Order'}
@@ -1737,23 +1878,17 @@ export default function SalesOrdersPage() {
                           <Label className="text-xs text-muted-foreground">Product</Label>
                           <SearchableSelect
                             placeholder="Select product"
-                            searchPlaceholder="Search products..."
-                            options={[
-                              ...products.map((p) => ({
-                                value: p.id,
-                                label: p.name,
-                                keywords: p.sku,
-                                subtitle: variantCountByProductId.has(p.id)
-                                  ? `${variantCountByProductId.get(p.id)} variants`
-                                  : p.sku,
-                              })),
-                              { value: '__new_product__', label: 'New product…', subtitle: 'Add it without leaving this order' },
-                            ]}
-                            value={li.productId}
+                            searchPlaceholder="Search name, SKU or variant…"
+                            options={productOptions}
+                            value={
+                              li.productId
+                                ? sellableItemValue({ productId: li.productId, variantId: li.variantId ?? null })
+                                : ''
+                            }
                             onValueChange={(v) => {
                               // Manual-entry escape hatch: open the product
                               // dialog instead of selecting a line.
-                              if (v === '__new_product__') {
+                              if (v === NEW_PRODUCT) {
                                 setNewProductLineKey(li.key)
                                 return
                               }
@@ -1807,7 +1942,23 @@ export default function SalesOrdersPage() {
                         li.qty > 0 && li.totalWeight != null && li.totalWeight > 0
                           ? li.totalWeight
                           : effWeightPerPiece * li.qty
-                      const showBreakdown = Boolean(effWeightPerPiece > 0 && makingCharge > 0 && silverRate)
+                      // A Piece Rate line has no silver/making components to
+                      // break out: its fixed ₹/pc IS the calculation, and the
+                      // weight fields only record the physical item.
+                      const isPieceRate = Boolean(li.pieceRate && li.pieceRate > 0)
+                      const addOnPerPiece = li.priceAdjustment ?? 0
+                      // An add-on-only line (zero making charge) still has a
+                      // GST-inclusive variant price worth breaking out.
+                      const showBreakdown =
+                        !isPieceRate && Boolean(silverRate && effWeightPerPiece > 0 && (makingCharge > 0 || addOnPerPiece > 0))
+                      const breakdown = orderLinePriceBreakdown({
+                        silverRate,
+                        grams: billableGrams,
+                        makingCharge,
+                        priceAdjustment: addOnPerPiece,
+                        qty: li.qty,
+                        unitPrice: li.price,
+                      })
                       return (
                         <div key={li.key} className="rounded-lg border bg-muted/30 p-2.5">
                           <p className="mb-2 truncate text-[11px] font-medium text-muted-foreground">
@@ -1881,14 +2032,31 @@ export default function SalesOrdersPage() {
                                 value={li.price}
                                 onChange={(e) => updateLineItem(li.key, { price: Number(e.target.value) })}
                               />
-                              {/* Price breakdown when the rate-based calculation applies */}
-                              {showBreakdown ? (
+                              {/* Price breakdown: the rate maths for a
+                                  weight-based line, the fixed ₹/pc for a
+                                  Piece Rate one (which never multiplies by
+                                  weight). */}
+                              {isPieceRate ? (
                                 <div className="mt-1 space-y-0.5 text-[10px] text-muted-foreground">
-                                  <div>Silver: {silverRate!.toFixed(2)} × {effWeightPerPiece} × {li.qty} = ₹{(silverRate! * billableGrams).toFixed(2)}</div>
-                                  <div>Making: {makingCharge.toFixed(2)} × {effWeightPerPiece} × {li.qty} = ₹{(makingCharge * billableGrams).toFixed(2)}</div>
-                                  <div>Subtotal: ₹{(silverRate! * billableGrams + makingCharge * billableGrams).toFixed(2)}</div>
-                                  <div>GST (3%): ₹{((silverRate! * billableGrams + makingCharge * billableGrams) * 0.03).toFixed(2)}</div>
-                                  <div className="font-medium">Total: ₹{((silverRate! * billableGrams + makingCharge * billableGrams) * 1.03).toFixed(2)}</div>
+                                  <div>
+                                    Fixed ₹{Number(li.pieceRate)}/pc × {li.qty} = ₹
+                                    {((Number(li.price) || 0) * (Number.isFinite(li.qty) ? li.qty : 0)).toFixed(2)}
+                                  </div>
+                                  <div className="font-medium text-foreground">
+                                    Total (incl. GST):{' '}
+                                    {formatCurrency((Number(li.price) || 0) * (Number.isFinite(li.qty) ? li.qty : 0))}
+                                  </div>
+                                </div>
+                              ) : showBreakdown ? (
+                                <div className="mt-1 space-y-0.5 text-[10px] text-muted-foreground">
+                                  <div>Silver: {silverRate!.toFixed(2)} × {effWeightPerPiece} × {li.qty} = ₹{breakdown.silver.toFixed(2)}</div>
+                                  <div>Making: {makingCharge.toFixed(2)} × {effWeightPerPiece} × {li.qty} = ₹{breakdown.making.toFixed(2)}</div>
+                                  {breakdown.addOn > 0 ? (
+                                    <div>Add-on (incl. GST): ₹{breakdown.addOn.toFixed(2)} ÷ {1 + 3 / 100} = ₹{breakdown.taxableAddOn.toFixed(2)} taxable</div>
+                                  ) : null}
+                                  <div>Subtotal: ₹{breakdown.taxable.toFixed(2)}</div>
+                                  <div>GST (3%): ₹{breakdown.gst.toFixed(2)}</div>
+                                  <div className="font-medium">Total: ₹{breakdown.total.toFixed(2)}</div>
                                 </div>
                               ) : null}
                             </div>
@@ -1931,6 +2099,9 @@ export default function SalesOrdersPage() {
                       value={locationId}
                       onValueChange={setLocationId}
                       placeholder="Select location"
+                      // The label above is a sibling, not a wrapper — without
+                      // this the store the stock leaves has no accessible name.
+                      aria-label="Rung up at"
                     />
                   </div>
 
@@ -1998,7 +2169,7 @@ export default function SalesOrdersPage() {
                 </div>
 
                 {formError ? (
-                  <div className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50/60 p-2.5 text-xs text-red-700">
+                  <div className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50/60 p-2.5 text-xs text-red-700 dark:border-red-500/30">
                     <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                     <span>{formError}</span>
                   </div>

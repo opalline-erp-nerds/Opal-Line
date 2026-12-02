@@ -2,7 +2,15 @@ import { randomUUID } from 'node:crypto'
 import { and, asc, desc, eq, ne } from 'drizzle-orm'
 import { db } from './db/client'
 import * as schema from './db/schema'
-import { applyStockMovement, resolveMovementLocation } from './stock'
+import {
+  applyStockMovement,
+  availableAtLocation,
+  InsufficientStockError,
+  resolveMovementLocation,
+  resolveStockSku,
+  type InsufficientStockDetail,
+  type StockSkuResolution,
+} from './stock'
 import { logger } from './logger'
 
 /**
@@ -22,6 +30,10 @@ type Tx = Parameters<Parameters<DbClient['transaction']>[0]>[0]
 export interface PurchaseItemInput {
   product: string
   sku: string
+  /** Catalogue id of the product the line names — NULL on hand-typed lines. */
+  productId?: string | null
+  /** The variant received; NULL/absent = the product itself (flat line). */
+  variantId?: string | null
   qty: number
   weight: number
   rate: number
@@ -30,10 +42,12 @@ export interface PurchaseItemInput {
   amount: number
 }
 
-
-
-
-
+/** Normalise a line's optional catalogue ids (missing/blank → null). */
+function catalogueIds(item: Record<string, unknown>): { productId: string | null; variantId: string | null } {
+  const productId = String(item.productId ?? item.product_id ?? '').trim()
+  const variantId = String(item.variantId ?? item.variant_id ?? '').trim()
+  return { productId: productId || null, variantId: variantId || null }
+}
 /** Normalise + total a set of purchase lines. Cost is rate × weight. */
 export function normalizePurchaseItems(raw: unknown): PurchaseItemInput[] {
   if (!Array.isArray(raw)) return []
@@ -49,6 +63,7 @@ export function normalizePurchaseItems(raw: unknown): PurchaseItemInput[] {
       return {
         product: String(item.product ?? item.title ?? '').trim(),
         sku: String(item.sku ?? '').trim(),
+        ...catalogueIds(item),
         qty,
         weight,
         rate,
@@ -160,7 +175,7 @@ export async function getBusinessGstin(): Promise<string> {
 export async function applyPurchaseStock(
   sku: string,
   qty: number,
-  opts?: { unitValue?: number; locationId?: string | null; tx?: Tx },
+  opts?: { unitValue?: number; locationId?: string | null; tx?: Tx; variantId?: string | null },
 ): Promise<boolean> {
   const delta = Math.floor(Number(qty ?? 0))
   if (!sku || delta === 0) return false
@@ -168,6 +183,11 @@ export async function applyPurchaseStock(
   // which way it moves and whether cost is revalued.
   const result = await applyStockMovement({
     sku,
+    // A stored variant id pins the move to that exact bucket even when the
+    // line's SKU has since been edited or the product gained a new variant
+    // with the same code. Without it the SKU alone would still resolve — but
+    // against whatever the catalogue says TODAY.
+    variantId: opts?.variantId ?? null,
     qty: delta,
     type: delta > 0 ? 'purchase_in' : 'purchase_return_out',
     unitCost: Number(opts?.unitValue ?? 0),
@@ -210,7 +230,8 @@ export async function reversePurchaseStock(invoiceId: string, tx?: Tx): Promise<
   for (const it of items) {
     const sku = String(it.sku ?? '')
     if (!sku) continue
-    if (await applyPurchaseStock(sku, -Math.floor(Number(it.qty ?? 0)), { locationId, tx })) reversed += 1
+    const variantId = (it.variantId as string | null) ?? null
+    if (await applyPurchaseStock(sku, -Math.floor(Number(it.qty ?? 0)), { locationId, tx, variantId })) reversed += 1
   }
   return reversed
 }
@@ -232,7 +253,8 @@ export async function restorePurchaseStock(invoiceId: string, tx?: Tx): Promise<
   for (const it of items) {
     const sku = String(it.sku ?? '')
     if (!sku) continue
-    if (await applyPurchaseStock(sku, Math.floor(Number(it.qty ?? 0)), { locationId, tx })) restored += 1
+    const variantId = (it.variantId as string | null) ?? null
+    if (await applyPurchaseStock(sku, Math.floor(Number(it.qty ?? 0)), { locationId, tx, variantId })) restored += 1
   }
   return restored
 }
@@ -299,6 +321,8 @@ export async function getPurchaseInvoiceWithItems(invoiceId: string): Promise<Pu
     lines: items.map((it) => ({
       product: String(it.product ?? ''),
       sku: String(it.sku ?? ''),
+      productId: (it.productId as string | null) ?? null,
+      variantId: (it.variantId as string | null) ?? null,
       qty: Number(it.qty ?? 0),
       weight: Number(it.weight ?? 0),
       rate: Number(it.rate ?? 0),
@@ -324,6 +348,8 @@ export async function saveInvoiceItems(
       invoiceId,
       product: it.product || null,
       sku: it.sku || null,
+      productId: it.productId ?? null,
+      variantId: it.variantId ?? null,
       qty: it.qty,
       weight: it.weight,
       rate: it.rate,
@@ -338,7 +364,12 @@ export async function saveInvoiceItems(
       opts.addStock &&
       it.sku &&
       it.qty > 0 &&
-      (await applyPurchaseStock(it.sku, it.qty, { unitValue, locationId: opts.locationId ?? null, tx: tx as never }))
+      (await applyPurchaseStock(it.sku, it.qty, {
+        unitValue,
+        locationId: opts.locationId ?? null,
+        variantId: it.variantId ?? null,
+        tx: tx as never,
+      }))
     ) {
       stocked += 1
     }
@@ -351,6 +382,10 @@ export async function saveInvoiceItems(
 export interface PurchaseOrderLineInput {
   product: string
   sku: string
+  /** Catalogue id of the product the line names — NULL on hand-typed lines. */
+  productId?: string | null
+  /** The variant ordered; NULL/absent = the product itself (flat line). */
+  variantId?: string | null
   qty: number
   weight: number
   rate: number
@@ -361,7 +396,8 @@ export interface PurchaseOrderLineInput {
  * Normalise + total purchase-order lines. Amount is qty × weight × rate — the
  * weight column holds the PER-PIECE weight and rate is ₹ per gram (jewellery /
  * bullion pricing), falling back to whatever was sent so a plain "qty only"
- * order still saves.
+ * order — or a Piece Rate line, which sends weight 0 and a fixed amount —
+ * still saves.
  */
 export function normalizeOrderLines(raw: unknown): PurchaseOrderLineInput[] {
   if (!Array.isArray(raw)) return []
@@ -376,6 +412,7 @@ export function normalizeOrderLines(raw: unknown): PurchaseOrderLineInput[] {
       return {
         product: String(item.product ?? item.title ?? '').trim(),
         sku: String(item.sku ?? '').trim(),
+        ...catalogueIds(item),
         qty,
         weight,
         rate,
@@ -414,6 +451,8 @@ export async function saveOrderLines(orderId: string, lines: PurchaseOrderLineIn
       orderId,
       product: l.product || null,
       sku: l.sku || null,
+      productId: l.productId ?? null,
+      variantId: l.variantId ?? null,
       qty: l.qty,
       weight: l.weight,
       rate: l.rate,
@@ -428,6 +467,10 @@ export async function saveOrderLines(orderId: string, lines: PurchaseOrderLineIn
 export interface PurchaseReturnLineInput {
   product: string
   sku: string
+  /** Catalogue id of the product the line names — NULL on hand-typed lines. */
+  productId?: string | null
+  /** The variant returned; NULL/absent = the product itself (flat line). */
+  variantId?: string | null
   qty: number
   weight: number
   rate: number
@@ -447,6 +490,7 @@ export function normalizeReturnLines(raw: unknown): PurchaseReturnLineInput[] {
       return {
         product: String(item.product ?? item.title ?? '').trim(),
         sku: String(item.sku ?? '').trim(),
+        ...catalogueIds(item),
         qty: Math.max(1, Math.floor(Number(item.qty ?? 1) || 1)),
         weight,
         rate,
@@ -472,6 +516,109 @@ export async function getReturnLines(returnId: string) {
     .where(eq(schema.purchaseReturnItems.returnId, returnId))
 }
 
+/** The minimal line shape the return stock guard needs. */
+interface ReturnStockLine {
+  sku: unknown
+  product?: unknown
+  qty: unknown
+  productId?: unknown
+  variantId?: unknown
+}
+
+/**
+ * A return can only send back metal the destination store actually received.
+ *
+ * `purchase_return_out` is a real deduction, not a clamp, so the guard has to
+ * run BEFORE the movement. Line `variantId` is authoritative (a renamed SKU
+ * must not redirect the deduction to today's catalogue); SKU lookup stays the
+ * legacy fallback for old lines that have no stored variant. Demand is
+ * aggregated per product/variant/location so two lines cannot each pass on the
+ * same last unit.
+ */
+async function assertReturnStockAvailable(
+  client: DbClient | Tx,
+  lines: ReturnStockLine[],
+  requestedLocationId?: string | null,
+): Promise<void> {
+  const locationId = await resolveMovementLocation(requestedLocationId, client as never)
+  const buckets = new Map<string, {
+    resolved: StockSkuResolution
+    name: string
+    requested: number
+  }>()
+
+  for (const line of lines) {
+    const sku = String(line.sku ?? '').trim()
+    const qty = Math.floor(Number(line.qty ?? 0))
+    if (!sku || qty <= 0) continue
+
+    let resolved: StockSkuResolution | null = null
+    const variantId = String(line.variantId ?? '').trim()
+    if (variantId) {
+      // Resolve the stored variant to its PARENT: movements are always journaled
+      // under the product SKU, with variantId pinning the exact bucket.
+      const [variant] = await client
+        .select({ id: schema.productVariants.id, productId: schema.productVariants.productId })
+        .from(schema.productVariants)
+        .where(eq(schema.productVariants.id, variantId))
+        .limit(1)
+      if (variant) {
+        const [parent] = await client
+          .select({ id: schema.products.id, sku: schema.products.sku })
+          .from(schema.products)
+          .where(eq(schema.products.id, variant.productId))
+          .limit(1)
+          .for('update')
+        if (parent?.sku) {
+          const [locked] = await client
+            .select({ id: schema.productVariants.id })
+            .from(schema.productVariants)
+            .where(eq(schema.productVariants.id, variant.id))
+            .limit(1)
+            .for('update')
+          if (locked) resolved = { productId: parent.id, ledgerSku: parent.sku, variantId: locked.id }
+        }
+      }
+    }
+    if (!resolved) resolved = await resolveStockSku(client as never, sku)
+    if (!resolved) continue // unknown SKUs keep the existing skip-and-warn behaviour
+
+    const key = `${resolved.productId}|${resolved.variantId ?? ''}|${locationId}`
+    const bucket = buckets.get(key)
+    if (bucket) bucket.requested += qty
+    else buckets.set(key, {
+      resolved,
+      name: String(line.product ?? '').trim() || sku,
+      requested: qty,
+    })
+  }
+  if (buckets.size === 0) return
+
+  const [loc] = await client
+    .select({ name: schema.inventoryLocations.name })
+    .from(schema.inventoryLocations)
+    .where(eq(schema.inventoryLocations.id, locationId))
+    .limit(1)
+
+  const short: InsufficientStockDetail[] = []
+  for (const { resolved, name, requested } of buckets.values()) {
+    const available = await availableAtLocation(client as never, resolved, locationId)
+    if (requested <= available) continue
+    short.push({
+      sku: resolved.ledgerSku,
+      name,
+      available,
+      requested,
+      shortage: requested - available,
+      productId: resolved.productId,
+      variantId: resolved.variantId ?? null,
+      locationId,
+      ...(loc?.name ? { location: loc.name } : {}),
+    })
+  }
+  if (short.length > 0) throw new InsufficientStockError(short)
+}
+
 /**
  * Save a return's lines and, when it is being *received*, take that stock back
  * out. A pending or approved return is just paperwork — nothing moves until the
@@ -483,6 +630,11 @@ export async function saveReturnLines(
   lines: PurchaseReturnLineInput[],
   opts: { reverseStock: boolean; locationId?: string | null },
 ): Promise<{ lines: number; reversed: number }> {
+  // Preflight the WHOLE return inside the caller's transaction: a throw here
+  // rolls back the header and every line, so no partial return can survive.
+  if (opts.reverseStock) {
+    await assertReturnStockAvailable(tx as never, lines, opts.locationId ?? null)
+  }
   let written = 0
   let reversed = 0
   for (const l of lines) {
@@ -491,6 +643,8 @@ export async function saveReturnLines(
       returnId,
       product: l.product || null,
       sku: l.sku || null,
+      productId: l.productId ?? null,
+      variantId: l.variantId ?? null,
       qty: l.qty,
       weight: l.weight,
       rate: l.rate,
@@ -500,7 +654,11 @@ export async function saveReturnLines(
     if (opts.reverseStock && l.sku && l.qty > 0) {
       // Returns must never drive stock negative — you cannot send back metal
       // the shop never received.
-      const ok = await applyPurchaseStock(l.sku, -l.qty, { locationId: opts.locationId ?? null, tx: tx as never })
+      const ok = await applyPurchaseStock(l.sku, -l.qty, {
+        locationId: opts.locationId ?? null,
+        variantId: l.variantId ?? null,
+        tx: tx as never,
+      })
       if (ok) reversed += 1
       else logger.warn({ sku: l.sku, qty: l.qty, returnId }, 'Purchase return skipped: SKU not found')
     }
@@ -528,7 +686,8 @@ export async function restoreReturnStock(returnId: string, tx?: Tx): Promise<num
   for (const l of lines) {
     const sku = String(l.sku ?? '')
     if (!sku) continue
-    if (await applyPurchaseStock(sku, Math.floor(Number(l.qty ?? 0)), { locationId, tx })) restored += 1
+    const variantId = (l.variantId as string | null) ?? null
+    if (await applyPurchaseStock(sku, Math.floor(Number(l.qty ?? 0)), { locationId, tx, variantId })) restored += 1
   }
   return restored
 }
@@ -547,11 +706,24 @@ export async function reverseReturnStock(returnId: string, tx?: Tx): Promise<num
     .where(eq(schema.purchaseReturns.id, returnId))
     .limit(1)
   const locationId = ret?.invoiceId ? await invoiceLocation(client, String(ret.invoiceId)) : null
+  // The PATCH path takes stock back out too; it needs the same guard as POST.
+  await assertReturnStockAvailable(
+    client as never,
+    lines.map((l) => ({
+      sku: String(l.sku ?? ''),
+      product: l.product as string | null,
+      qty: Number(l.qty ?? 0),
+      productId: l.productId as string | null,
+      variantId: l.variantId as string | null,
+    })),
+    locationId,
+  )
   let reversed = 0
   for (const l of lines) {
     const sku = String(l.sku ?? '')
     if (!sku) continue
-    if (await applyPurchaseStock(sku, -Math.floor(Number(l.qty ?? 0)), { locationId, tx })) reversed += 1
+    const variantId = (l.variantId as string | null) ?? null
+    if (await applyPurchaseStock(sku, -Math.floor(Number(l.qty ?? 0)), { locationId, tx, variantId })) reversed += 1
   }
   return reversed
 }
@@ -940,18 +1112,26 @@ export async function ensurePurchaseInvoiceForOrder(orderId: string): Promise<En
   const gstRate = gstRaw == null || gstRaw === '' ? 3 : Number(gstRaw) || 0
 
   // PO line amount is qty × per-piece weight × rate; invoice cost is
-  // total-weight × rate, so the weight must be the line total here.
+  // total-weight × rate, so the weight must be the line total here. A Piece
+  // Rate line has no weight/rate pair at all — its amount IS the price — so
+  // it must survive the conversion at the value the PO agreed, not collapse
+  // to a ₹0 cost.
   const items = normalizePurchaseItems(
     lines.map((l) => {
       const qty = Math.max(1, Math.floor(Number(l.qty ?? 1) || 1))
-      const weight = round2(qty * (Number(l.weight ?? 0) || 0))
-      const cost = round2(weight * (Number(l.rate ?? 0) || 0))
+      const perPieceWeight = Number(l.weight ?? 0) || 0
+      const rate = Number(l.rate ?? 0) || 0
+      const weighted = perPieceWeight > 0 && rate > 0
+      const weight = weighted ? round2(qty * perPieceWeight) : 0
+      const cost = weighted ? round2(weight * rate) : round2(Number(l.amount ?? 0) || 0)
       return {
         product: l.product ?? '',
         sku: l.sku ?? '',
+        productId: (l.productId as string | null) ?? null,
+        variantId: (l.variantId as string | null) ?? null,
         qty,
         weight,
-        rate: Number(l.rate ?? 0) || 0,
+        rate: weighted ? rate : 0,
         cost,
         tax: round2((cost * gstRate) / 100),
       }

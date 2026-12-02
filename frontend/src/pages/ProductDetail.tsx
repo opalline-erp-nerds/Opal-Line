@@ -29,7 +29,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Skeleton } from '@/components/ui/skeleton'
 import { ProductDialog } from '@/components/product-dialog'
 import { productImageGallery } from '@/lib/product-image'
-import { variantFinalPrice } from '@/lib/productVariants'
+import { sanitizeProductDescription } from '@/lib/sanitizeHtml'
+import { variantEffectivePrice } from '@/lib/productVariants'
 import { rowLocationLabel } from '@/lib/locations'
 import { dbApi, shopifyApi } from '@/lib/api'
 import { describeSyncResult } from '@/lib/syncResult'
@@ -82,7 +83,7 @@ export default function ProductDetailPage() {
 
   if (loading) {
     return (
-      <div className="mx-auto w-full max-w-[1400px] space-y-5 px-4 py-4 sm:py-6 lg:px-6">
+      <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
         <Skeleton className="h-10 w-72" />
         <Skeleton className="h-10 w-96" />
         <Skeleton className="h-96 rounded-lg" />
@@ -92,7 +93,7 @@ export default function ProductDetailPage() {
 
   if (error) {
     return (
-      <div className="mx-auto w-full max-w-[1400px] px-4 py-6">
+      <div className="mx-auto w-full max-w-[1600px] px-4 py-6">
         <p className="text-sm text-red-600 dark:text-red-400">{error}</p>
       </div>
     )
@@ -100,7 +101,7 @@ export default function ProductDetailPage() {
 
   if (!product) {
     return (
-      <div className="mx-auto w-full max-w-[1400px] px-4 py-6">
+      <div className="mx-auto w-full max-w-[1600px] px-4 py-6">
         <p className="text-sm text-muted-foreground">Product not found.</p>
       </div>
     )
@@ -143,7 +144,7 @@ export default function ProductDetailPage() {
   const gstAmount = (subtotal * (product.gst ?? 3)) / 100
 
   return (
-    <div className="mx-auto w-full max-w-[1400px] space-y-5 px-4 py-4 sm:py-6 lg:px-6">
+    <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
       <div className="flex items-center gap-2 text-xs text-muted-foreground">
         <Link to="/inventory/products" className="hover:text-primary-700">Products</Link>
         <ChevronRight className="h-3 w-3" />
@@ -226,7 +227,7 @@ export default function ProductDetailPage() {
       ) : null}
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-        <QuickFact label="Selling Price" value={formatCurrency(product.sellingPrice)} sub={`Silver rate ₹${product.silverRate ?? '—'}/g · Making ₹${product.makingCharge ?? '—'}/g`} tint="purple" />
+        <QuickFact label="Selling Price" value={formatCurrency(product.sellingPrice)} sub={`Silver rate ₹${product.silverRate ?? '—'}/g · Making ₹${product.makingCharge ?? '—'}/g`} tint="teal" />
         <QuickFact label="Net Silver Weight" value={formatWeight(product.netWeight)} sub={`Gross ${formatWeight(product.grossWeight)} · Stone ${formatWeight(product.stoneWeight)}`} tint="green" />
         <QuickFact label="Available Stock" value={`${stock} pcs`} sub={`Reorder level ${reorderLevel} pcs`} tint={stock <= reorderLevel ? 'red' : 'blue'} />
       </div>
@@ -257,10 +258,10 @@ export default function ProductDetailPage() {
                       <TableCell className="font-medium text-foreground">{v.title}</TableCell>
                       <TableCell className="font-mono text-xs">{v.sku}</TableCell>
                       <TableCell className="text-right tabular-nums">
-                        {/* Base selling price + the row's additional amount —
-                            the same number the push sends to Shopify. A
-                            Default-Title mirror row shows the base alone. */}
-                        {formatCurrency(variantFinalPrice(product.sellingPrice, v.sellingPrice, v.name))}
+                        {/* Base selling price + the durable add-on — the same
+                            number the push sends to Shopify. A Default-Title
+                            mirror row shows the base alone. */}
+                        {formatCurrency(variantEffectivePrice(product.sellingPrice, v))}
                       </TableCell>
                       <TableCell className="text-right tabular-nums">{Math.floor(Number(v.stock) || 0)} pcs</TableCell>
                     </TableRow>
@@ -317,7 +318,7 @@ export default function ProductDetailPage() {
                     <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Description</p>
                     <div
                       className="mt-1 text-sm text-foreground [&_b]:font-semibold [&_em]:italic [&_li]:ml-4 [&_li]:list-disc [&_p]:mb-1 [&_strong]:font-semibold [&_ul]:list-inside"
-                      dangerouslySetInnerHTML={{ __html: product.description }}
+                      dangerouslySetInnerHTML={{ __html: sanitizeProductDescription(product.description) }}
                     />
                   </div>
                 ) : null}
@@ -458,12 +459,12 @@ export default function ProductDetailPage() {
   )
 }
 
-function QuickFact({ label, value, sub, tint }: { label: string; value: string; sub?: string; tint: 'purple' | 'green' | 'blue' | 'red' }) {
+function QuickFact({ label, value, sub, tint }: { label: string; value: string; sub?: string; tint: 'teal' | 'green' | 'blue' | 'red' }) {
   const tints = {
-    purple: 'border-primary-100 bg-primary-50/60',
+    teal: 'border-primary-100 bg-primary-50/60',
     green: 'border-success-100 bg-success-50/60',
     blue: 'border-info-100 bg-info-50/60',
-    red: 'border-red-100 bg-red-50/60',
+    red: 'border-red-100 bg-red-50/60 dark:border-red-500/30',
   }
   return (
     <div className={cn('rounded-lg border p-4', tints[tint])}>

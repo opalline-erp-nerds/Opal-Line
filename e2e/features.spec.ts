@@ -12,11 +12,22 @@ test.describe('recent feature coverage', () => {
       return
     }
 
-    // Open Customer 360 from the first customer row action.
-    await page.getByRole('button', { name: /customer 360/i }).first().click({ timeout: 20000 })
+    // The button label falls back to email/phone/em dash for Shopify-redacted
+    // customers whose name is blank, so the same selector still finds them.
+    const customer360Button = page
+      .getByRole('button', { name: /^Customer 360 for .+/ })
+      .first()
 
-    // Profile header shows the customer's name as the page title, plus the
-    // lifetime stats section.
+    await expect(customer360Button).toBeVisible({ timeout: 15000 })
+
+    await Promise.all([
+      page.waitForURL(/\/sales\/customers\/.+/, { timeout: 15000 }),
+      customer360Button.click(),
+    ])
+
+    // A blank name must still yield a non-empty heading (email, phone or —)
+    // alongside the lifetime stats section.
+    await expect(page.getByRole('heading', { level: 1 }).first()).not.toBeEmpty()
     await expect(page.getByText('Single view of orders, invoices, dues, payments and loyalty.')).toBeVisible({ timeout: 15000 })
     await expect(page.getByText('Lifetime').first()).toBeVisible()
     await expect(page.getByText(/Lifetime value/).first()).toBeVisible()

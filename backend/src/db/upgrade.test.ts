@@ -38,6 +38,7 @@ const VARIANT_COLUMNS = [
   'title',
   'option_values',
   'selling_price',
+  'price_adjustment',
   'compare_at_price',
   'cost_price',
   'gross_weight',
@@ -63,6 +64,42 @@ const KEY_COLUMNS = [
   // Shopify location mapping: ALTERed onto inventory_locations (the CREATE
   // TABLE statement does not carry it), so the upgrade path must add it too.
   'inventory_locations.shopify_location_id',
+  // Multi-store fulfilment traceability (Phase 4): ALTERed onto existing
+  // tables by BOOKING_FULFILMENT_DDL, so the upgrade path must add them too.
+  'sales_invoice_items.location_id',
+  'sales_invoice_items.booking_line_id',
+  'sales_invoice_items.booking_allocation_id',
+  'booking_allocations.line_id',
+  'booking_allocations.invoice_id',
+  'booking_allocations.fulfilled_at',
+  // Variant identity on an invoice line (ALTERed onto sales_invoice_items by
+  // INVOICE_VARIANT_DDL — the fresh CREATE TABLE does not carry it either),
+  // so a converted booking's invoice keeps naming the variant it drew from.
+  'sales_invoice_items.variant_id',
+  // Variant "Add to price (₹)" on a line (ALTERed by INVOICE_VARIANT_DDL), so
+  // the invoice breakdown can still name the add-on after a reload.
+  'sales_invoice_items.price_adjustment',
+  // The same durable add-on on quotation lines, added by the upgrade ALTER.
+  'quotation_items.price_adjustment',
+  // Catalogue identity on purchase lines (ALTERed onto the three purchase item
+  // tables by PURCHASE_VARIANT_DDL). Those tables are dropped wholesale in the
+  // emulation below, so this is really asserting the ALTER runs AFTER the
+  // CREATE TABLEs in applyUpgrades — the fresh CREATE TABLE does not carry
+  // these columns either.
+  'purchase_order_items.product_id',
+  'purchase_order_items.variant_id',
+  'purchase_invoice_items.product_id',
+  'purchase_invoice_items.variant_id',
+  'purchase_return_items.product_id',
+  'purchase_return_items.variant_id',
+  // Razorpay reconciliation columns are ALTERed onto existing tables by
+  // RAZORPAY_RECONCILIATION_DDL, so the upgrade path must restore them.
+  'sales_orders.payment_link_id',
+  'sales_invoices.payment_link_id',
+  'payments.gateway_payment_id',
+  'payments.payment_link_id',
+  'settings.auto_reconcile_razorpay',
+  'settings.razorpay_webhook_secret_encrypted',
 ]
 
 test('upgrade restores the full purchase schema on a pre-purchase database', async (t) => {
@@ -105,6 +142,32 @@ test('upgrade restores the full purchase schema on a pre-purchase database', asy
       await sql.unsafe('alter table sales_orders drop column if exists location_id')
       // …and one that predates the Shopify location mapping column.
       await sql.unsafe('alter table inventory_locations drop column if exists shopify_location_id')
+      // …and ones that predate multi-store fulfilment traceability (Phase 4):
+      // all ALTERed onto existing tables, so the upgrade must add them back.
+      await sql.unsafe(
+        `alter table sales_invoice_items drop column if exists location_id,
+           drop column if exists booking_line_id,
+           drop column if exists booking_allocation_id,
+           drop column if exists variant_id,
+           drop column if exists price_adjustment`,
+      )
+      await sql.unsafe('alter table quotation_items drop column if exists price_adjustment')
+      await sql.unsafe(
+        `alter table booking_allocations drop column if exists line_id,
+           drop column if exists invoice_id,
+           drop column if exists fulfilled_at`,
+      )
+      // …and one that predates Razorpay payment-link reconciliation.
+      await sql.unsafe('alter table sales_orders drop column if exists payment_link_id')
+      await sql.unsafe('alter table sales_invoices drop column if exists payment_link_id')
+      await sql.unsafe(
+        `alter table payments drop column if exists gateway_payment_id,
+           drop column if exists payment_link_id`,
+      )
+      await sql.unsafe(
+        `alter table settings drop column if exists auto_reconcile_razorpay,
+           drop column if exists razorpay_webhook_secret_encrypted`,
+      )
       // Emulate an install whose products.created_at is still a DATE
       // (predates the timestamp upgrade): the upgrade must widen it back.
       await sql.unsafe('alter table products alter column created_at type date using created_at::date')
@@ -129,6 +192,12 @@ test('upgrade restores the full purchase schema on a pre-purchase database', asy
           created_at timestamp,
           shopify_status text
         )`)
+      // The parent's base is needed to prove the backfill materialises an
+      // effective price (base + legacy add-on) instead of treating the stored
+      // add-on as the final price.
+      await sql.unsafe(`
+        insert into products (id, name, sku, category, selling_price, status)
+        values ('PROD-LEGACY', 'Upgrade Legacy Ring', 'UPGRADE-LEGACY-PARENT', 'Rings', 1000, 'active')`)
       await sql.unsafe(`
         insert into product_variants
           (id, product_id, colour_name, sku, price, stock, status, is_primary)
@@ -143,6 +212,18 @@ test('upgrade restores the full purchase schema on a pre-purchase database', asy
          values ('upgrade-legacy-trf', 'ST-LEGACY-UPGRADE', 'Main Store', 'Vanished Warehouse', 'UPGRADE-SKU', 1, 'in-transit', now())`,
       )
 
+      // Emulate a legacy install where the shipment upsert was not atomic and
+      // two rows were written for one order. Drop the fresh-install index
+      // first; the upgrade must dedupe and then recreate the backstop without
+      // aborting the boot.
+      await sql.unsafe(`drop index if exists shipments_order_id_unique_idx`)
+      await sql.unsafe(`
+        insert into shipments (id, order_id, status, dispatched_at, delivered_at, created_at)
+        values ('SHIP-A-OLD', 'dup-a', 'delivered', now() - interval '2 days', now() - interval '1 day', now() - interval '2 days'),
+               ('SHIP-A-NEW', 'dup-a', 'dispatched', now(), null, now()),
+               ('SHIP-B-OLD', 'dup-b', 'dispatched', now() - interval '1 day', null, now() - interval '1 day'),
+               ('SHIP-B-NEW', 'dup-b', 'dispatched', now(), null, now())`)
+
       assert.deepEqual(
         await purchaseTables(sql),
         [],
@@ -152,6 +233,29 @@ test('upgrade restores the full purchase schema on a pre-purchase database', asy
       resetBootstrapForTests()
       const upgraded = await bootstrapDatabase()
       assert.equal(upgraded.ran, true)
+
+      // Duplicate shipments are collapsed deterministically: delivered beats
+      // dispatched even when it is older, and the latest row wins a tie.
+      const survivors = await sql.unsafe(
+        `select id, order_id from shipments where order_id in ('dup-a', 'dup-b') order by order_id`,
+      )
+      assert.deepEqual(
+        survivors.map((r) => r.id),
+        ['SHIP-A-OLD', 'SHIP-B-NEW'],
+        'the upgrade keeps the delivered row and otherwise the most recent one',
+      )
+      const [shipmentIndex] = await sql.unsafe(
+        `select indexdef from pg_indexes
+          where schemaname = 'public' and indexname = 'shipments_order_id_unique_idx'`,
+      )
+      assert.ok(shipmentIndex, 'upgrade must recreate the one-shipment-per-order index')
+      await sql.unsafe(`insert into shipments (id, order_id, status) values ('SHIP-C-1', 'dup-c', 'dispatched')`)
+      await assert.rejects(
+        () => sql.unsafe(`insert into shipments (id, order_id, status) values ('SHIP-C-2', 'dup-c', 'dispatched')`),
+        (err: unknown) => /duplicate key|unique/i.test(err instanceof Error ? err.message : String(err)),
+        'a second raw row for one order is rejected by the restored index',
+      )
+      await sql.unsafe(`delete from shipments where order_id in ('dup-a', 'dup-b', 'dup-c')`)
 
       // The parent tables must exist…
       assert.deepEqual(
@@ -218,11 +322,25 @@ test('upgrade restores the full purchase schema on a pre-purchase database', asy
         assert.equal(rows.length, 1, `upgrade must produce product_variants.${column}`)
       }
       const [legacyVariant] = await sql.unsafe(
-        `select title, option_values, selling_price from product_variants where id = 'VAR-LEGACY'`,
+        `select title, option_values, selling_price, price_adjustment from product_variants where id = 'VAR-LEGACY'`,
       )
       assert.equal(legacyVariant?.title, 'Red')
       assert.deepEqual(legacyVariant?.option_values, ['Red'])
-      assert.equal(Number(legacyVariant?.selling_price), 100)
+      // A pre-add-on row's legacy price becomes the dedicated add-on column,
+      // and selling_price is rebuilt as the EFFECTIVE price above its parent.
+      assert.equal(Number(legacyVariant?.price_adjustment), 100)
+      assert.equal(Number(legacyVariant?.selling_price), 1100)
+
+      // The backfill is guarded by `price_adjustment IS NULL`, so running the
+      // upgrades again on an already-migrated database must not re-read the now
+      // effective price as another add-on.
+      resetBootstrapForTests()
+      await bootstrapDatabase()
+      const [afterSecondBoot] = await sql.unsafe(
+        `select selling_price, price_adjustment from product_variants where id = 'VAR-LEGACY'`,
+      )
+      assert.equal(Number(afterSecondBoot?.price_adjustment), 100, 're-bootstrap must not add the add-on again')
+      assert.equal(Number(afterSecondBoot?.selling_price), 1100, 'the effective price must stay base + add-on')
 
       // …and products.created_at must be widened back to a full timestamp:
       // day granularity tied every same-day product, so "newest first" was

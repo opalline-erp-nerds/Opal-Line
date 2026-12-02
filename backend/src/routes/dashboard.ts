@@ -4,11 +4,21 @@ import { db, schema } from '../db/client'
 import { CONSTANTS } from '../constants'
 import { logger } from '../logger'
 import { computeInputGst, computeTcs, netPayable } from '../gst'
+import { splitGstEvenly } from '../invoiceTotals'
+import { expectedInvoiceGst, gstr1ExportSummary, hsnGstBreakup, reportTaxableValue } from '../gstReports'
 import { getLockoutPolicy } from './auth'
 import { computeUserPermissions } from '../rbac'
 import { routeParam } from '../lib/routeParams'
 import { resolveDashboardRange, enumerateBuckets, type DashboardRange } from '../lib/dashboardRange'
 import { DEFAULT_REORDER_LEVEL, lowStockWhere } from '../lib/lowStock'
+import {
+  buildCostIndex,
+  exGstAmount,
+  lineCogs,
+  parseReturnItems,
+  resolveUnitCost,
+  returnCogs,
+} from '../profitAnalytics'
 
 export const dashboardRouter = Router()
 
@@ -44,28 +54,63 @@ const clamp = (n: number, min: number, max: number) => Math.min(max, Math.max(mi
 // timestamps (drizzle timestamp mode:'string'). The dashboard page endpoints
 // aggregate in SQL against proper timestamp literals, so results are immune to
 // the string-format quirks ('T' vs ' ') that JS-side string compares had.
-const OUTSTANDING_WHERE = sql`(payment_status in ('pending','partial') or status = 'overdue')`
+//
+// An invoice whose order was cancelled is no longer a sale. A Shopify order is
+// cancelled in Shopify (the invoice row keeps saying paid) and an ERP order can
+// be cancelled from the sales pipeline, so the invoice must stop counting
+// revenue, receivables and invoice counts the moment its order is cancelled —
+// otherwise every cancellation left the money behind on the dashboard while the
+// order itself vanished from the Orders card.
+const CANCELLED_ORDER_INVOICE = sql`not exists (
+  select 1
+    from ${schema.salesOrders} as cancelled_order_link
+   where (
+     cancelled_order_link.invoice = ${schema.salesInvoices.number}
+     or (
+       nullif(trim(${schema.salesInvoices.shopifyOrder}), '') is not null
+       and (
+         cancelled_order_link.shopify_id = ${schema.salesInvoices.shopifyOrder}
+         or cancelled_order_link.internal_id = ${schema.salesInvoices.shopifyOrder}
+       )
+     )
+   )
+   and (
+     lower(coalesce(cancelled_order_link.status, '')) = 'cancelled'
+     or cancelled_order_link.cancelled_at is not null
+   )
+)`
+
+const OUTSTANDING_WHERE = sql`((payment_status in ('pending','partial') or status = 'overdue') and ${CANCELLED_ORDER_INVOICE})`
 
 // One receivable definition everywhere: the actual unpaid balance of an open
 // invoice. An invoice already marked paid is fully collected even when the
-// imported row carries no payment entry; otherwise the money received is the
+// imported row carries no payment entry; otherwise the credited value is the
 // sum of successful payments (the app writes 'success', the seed/imports write
-// 'settled' and 'paid' — all three settle money). Failed and refunded entries
-// never reduce a balance. Shared by the Outstanding KPI, the summary strip, the
-// aging widget and the Receivable Summary so their totals always agree.
+// 'settled' and 'paid' — all three settle money) PLUS credit-note trails. The
+// trail is stored negative but reverses the invoice's full gross (TDS
+// included), so it satisfies dues rather than becoming a negative payment.
+// Failed and unrelated refund entries never reduce a balance. Shared by the
+// Outstanding KPI, the summary strip, the aging widget and the Receivable
+// Summary so their totals always agree.
 const COLLECTED_ON_INVOICE = sql`case
   when lower(coalesce(${schema.salesInvoices.paymentStatus}, '')) = 'paid'
     or lower(coalesce(${schema.salesInvoices.status}, '')) = 'paid'
     then coalesce(${schema.salesInvoices.grandTotal}, 0)
   else least(
     coalesce(${schema.salesInvoices.grandTotal}, 0),
-    coalesce((
-      select sum(coalesce(${schema.payments.amount}, 0))
+    greatest(0, coalesce((
+      select sum(case
+        when coalesce(${schema.payments.amount}, 0) > 0
+          and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')
+          then ${schema.payments.amount}
+        when coalesce(${schema.payments.amount}, 0) < 0
+          and lower(coalesce(${schema.payments.gateway}, '')) = 'return'
+          then abs(${schema.payments.amount})
+        else 0
+      end)
         from ${schema.payments}
        where ${schema.payments.invoice} = ${schema.salesInvoices.number}
-         and coalesce(${schema.payments.amount}, 0) > 0
-         and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')
-    ), 0)
+    ), 0))
   )
 end`
 
@@ -79,7 +124,9 @@ function collectedAmount(
   const gross = num(row.grandTotal)
   const paidFlag = String(row.paymentStatus ?? '').toLowerCase() === 'paid'
     || String(row.status ?? '').toLowerCase() === 'paid'
-  return paidFlag ? gross : Math.min(gross, paidByInvoice.get(row.number ?? '') ?? 0)
+  // Credit-note trails are stored negative but count as credited value.
+  const credited = Math.abs(paidByInvoice.get(row.number ?? '') ?? 0)
+  return paidFlag ? gross : Math.min(gross, credited)
 }
 
 // B2B vs B2C GST split heuristic. The JS pattern is the original matcher; the
@@ -92,8 +139,10 @@ const BUSINESS_NAME_RE = 'house|jewels|llp|pvt|ltd|exports|trading|industries|fi
 // columns — the payment-status widget reports an invoice as Refunded when
 // either one says so, so the Sales KPI, chart, rankings and Net Revenue must
 // drop it too or the widgets totals disagree (money reported as refunded and
-// as sales at the same time).
-const NOT_VOIDED = sql`coalesce(${schema.salesInvoices.status}, '') not in ('cancelled', 'refunded') and coalesce(${schema.salesInvoices.paymentStatus}, '') <> 'refunded'`
+// as sales at the same time). The same rule applies to an invoice whose order
+// was cancelled (see CANCELLED_ORDER_INVOICE above), so one cancellation can
+// never leave revenue, receivables or invoice counts behind.
+const NOT_VOIDED = sql`coalesce(${schema.salesInvoices.status}, '') not in ('cancelled', 'refunded') and coalesce(${schema.salesInvoices.paymentStatus}, '') <> 'refunded' and ${CANCELLED_ORDER_INVOICE}`
 
 // An invoice whose Shopify order was left behind by a previous Shopify
 // connection (the importer tags it 'not-in-store') is history, not a sale of
@@ -122,6 +171,42 @@ const FOREIGN_RETURN = sql`(
       from ${schema.salesOrders} as return_order
      where return_order.shopify_id = ${schema.salesReturns.order}
        and return_order.shopify_store = 'not-in-store'
+  )
+)`
+
+/**
+ * A return/credit note against a cancelled order must not subtract money a
+ * second time: the cancellation already removed the whole sale. This covers
+ * both the invoice link and the older `#order`/order-id link.
+ */
+const CANCELLED_ORDER_RETURN = sql`(
+  exists (
+    select 1
+      from ${schema.salesInvoices} as return_invoice
+      join ${schema.salesOrders} as return_invoice_order
+        on (
+          return_invoice_order.invoice = return_invoice.number
+          or return_invoice_order.shopify_id = return_invoice.shopify_order
+          or return_invoice_order.internal_id = return_invoice.shopify_order
+        )
+     where return_invoice.id = ${schema.salesReturns.invoiceId}
+       and (
+         lower(coalesce(return_invoice_order.status, '')) = 'cancelled'
+         or return_invoice_order.cancelled_at is not null
+       )
+  )
+  or exists (
+    select 1
+      from ${schema.salesOrders} as return_order
+     where (
+       return_order.id = ${schema.salesReturns.orderId}
+       or return_order.shopify_id = ${schema.salesReturns.order}
+       or return_order.internal_id = ${schema.salesReturns.order}
+     )
+       and (
+         lower(coalesce(return_order.status, '')) = 'cancelled'
+         or return_order.cancelled_at is not null
+       )
   )
 )`
 
@@ -224,7 +309,7 @@ dashboardRouter.get('/dashboard/kpis', async (req, res) => {
     const outstandingCount = Number(outstandingRows[0]?.count ?? 0)
 
     res.json([
-      { key: 'sales', label: 'Sales', value: inr(curSales), trend: salesCompare.trend, delta: salesCompare.delta, deltaLabel: range.prevLabel, rangeLabel: range.label, icon: 'indian-rupee', accent: 'purple' },
+      { key: 'sales', label: 'Sales', value: inr(curSales), trend: salesCompare.trend, delta: salesCompare.delta, deltaLabel: range.prevLabel, rangeLabel: range.label, icon: 'indian-rupee', accent: 'teal' },
       { key: 'orders', label: 'Orders', value: String(curTotals.orders), trend: orderCompare.trend, delta: orderCompare.delta, deltaLabel: range.prevLabel, rangeLabel: range.label, icon: 'shopping-bag', accent: 'blue' },
       { key: 'invoices', label: 'Invoices', value: String(curTotals.invoiceCount), trend: invoiceCompare.trend, delta: invoiceCompare.delta, deltaLabel: range.prevLabel, rangeLabel: range.label, icon: 'file-text', accent: 'green' },
       { key: 'grossProfit', label: 'Gross Profit', value: hasCost ? inr(cur.profit) : 'N/A', trend: profitCompare.trend, delta: profitCompare.delta, deltaLabel: profitCaption, rangeLabel: range.label, icon: 'trending-up', accent: 'orange' },
@@ -265,8 +350,11 @@ dashboardRouter.get('/dashboard/summary', async (req, res) => {
         ranged: sql<number>`coalesce(sum(coalesce(amount, 0)) filter (where date >= ${range.from} and date < ${range.to}), 0)`,
       }).from(schema.expenses),
       db!.select({ total: sql<number>`coalesce(sum(${UNPAID_INVOICE}), 0)` }).from(schema.salesInvoices).where(and(OUTSTANDING_WHERE, NOT_VOIDED, NOT_FOREIGN_SHOPIFY)),
-      db!.select({ total: sql<number>`count(*)` }).from(schema.salesOrders),
-      db!.select({ total: sql<number>`count(*)` }).from(schema.salesInvoices),
+      // What the dashboard means by "orders": live sales only (no cancelled,
+      // draft, booking, foreign-store or duplicate synced ERP twin). The empty
+      // state and the Sales Overview therefore report the same universe.
+      db!.select({ total: sql<number>`count(*)` }).from(schema.salesOrders).where(LIVE_ORDER),
+      db!.select({ total: sql<number>`count(*)` }).from(schema.salesInvoices).where(NOT_VOIDED),
       db!.select({ at: sql<string | null>`max(${schema.syncLogs.time})` }).from(schema.syncLogs),
     ])
 
@@ -298,6 +386,10 @@ dashboardRouter.get('/dashboard/summary', async (req, res) => {
 // returns so each bucket matches the period totals, and voided invoices are
 // excluded. Returns only subtract money; the order count is the invoice count.
 export async function salesBuckets(format: string, range: { from: string; to: string }) {
+  // Gross invoiced value by bucket. This helper's long-standing contract is
+  // gross invoice revenue plus its invoice count; callers net returns with
+  // returnBuckets(). The dashboard itself reads the shared ledger below, so a
+  // cancelled order's invoice is already excluded here via NOT_VOIDED.
   const bucketSql = sql`to_char(${schema.salesInvoices.date}, ${format})`
   const rows = await db!
     .select({
@@ -311,9 +403,6 @@ export async function salesBuckets(format: string, range: { from: string; to: st
       gte(schema.salesInvoices.date, range.from),
       sql`${schema.salesInvoices.date} < ${range.to}`,
       NOT_VOIDED,
-      // Same revenue scope as the Sales KPI and the chart: without this the
-      // Financial income series counted foreign-store invoices the headline
-      // (netRevenue) excludes, so the bars never summed to the tile.
       NOT_FOREIGN_SHOPIFY,
     ))
     .groupBy(sql`1`)
@@ -328,8 +417,57 @@ export async function salesBuckets(format: string, range: { from: string; to: st
 // "any non-empty reference" silently moved those to Shopify.
 // The invoice row is the revenue record, so counting it once prevents a Shopify
 // order and its return/refund rows from being added as extra sales.
-const SHOPIFY_INVOICE = sql`coalesce(trim(${schema.salesInvoices.shopifyOrder}), '') like '#%'`
-const ERP_INVOICE = sql`not (${SHOPIFY_INVOICE})`
+/**
+ * An invoice belongs to ERP when it has no Shopify `#order` reference, or when
+ * the order that owns it is a manually created ERP order that later claimed the
+ * Shopify display name. Otherwise it is a Shopify sale.
+ */
+const ERP_INVOICE = sql`(
+  not (coalesce(trim(${schema.salesInvoices.shopifyOrder}), '') like '#%')
+  or exists (
+    select 1
+      from ${schema.salesOrders} as invoice_origin_order
+     where invoice_origin_order.invoice = ${schema.salesInvoices.number}
+       and (
+         coalesce(invoice_origin_order.internal_id, '') like 'MO-%'
+         or coalesce(invoice_origin_order.tags, '') like '%manual-order%'
+       )
+  )
+)`
+const SHOPIFY_INVOICE = sql`not (${ERP_INVOICE})`
+
+/** An invoice no order row owns. A Shopify invoice with a live order is a copy
+ * of that order's money; a standalone one is the only record of its sale. */
+const BILLED_BY_ORDER = sql`exists (
+  select 1
+    from ${schema.salesOrders} as billed_order
+   where (
+     billed_order.invoice = ${schema.salesInvoices.number}
+     or (
+       nullif(trim(${schema.salesInvoices.shopifyOrder}), '') is not null
+       and (
+         billed_order.shopify_id = ${schema.salesInvoices.shopifyOrder}
+         or billed_order.internal_id = ${schema.salesInvoices.shopifyOrder}
+       )
+     )
+   )
+   and lower(coalesce(billed_order.status, '')) not in ('cancelled', 'draft')
+   and billed_order.cancelled_at is null
+)`
+const STANDALONE_INVOICE = sql`not (${BILLED_BY_ORDER})`
+
+/** True only when the order's invoice reference resolves to a real invoice.
+ * An order can keep the number of an invoice that was later deleted; that
+ * order is an uninvoiced sale and must stay in the ledger, or Payment Status
+ * loses it while Sales still counts it (₹13,161.80 on the live data). */
+const ORDER_OWNS_LIVE_INVOICE = sql`(
+  nullif(trim(${schema.salesOrders.invoice}), '') is not null
+  and exists (
+    select 1
+      from ${schema.salesInvoices} as owned_invoice
+     where owned_invoice.number = ${schema.salesOrders.invoice}
+  )
+)`
 
 /**
  * ERP sales that exist only as an order row. Manual orders (and orders
@@ -347,10 +485,19 @@ const ERP_ORDER_SALE = sql`(
   lower(coalesce(${schema.salesOrders.status}, '')) in ('confirmed', 'processing', 'fulfilled')
   and coalesce(${schema.salesOrders.isBooking}, false) = false
   and ${schema.salesOrders.cancelledAt} is null
-  and coalesce(nullif(trim(${schema.salesOrders.invoice}), ''), '') = ''
+  and not (${ORDER_OWNS_LIVE_INVOICE})
   -- ERP origin: a manual order must stay an ERP sale even after it claimed the
   -- Shopify display name (#1027) when it was synced.
   and (coalesce(${schema.salesOrders.shopifyId}, '') not like '#%' or ${schema.salesOrders.internalId} like 'MO-%')
+  and not exists (
+    select 1
+      from ${schema.salesInvoices} as linked_sale_invoice
+     where nullif(trim(linked_sale_invoice.shopify_order), '') is not null
+       and (
+         linked_sale_invoice.shopify_order = ${schema.salesOrders.shopifyId}
+         or linked_sale_invoice.shopify_order = ${schema.salesOrders.internalId}
+       )
+  )
   and not exists (
     select 1
       from ${schema.salesOrders} as twin
@@ -372,11 +519,22 @@ const ERP_ORDER_SALE = sql`(
  */
 const SHOPIFY_ORDER_SALE = sql`(
   coalesce(${schema.salesOrders.shopifyId}, '') like '#%'
+  and coalesce(${schema.salesOrders.internalId}, '') not like 'MO-%'
+  and coalesce(${schema.salesOrders.tags}, '') not like '%manual-order%'
   and lower(coalesce(${schema.salesOrders.status}, '')) not in ('cancelled', 'draft')
   and coalesce(${schema.salesOrders.isBooking}, false) = false
   and ${schema.salesOrders.cancelledAt} is null
   and lower(coalesce(${schema.salesOrders.payment}, '')) <> 'refunded'
-  and coalesce(nullif(trim(${schema.salesOrders.invoice}), ''), '') = ''
+  and not (${ORDER_OWNS_LIVE_INVOICE})
+  and not exists (
+    select 1
+      from ${schema.salesInvoices} as linked_sale_invoice
+     where nullif(trim(linked_sale_invoice.shopify_order), '') is not null
+       and (
+         linked_sale_invoice.shopify_order = ${schema.salesOrders.shopifyId}
+         or linked_sale_invoice.shopify_order = ${schema.salesOrders.internalId}
+       )
+  )
   and coalesce(${schema.salesOrders.shopifyStore}, '') <> 'not-in-store'
 )`
 
@@ -403,9 +561,41 @@ const SYNCED_ERP_TWIN = sql`(
   )
 )`
 
-/** A Shopify-imported order; manual ERP orders carry their `MO-…` id in the
- * same column, so a non-null id alone does not mean the sale came from Shopify. */
-const SHOPIFY_ORDER = sql`coalesce(${schema.salesOrders.shopifyId}, '') like '#%'`
+/** A Shopify-imported order. A manual ERP order keeps its `MO-…` internal id
+ * (and manual-order tag) even after it claimed the Shopify display name, so
+ * origin — not the presence of a `#` id — decides the platform. */
+const SHOPIFY_ORDER = sql`(
+  coalesce(${schema.salesOrders.shopifyId}, '') like '#%'
+  and coalesce(${schema.salesOrders.internalId}, '') not like 'MO-%'
+  and coalesce(${schema.salesOrders.tags}, '') not like '%manual-order%'
+)`
+const ERP_ORDER = sql`not (${SHOPIFY_ORDER})`
+
+/** A live sale: not cancelled/draft, not a booking, and not the duplicate ERP
+ * half of a manual order pushed to Shopify and imported back. */
+const LIVE_ORDER = sql`(
+  lower(coalesce(${schema.salesOrders.status}, '')) not in ('cancelled', 'draft')
+  and coalesce(${schema.salesOrders.isBooking}, false) = false
+  and ${schema.salesOrders.cancelledAt} is null
+  and coalesce(${schema.salesOrders.shopifyStore}, '') <> 'not-in-store'
+  and not (${SYNCED_ERP_TWIN})
+)`
+
+/** A live order whose money still counts as sales. Fully refunded orders (and
+ * orders whose linked invoice says refunded) belong to Payment Status only. */
+const REVENUE_ORDER = sql`(
+  ${LIVE_ORDER}
+  and lower(coalesce(${schema.salesOrders.payment}, '')) <> 'refunded'
+  and not exists (
+    select 1
+      from ${schema.salesInvoices} as refunded_order_invoice
+     where refunded_order_invoice.number = ${schema.salesOrders.invoice}
+       and (
+         lower(coalesce(refunded_order_invoice.status, '')) = 'refunded'
+         or lower(coalesce(refunded_order_invoice.payment_status, '')) = 'refunded'
+       )
+  )
+)`
 
 type SourceKey = 'all' | 'shopify' | 'erp'
 
@@ -435,27 +625,36 @@ export type SalesLedgerBucket = {
   erpOrderRevenue: number
   shopifyOrderRevenue: number
   returns: number
+  refunds: number
   revenue: number
   orders: number
   invoiceCount: number
+  /** Gross profit on invoices that carry a full cost basis. */
+  profit: number
   shopifyRevenue: number
   shopifyOrders: number
   shopifyReturns: number
+  shopifyRefunds: number
   erpRevenue: number
   erpOrders: number
   erpReturns: number
+  erpRefunds: number
 }
 
 export async function salesLedgerBuckets(format: string, range: { from: string; to: string }): Promise<Map<string, SalesLedgerBucket>> {
-  const [invoiceRows, orderRows, erpOrderRows, returnRows] = await Promise.all([
-    // Gross invoiced value by platform comes from the invoice (the money
-    // record). Returns are netted off below, not here.
+  const [invoiceRows, orderRows, returnRows, refundRows] = await Promise.all([
+    // Invoiced value is the ERP record. Shopify revenue comes from the order
+    // rows below instead: the Shopify order total is what the customer was
+    // billed, and an invoice built before the amount mapping was fixed can
+    // still carry ₹0. invoiceCount stays on the invoice table because the
+    // Invoices KPI means generated invoices.
     db!
       .select({
         bucket: sql`to_char(${schema.salesInvoices.date}, ${format})`,
-        shopifyGross: sql<number>`coalesce(sum(case when ${SHOPIFY_INVOICE} then grand_total else 0 end), 0)`,
+        shopifyGross: sql<number>`coalesce(sum(case when ${SHOPIFY_INVOICE} and ${STANDALONE_INVOICE} then grand_total else 0 end), 0)`,
         erpGross: sql<number>`coalesce(sum(case when ${ERP_INVOICE} then grand_total else 0 end), 0)`,
         invoiceCount: sql<number>`count(*)`,
+        profit: sql<number>`coalesce(sum(grand_total - coalesce(silver_value, 0) - coalesce(making_charge, 0)) filter (where silver_value is not null and making_charge is not null), 0)`,
       })
       .from(schema.salesInvoices)
       .where(and(
@@ -466,57 +665,37 @@ export async function salesLedgerBuckets(format: string, range: { from: string; 
         NOT_FOREIGN_SHOPIFY,
       ))
       .groupBy(sql`1`),
-    // Order counts come from the order rows, not from invoices: one order can
-    // carry several invoices (a reissue, a split bill) and a manual invoice can
-    // exist without an order, so counting invoices as orders reported 50
-    // "orders" where the Orders KPI (and the Orders page) counted 31. The same
-    // live scope as the KPI applies here.
+    // Orders are the sale record. Every live Shopify order contributes its own
+    // total (invoiced or not), so a stale ₹0 invoice cannot erase a real sale;
+    // uninvoiced ERP orders contribute theirs the same way. Counts and revenue
+    // share this one row set, so the cards, chart and rankings cannot drift.
     db!
       .select({
         bucket: sql`to_char(${schema.salesOrders.date}, ${format})`,
         orders: sql<number>`count(*)`,
         shopifyOrders: sql<number>`count(*) filter (where ${SHOPIFY_ORDER})`,
-        erpOrders: sql<number>`count(*) filter (where not (${SHOPIFY_ORDER}))`,
+        erpOrders: sql<number>`count(*) filter (where ${ERP_ORDER})`,
+        shopifyRevenue: sql<number>`coalesce(sum(case when ${SHOPIFY_ORDER} and ${REVENUE_ORDER} then coalesce(${schema.salesOrders.value}, 0) else 0 end), 0)`,
+        erpRevenue: sql<number>`coalesce(sum(case when ${ERP_ORDER_SALE} and ${REVENUE_ORDER} then coalesce(${schema.salesOrders.value}, 0) else 0 end), 0)`,
       })
       .from(schema.salesOrders)
       .where(and(
         gte(schema.salesOrders.date, range.from),
         sql`${schema.salesOrders.date} < ${range.to}`,
-        sql`coalesce(${schema.salesOrders.status}, '') <> 'cancelled'`,
-        // A booking/quotation and a draft are not completed sales; they must
-        // not inflate Total Orders or the order-summary bars.
-        sql`lower(coalesce(${schema.salesOrders.status}, '')) <> 'draft'`,
-        sql`coalesce(${schema.salesOrders.isBooking}, false) = false`,
-        sql`coalesce(${schema.salesOrders.shopifyStore}, '') <> 'not-in-store'`,
-        sql`not (${SYNCED_ERP_TWIN})`,
-      ))
-      .groupBy(sql`1`),
-    // Uninvoiced orders hold revenue no invoice carries. Their order count is
-    // already in `orderRows`; only their value is added here, split by platform
-    // with the same open-order definitions the order counts use.
-    db!
-      .select({
-        bucket: sql`to_char(${schema.salesOrders.date}, ${format})`,
-        shopifyRevenue: sql<number>`coalesce(sum(case when ${SHOPIFY_ORDER_SALE} then coalesce(${schema.salesOrders.value}, 0) else 0 end), 0)`,
-        erpRevenue: sql<number>`coalesce(sum(case when ${ERP_ORDER_SALE} then coalesce(${schema.salesOrders.value}, 0) else 0 end), 0)`,
-      })
-      .from(schema.salesOrders)
-      .where(and(
-        gte(schema.salesOrders.date, range.from),
-        sql`${schema.salesOrders.date} < ${range.to}`,
-        or(ERP_ORDER_SALE, SHOPIFY_ORDER_SALE),
+        LIVE_ORDER,
       ))
       .groupBy(sql`1`),
     returnSourceBuckets(format, range),
+    refundSourceBuckets(format, range),
   ])
   const map = new Map<string, SalesLedgerBucket>()
   const bucketFor = (key: string) => {
     const existing = map.get(key)
     if (existing) return existing
     const created: SalesLedgerBucket = {
-      gross: 0, erpOrderRevenue: 0, shopifyOrderRevenue: 0, returns: 0, revenue: 0, orders: 0, invoiceCount: 0,
-      shopifyRevenue: 0, shopifyOrders: 0, shopifyReturns: 0,
-      erpRevenue: 0, erpOrders: 0, erpReturns: 0,
+      gross: 0, erpOrderRevenue: 0, shopifyOrderRevenue: 0, returns: 0, refunds: 0, revenue: 0, orders: 0, invoiceCount: 0, profit: 0,
+      shopifyRevenue: 0, shopifyOrders: 0, shopifyReturns: 0, shopifyRefunds: 0,
+      erpRevenue: 0, erpOrders: 0, erpReturns: 0, erpRefunds: 0,
     }
     map.set(key, created)
     return created
@@ -527,17 +706,15 @@ export async function salesLedgerBuckets(format: string, range: { from: string; 
     bucket.erpRevenue = num(r.erpGross)
     bucket.gross = round2(bucket.shopifyRevenue + bucket.erpRevenue)
     bucket.invoiceCount = Number(r.invoiceCount ?? 0)
+    bucket.profit = round2(num(r.profit))
   }
   for (const r of orderRows) {
     const bucket = bucketFor(String(r.bucket ?? ''))
     bucket.orders = Number(r.orders)
     bucket.shopifyOrders = Number(r.shopifyOrders)
     bucket.erpOrders = Number(r.erpOrders)
-  }
-  for (const r of erpOrderRows) {
-    const bucket = bucketFor(String(r.bucket ?? ''))
-    bucket.erpOrderRevenue = num(r.erpRevenue)
     bucket.shopifyOrderRevenue = num(r.shopifyRevenue)
+    bucket.erpOrderRevenue = num(r.erpRevenue)
   }
   for (const [key, value] of returnRows) {
     const bucket = bucketFor(key)
@@ -545,12 +722,19 @@ export async function salesLedgerBuckets(format: string, range: { from: string; 
     bucket.erpReturns = num(value.erp)
     bucket.returns = round2(bucket.shopifyReturns + bucket.erpReturns)
   }
+  for (const [key, value] of refundRows) {
+    const bucket = bucketFor(key)
+    bucket.shopifyRefunds = num(value.shopify)
+    bucket.erpRefunds = num(value.erp)
+    bucket.refunds = round2(bucket.shopifyRefunds + bucket.erpRefunds)
+  }
   for (const bucket of map.values()) {
-    bucket.revenue = round2(bucket.gross + bucket.erpOrderRevenue + bucket.shopifyOrderRevenue - bucket.returns)
-    // Gross by platform plus that platform's uninvoiced orders, less its
-    // returns. An order with an invoice is never added again.
-    bucket.shopifyRevenue = round2(bucket.shopifyRevenue + bucket.shopifyOrderRevenue - bucket.shopifyReturns)
-    bucket.erpRevenue = round2(bucket.erpRevenue + bucket.erpOrderRevenue - bucket.erpReturns)
+    // Shopify is the order total; ERP is its invoices plus its uninvoiced
+    // orders. Returns and settled refunds are netted per platform, so All is
+    // exactly the sum of the two filters and every sale is counted once.
+    bucket.shopifyRevenue = round2(bucket.shopifyRevenue + bucket.shopifyOrderRevenue - bucket.shopifyReturns - bucket.shopifyRefunds)
+    bucket.erpRevenue = round2(bucket.erpRevenue + bucket.erpOrderRevenue - bucket.erpReturns - bucket.erpRefunds)
+    bucket.revenue = round2(bucket.shopifyRevenue + bucket.erpRevenue)
   }
   return map
 }
@@ -562,24 +746,28 @@ export type SalesTotals = Omit<SalesLedgerBucket, 'gross'> & { gross: number }
 export async function salesTotals(range: DashboardRange): Promise<SalesTotals> {
   const buckets = await salesLedgerBuckets(bucketFormat(range), range)
   const totals: SalesTotals = {
-    gross: 0, erpOrderRevenue: 0, shopifyOrderRevenue: 0, returns: 0, revenue: 0, orders: 0, invoiceCount: 0,
-    shopifyRevenue: 0, shopifyOrders: 0, shopifyReturns: 0,
-    erpRevenue: 0, erpOrders: 0, erpReturns: 0,
+    gross: 0, erpOrderRevenue: 0, shopifyOrderRevenue: 0, returns: 0, refunds: 0, revenue: 0, orders: 0, invoiceCount: 0, profit: 0,
+    shopifyRevenue: 0, shopifyOrders: 0, shopifyReturns: 0, shopifyRefunds: 0,
+    erpRevenue: 0, erpOrders: 0, erpReturns: 0, erpRefunds: 0,
   }
   for (const bucket of buckets.values()) {
     totals.gross += bucket.gross
     totals.erpOrderRevenue += bucket.erpOrderRevenue
     totals.shopifyOrderRevenue += bucket.shopifyOrderRevenue
     totals.returns += bucket.returns
+    totals.refunds += bucket.refunds
     totals.revenue += bucket.revenue
     totals.orders += bucket.orders
     totals.invoiceCount += bucket.invoiceCount
+    totals.profit += bucket.profit
     totals.shopifyRevenue += bucket.shopifyRevenue
     totals.shopifyOrders += bucket.shopifyOrders
     totals.shopifyReturns += bucket.shopifyReturns
+    totals.shopifyRefunds += bucket.shopifyRefunds
     totals.erpRevenue += bucket.erpRevenue
     totals.erpOrders += bucket.erpOrders
     totals.erpReturns += bucket.erpReturns
+    totals.erpRefunds += bucket.erpRefunds
   }
   for (const key of Object.keys(totals) as Array<keyof SalesTotals>) {
     totals[key] = round2(totals[key])
@@ -617,6 +805,92 @@ export async function returnSourceBuckets(format: string, range: { from: string;
       sql`${schema.salesReturns.date} < ${range.to}`,
       sql`coalesce(${schema.salesReturns.status}, '') <> 'cancelled'`,
       sql`not (${FOREIGN_RETURN})`,
+      sql`not (${CANCELLED_ORDER_RETURN})`,
+    ))
+    .groupBy(sql`1`)
+  const map = new Map<string, { shopify: number; erp: number }>()
+  for (const r of rows) {
+    const total = num(r.amount)
+    const shopify = num(r.shopifyAmount)
+    map.set(String(r.bucket ?? ''), { shopify, erp: total - shopify })
+  }
+  return map
+}
+
+/**
+ * Settled refunds split by platform, for the sales ledger.
+ *
+ * A refund can move money without a physical return, so credit notes alone
+ * overstated revenue after a partial Shopify refund. Two rules prevent double
+ * counting: a refund already linked to an ERP return is represented by that
+ * credit note, and a fully-refunded invoice/order is already excluded from
+ * gross entirely — neither may reduce revenue a second time. Refunds with no
+ * live order in this ERP are not sales of this ledger and are left out.
+ */
+export async function refundSourceBuckets(format: string, range: { from: string; to: string }) {
+  const refundDate = sql`coalesce(${schema.refunds.processedAt}, ${schema.refunds.createdAt})`
+  const refundAmount = sql<number>`coalesce(nullif(${schema.refunds.refundedAmount}, 0), ${schema.refunds.amount}, 0)`
+  const liveRefundOrder = sql`exists (
+    select 1
+      from ${schema.salesOrders} as refund_order
+     where (
+       refund_order.id = ${schema.refunds.orderId}
+       or (
+         nullif(trim(${schema.refunds.shopifyOrder}), '') is not null
+         and (
+           refund_order.shopify_id = ${schema.refunds.shopifyOrder}
+           or refund_order.internal_id = ${schema.refunds.shopifyOrder}
+         )
+       )
+     )
+       and lower(coalesce(refund_order.status, '')) not in ('cancelled', 'draft')
+       and refund_order.cancelled_at is null
+       and lower(coalesce(refund_order.payment, '')) <> 'refunded'
+  )`
+  // The platform of the SALE, not of the refund record: an ERP-created refund
+  // against a Shopify order is still Shopify money. `source` is only a
+  // fallback for a refund whose order is not in this ERP.
+  const refundShopifyPlatform = sql<boolean>`exists (
+    select 1
+      from ${schema.salesOrders} as refund_platform_order
+     where (
+       refund_platform_order.id = ${schema.refunds.orderId}
+       or (
+         nullif(trim(${schema.refunds.shopifyOrder}), '') is not null
+         and (
+           refund_platform_order.shopify_id = ${schema.refunds.shopifyOrder}
+           or refund_platform_order.internal_id = ${schema.refunds.shopifyOrder}
+         )
+       )
+     )
+       and coalesce(refund_platform_order.shopify_id, '') like '#%'
+       and coalesce(refund_platform_order.internal_id, '') not like 'MO-%'
+       and coalesce(refund_platform_order.tags, '') not like '%manual-order%'
+  )`
+  const shopifyRefund = sql<boolean>`coalesce(${refundShopifyPlatform}, false)`
+  const rows = await db!
+    .select({
+      bucket: sql`to_char(${refundDate}, ${format})`,
+      amount: sql<number>`coalesce(sum(${refundAmount}), 0)`,
+      shopifyAmount: sql<number>`coalesce(sum(case when ${shopifyRefund} then ${refundAmount} else 0 end), 0)`,
+    })
+    .from(schema.refunds)
+    .where(and(
+      sql`lower(coalesce(${schema.refunds.status}, '')) = 'completed'`,
+      sql`${refundAmount} > 0`,
+      sql`coalesce(trim(${schema.refunds.returnId}), '') = ''`,
+      liveRefundOrder,
+      sql`not exists (
+        select 1
+          from ${schema.salesInvoices} as refund_invoice
+         where refund_invoice.number = ${schema.refunds.invoiceNumber}
+           and (
+             lower(coalesce(refund_invoice.status, '')) in ('cancelled', 'refunded')
+             or lower(coalesce(refund_invoice.payment_status, '')) = 'refunded'
+           )
+      )`,
+      sql`${refundDate} >= ${range.from}`,
+      sql`${refundDate} < ${range.to}`,
     ))
     .groupBy(sql`1`)
   const map = new Map<string, { shopify: number; erp: number }>()
@@ -638,6 +912,7 @@ export async function returnBuckets(format: string, range: { from: string; to: s
       sql`${schema.salesReturns.date} < ${range.to}`,
       sql`coalesce(${schema.salesReturns.status}, '') <> 'cancelled'`,
       sql`not (${FOREIGN_RETURN})`,
+      sql`not (${CANCELLED_ORDER_RETURN})`,
     ))
     .groupBy(sql`1`)
   const map = new Map<string, number>()
@@ -661,6 +936,7 @@ async function expenseBuckets(format: string, range: { from: string; to: string 
 
 type SalesPoint = {
   key: string; date: string; label: string; revenue: number; orders: number
+  invoices: number; profit: number
   shopifyRevenue: number; shopifyOrders: number
   erpRevenue: number; erpOrders: number
 }
@@ -679,6 +955,8 @@ async function buildSalesPoints(range: Pick<DashboardRange, 'from' | 'to' | 'day
       label: b.label,
       revenue: round2(num(bucket?.revenue)),
       orders: Number(bucket?.orders ?? 0),
+      invoices: Number(bucket?.invoiceCount ?? 0),
+      profit: round2(num(bucket?.profit)),
       shopifyRevenue: round2(num(bucket?.shopifyRevenue)),
       shopifyOrders: Number(bucket?.shopifyOrders ?? 0),
       erpRevenue: round2(num(bucket?.erpRevenue)),
@@ -698,17 +976,14 @@ dashboardRouter.get('/dashboard/sales-overview', async (req, res) => {
   }
 })
 
-// Per-platform customers and paid orders, used by the KPI/insight cards. The
-// invoice is the transaction boundary for invoiced sales; uninvoiced ERP orders
-// are counted through the order row that holds them. The unique invoice number
-// prevents a retry from adding another row.
+// Per-platform customers and paid orders, used by the KPI/insight cards. A
+// customer is counted from the same rows the sales ledger counts: live orders
+// (Shopify and ERP) plus standalone ERP invoices. Paid orders come from the
+// order/payment flag on those same rows.
 async function customerTotals(range: { from: string; to: string }) {
-  const [rows, erpOrderRows, allCustomers, erpCustomers] = await Promise.all([
+  const [rows, erpOrderRows, shopifyOrderRows, allCustomers, erpCustomers] = await Promise.all([
     db!
       .select({
-        customersShopify: sql<number>`count(distinct case when ${SHOPIFY_INVOICE} then lower(nullif(trim(customer), '')) end)`,
-        paidAll: sql<number>`coalesce(sum(case when lower(coalesce(payment_status, '')) = 'paid' then 1 else 0 end), 0)`,
-        paidShopify: sql<number>`coalesce(sum(case when ${SHOPIFY_INVOICE} and lower(coalesce(payment_status, '')) = 'paid' then 1 else 0 end), 0)`,
         paidErp: sql<number>`coalesce(sum(case when ${ERP_INVOICE} and lower(coalesce(payment_status, '')) = 'paid' then 1 else 0 end), 0)`,
       })
       .from(schema.salesInvoices)
@@ -729,29 +1004,44 @@ async function customerTotals(range: { from: string; to: string }) {
         sql`${schema.salesOrders.date} < ${range.to}`,
         ERP_ORDER_SALE,
       )),
+    db!
+      .select({
+        customers: sql<number>`count(distinct case when nullif(trim(${schema.salesOrders.customer}), '') is not null then lower(trim(${schema.salesOrders.customer})) end)`,
+        paid: sql<number>`coalesce(sum(case when lower(coalesce(${schema.salesOrders.payment}, '')) in ('paid', 'settled', 'completed', 'success') then 1 else 0 end), 0)`,
+      })
+      .from(schema.salesOrders)
+      .where(and(
+        gte(schema.salesOrders.date, range.from),
+        sql`${schema.salesOrders.date} < ${range.to}`,
+        SHOPIFY_ORDER,
+        LIVE_ORDER,
+      )),
     countDistinctCustomers(range, 'all'),
     countDistinctCustomers(range, 'erp'),
   ])
   const r = rows[0]
   const paidErpOrders = num(erpOrderRows[0]?.paid)
+  const shopifyOrders = shopifyOrderRows[0]
+  const paidShopify = num(shopifyOrders?.paid)
   return {
     customersAll: allCustomers,
-    customersShopify: Number(r?.customersShopify ?? 0),
+    customersShopify: Number(shopifyOrders?.customers ?? 0),
     customersErp: erpCustomers,
-    paidAll: num(r?.paidAll) + paidErpOrders,
-    paidShopify: num(r?.paidShopify),
+    paidAll: paidShopify + num(r?.paidErp) + paidErpOrders,
+    paidShopify,
     paidErp: num(r?.paidErp) + paidErpOrders,
   }
 }
 
 /**
  * Distinct customers over every row the Sales Overview counts: invoices (all
- * sales, or ERP only) plus the uninvoiced ERP orders. Counting the two sets
- * separately and adding them would double a customer who has both an invoice
- * and a manual order in the same period.
+ * sales, or ERP only) plus every live order. Counting the two sets separately
+ * and adding them would double a customer who has both an invoice and a manual
+ * order in the same period.
  */
 async function countDistinctCustomers(range: { from: string; to: string }, source: 'all' | 'erp'): Promise<number> {
   const invoiceWhere = source === 'erp' ? ERP_INVOICE : sql`true`
+  const orderWhere = source === 'erp' ? sql`${LIVE_ORDER} and ${ERP_ORDER}` : LIVE_ORDER
   const rows = (await db!.execute(sql`
     select count(distinct c)::int as n
       from (
@@ -768,7 +1058,7 @@ async function countDistinctCustomers(range: { from: string; to: string }, sourc
           from ${schema.salesOrders}
          where ${schema.salesOrders.date} >= ${range.from}
            and ${schema.salesOrders.date} < ${range.to}
-           and ${ERP_ORDER_SALE}
+           and ${orderWhere}
       ) counted
      where c is not null
   `)) as unknown as Array<{ n: number | string }>
@@ -777,13 +1067,10 @@ async function countDistinctCustomers(range: { from: string; to: string }, sourc
 
 async function customerBuckets(format: string, range: { from: string; to: string }) {
   const bucketSql = sql`to_char(${schema.salesInvoices.date}, ${format})`
-  const [rows, erpPaidRows, allCustomers, erpCustomers] = await Promise.all([
+  const [rows, erpPaidRows, shopifyRows, allCustomers, erpCustomers] = await Promise.all([
     db!
       .select({
         bucket: bucketSql,
-        customersShopify: sql<number>`count(distinct case when ${SHOPIFY_INVOICE} then lower(nullif(trim(customer), '')) end)`,
-        paidAll: sql<number>`coalesce(sum(case when lower(coalesce(payment_status, '')) = 'paid' then 1 else 0 end), 0)`,
-        paidShopify: sql<number>`coalesce(sum(case when ${SHOPIFY_INVOICE} and lower(coalesce(payment_status, '')) = 'paid' then 1 else 0 end), 0)`,
         paidErp: sql<number>`coalesce(sum(case when ${ERP_INVOICE} and lower(coalesce(payment_status, '')) = 'paid' then 1 else 0 end), 0)`,
       })
       .from(schema.salesInvoices)
@@ -807,11 +1094,26 @@ async function customerBuckets(format: string, range: { from: string; to: string
         ERP_ORDER_SALE,
       ))
       .groupBy(sql`1`),
+    db!
+      .select({
+        bucket: sql`to_char(${schema.salesOrders.date}, ${format})`,
+        customers: sql<number>`count(distinct case when nullif(trim(${schema.salesOrders.customer}), '') is not null then lower(trim(${schema.salesOrders.customer})) end)`,
+        paid: sql<number>`coalesce(sum(case when lower(coalesce(${schema.salesOrders.payment}, '')) in ('paid', 'settled', 'completed', 'success') then 1 else 0 end), 0)`,
+      })
+      .from(schema.salesOrders)
+      .where(and(
+        gte(schema.salesOrders.date, range.from),
+        sql`${schema.salesOrders.date} < ${range.to}`,
+        SHOPIFY_ORDER,
+        LIVE_ORDER,
+      ))
+      .groupBy(sql`1`),
     distinctCustomersByBucket(format, range, 'all'),
     distinctCustomersByBucket(format, range, 'erp'),
   ])
   const invoiceByBucket = new Map(rows.map((r) => [String(r.bucket ?? ''), r]))
   const erpPaidByBucket = new Map(erpPaidRows.map((r) => [String(r.bucket ?? ''), num(r.paid)]))
+  const shopifyByBucket = new Map(shopifyRows.map((r) => [String(r.bucket ?? ''), r]))
   const map = new Map<string, {
     customersAll: number; customersShopify: number; customersErp: number
     paidAll: number; paidShopify: number; paidErp: number
@@ -820,29 +1122,33 @@ async function customerBuckets(format: string, range: { from: string; to: string
     ...invoiceByBucket.keys(),
     ...allCustomers.keys(),
     ...erpPaidByBucket.keys(),
+    ...shopifyByBucket.keys(),
   ])
   for (const key of keys) {
     const inv = invoiceByBucket.get(key)
     const erpPaid = erpPaidByBucket.get(key) ?? 0
+    const shopify = shopifyByBucket.get(key)
+    const paidShopify = num(shopify?.paid)
     map.set(key, {
       customersAll: allCustomers.get(key) ?? 0,
-      customersShopify: Number(inv?.customersShopify ?? 0),
+      customersShopify: Number(shopify?.customers ?? 0),
       customersErp: erpCustomers.get(key) ?? 0,
-      paidAll: num(inv?.paidAll) + erpPaid,
-      paidShopify: num(inv?.paidShopify),
+      paidAll: paidShopify + num(inv?.paidErp) + erpPaid,
+      paidShopify,
       paidErp: num(inv?.paidErp) + erpPaid,
     })
   }
   return map
 }
 
-/** Per-bucket distinct customers, including the uninvoiced ERP orders. */
+/** Per-bucket distinct customers, including every live order. */
 async function distinctCustomersByBucket(
   format: string,
   range: { from: string; to: string },
   source: 'all' | 'erp',
 ): Promise<Map<string, number>> {
   const invoiceWhere = source === 'erp' ? ERP_INVOICE : sql`true`
+  const orderWhere = source === 'erp' ? sql`${LIVE_ORDER} and ${ERP_ORDER}` : LIVE_ORDER
   const rows = (await db!.execute(sql`
     select bucket, count(distinct c)::int as n
       from (
@@ -861,7 +1167,7 @@ async function distinctCustomersByBucket(
           from ${schema.salesOrders}
          where ${schema.salesOrders.date} >= ${range.from}
            and ${schema.salesOrders.date} < ${range.to}
-           and ${ERP_ORDER_SALE}
+           and ${orderWhere}
       ) counted
      where c is not null
      group by 1
@@ -1618,17 +1924,17 @@ dashboardRouter.get('/dashboard/payment-status', async (req, res) => {
          and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')
        group by ${schema.payments.invoice}
     )`
-    // Refunds come from the two places the app records them: negative payment
-    // entries (ERP credit notes) and completed Shopify refunds. They never
-    // overlap for one refund, and a full-refund invoice is handled separately.
+    // Refunds come from the two places the app records them: refunded payment
+    // entries (negative reversal rows, or an original row flipped to refunded)
+    // and completed Shopify refunds. They never overlap for one refund, and a
+    // full-refund invoice is handled separately.
     const refundSub = sql`(
       select invoice, sum(amount) as refunded
         from (
           select ${schema.payments.invoice} as invoice,
-                 -coalesce(${schema.payments.amount}, 0) as amount
+                 abs(coalesce(${schema.payments.amount}, 0)) as amount
             from ${schema.payments}
-           where coalesce(${schema.payments.amount}, 0) < 0
-             and lower(coalesce(${schema.payments.status}, '')) = 'refunded'
+           where lower(coalesce(${schema.payments.status}, '')) = 'refunded'
              and ${schema.payments.invoice} is not null
           union all
           select ${schema.refunds.invoiceNumber} as invoice,
@@ -1639,16 +1945,56 @@ dashboardRouter.get('/dashboard/payment-status', async (req, res) => {
         ) refund_rows
        group by invoice
     )`
+    // Shopify invoices mirror their order, so the invoice row reports the
+    // order total the customer was billed. Older imports left grand_total at
+    // ₹0 even though the order carried the real amount; Payment Status must
+    // read the same number the sales cards do. ERP invoices keep their own
+    // total.
+    const billedInvoiceTotal = sql`case
+      when ${SHOPIFY_INVOICE} then coalesce((
+        select linked_order.value
+          from ${schema.salesOrders} as linked_order
+         where linked_order.invoice = ${schema.salesInvoices.number}
+         limit 1
+      ), ${schema.salesInvoices.grandTotal}, 0)
+      else coalesce(${schema.salesInvoices.grandTotal}, 0)
+    end`
+    // A Shopify invoice is a copy of its order. Older syncs left the copy
+    // saying "paid" after the order moved back to pending (or was only partly
+    // paid); in that case the order's financial state is authoritative. ERP
+    // invoices are the financial record for a manual order, so they keep the
+    // invoice-level flag.
+    const linkedOrderExists = sql`exists (
+      select 1 from ${schema.salesOrders} as linked_payment_order
+       where linked_payment_order.invoice = ${schema.salesInvoices.number}
+    )`
+    const linkedOrderPaid = sql`exists (
+      select 1 from ${schema.salesOrders} as linked_payment_order
+       where linked_payment_order.invoice = ${schema.salesInvoices.number}
+         and lower(coalesce(linked_payment_order.payment, '')) in ('paid', 'settled', 'completed', 'success')
+    )`
+    const linkedOrderFailed = sql`exists (
+      select 1 from ${schema.salesOrders} as linked_payment_order
+       where linked_payment_order.invoice = ${schema.salesInvoices.number}
+         and lower(coalesce(linked_payment_order.payment, '')) in ('failed', 'declined', 'error')
+    )`
     const today = localDayStart(0)
     const [rows, ledger] = await Promise.all([
       db!.execute(sql`
         with invoice_rows as (
           select
             'invoice'::text as row_kind,
-            coalesce(${schema.salesInvoices.grandTotal}, 0) as grand_total,
+            ${billedInvoiceTotal} as grand_total,
             (lower(coalesce(${schema.salesInvoices.status}, '')) = 'refunded'
-              or lower(coalesce(${schema.salesInvoices.paymentStatus}, '')) = 'refunded') as is_refunded,
+              or lower(coalesce(${schema.salesInvoices.paymentStatus}, '')) = 'refunded'
+              or exists (
+                select 1
+                  from ${schema.salesOrders} as refunded_linked_order
+                 where refunded_linked_order.invoice = ${schema.salesInvoices.number}
+                   and lower(coalesce(refunded_linked_order.payment, '')) = 'refunded'
+              )) as is_refunded,
             (lower(coalesce(${schema.salesInvoices.paymentStatus}, '')) in ('failed', 'declined', 'error')
+              or (${SHOPIFY_INVOICE} and ${linkedOrderFailed})
               or exists (
                 select 1
                   from ${schema.payments} as failed_payment
@@ -1659,11 +2005,22 @@ dashboardRouter.get('/dashboard/payment-status', async (req, res) => {
               or lower(coalesce(${schema.salesInvoices.paymentStatus}, '')) = 'overdue'
               or (${schema.salesInvoices.dueDate} is not null and ${schema.salesInvoices.dueDate} < ${today})) as is_overdue,
             case
+              when ${SHOPIFY_INVOICE} and ${linkedOrderExists}
+                then case when ${linkedOrderPaid}
+                  then ${billedInvoiceTotal}
+                  else least(${billedInvoiceTotal}, coalesce(p.paid, 0))
+                end
               when lower(coalesce(${schema.salesInvoices.paymentStatus}, '')) = 'paid'
                 or lower(coalesce(${schema.salesInvoices.status}, '')) = 'paid'
-                then coalesce(${schema.salesInvoices.grandTotal}, 0)
+                or exists (
+                  select 1
+                    from ${schema.salesOrders} as paid_linked_order
+                   where paid_linked_order.invoice = ${schema.salesInvoices.number}
+                     and lower(coalesce(paid_linked_order.payment, '')) in ('paid', 'settled', 'completed', 'success')
+                )
+                then ${billedInvoiceTotal}
               else least(
-                coalesce(${schema.salesInvoices.grandTotal}, 0),
+                ${billedInvoiceTotal},
                 coalesce(p.paid, 0)
               )
             end as collected,
@@ -1675,6 +2032,7 @@ dashboardRouter.get('/dashboard/payment-status', async (req, res) => {
             and ${schema.salesInvoices.date} < ${range.to}
             and coalesce(${schema.salesInvoices.status}, '') <> 'cancelled'
             and ${NOT_FOREIGN_SHOPIFY}
+            and ${CANCELLED_ORDER_INVOICE}
             and ${sourceWhere(source)}
         ), order_rows as (
           select
@@ -1716,7 +2074,7 @@ dashboardRouter.get('/dashboard/payment-status', async (req, res) => {
           count(*) filter (where not is_refunded and grand_total > collected and not is_failed and is_overdue) as overdue_count,
           coalesce(sum(case when not is_refunded and grand_total > collected and not is_failed and not is_overdue then grand_total - collected else 0 end), 0) as pending,
           count(*) filter (where not is_refunded and grand_total > collected and not is_failed and not is_overdue) as pending_count,
-          coalesce(sum(case when row_kind = 'invoice' and is_refunded then grand_total else 0 end), 0) as refunded_invoice_gross
+          coalesce(sum(case when is_refunded then grand_total else 0 end), 0) as refunded_gross
         from calc
       `) as unknown as Promise<Array<Record<string, unknown>>>,
       salesTotals(range),
@@ -1746,7 +2104,7 @@ dashboardRouter.get('/dashboard/payment-status', async (req, res) => {
       invoiceGross: round2(ledger.gross),
       erpOrderRevenue: round2(ledger.erpOrderRevenue),
       returns: round2(ledger.returns),
-      refundedInvoiceGross: round2(num(r.refunded_invoice_gross)),
+      refundedInvoiceGross: round2(num(r.refunded_gross)),
     })
   } catch (err) {
     logger.error({ err: err instanceof Error ? err.message : 'Unknown error' }, 'dashboard payment status failed')
@@ -1977,12 +2335,18 @@ dashboardRouter.get('/dashboard/activities', async (req, res) => {
         : sql`true`,
     )
 
-    // Count total in range (for "Showing X of total")
-    const [totalAct, totalAud] = await Promise.all([
-      db!.select({ n: sql<number>`count(*)` }).from(schema.activityLogs).where(actWindow),
-      db!.select({ n: sql<number>`count(*)` }).from(schema.auditLogs).where(audWindow),
-    ])
-    const total = Number(totalAct[0]?.n ?? 0) + Number(totalAud[0]?.n ?? 0)
+    // Count total in range only for the paged Activity Log ("Showing X of
+    // total"). The header bell and the dashboard widget fetch a handful of
+    // recent rows and never read `total`, so `count=0` skips two full scans on
+    // every page load.
+    let total = 0
+    if (q.count !== '0' && q.count !== 'false') {
+      const [totalAct, totalAud] = await Promise.all([
+        db!.select({ n: sql<number>`count(*)` }).from(schema.activityLogs).where(actWindow),
+        db!.select({ n: sql<number>`count(*)` }).from(schema.auditLogs).where(audWindow),
+      ])
+      total = Number(totalAct[0]?.n ?? 0) + Number(totalAud[0]?.n ?? 0)
+    }
 
     const actSelect = db!
       .select({
@@ -2276,12 +2640,23 @@ dashboardRouter.get('/dashboard/financial', async (req, res) => {
         .from(schema.salesInvoices)
         .where(and(OUTSTANDING_WHERE, NOT_VOIDED, NOT_FOREIGN_SHOPIFY)),
       db!
-        .select({ invoice: schema.payments.invoice, paid: sql<number>`coalesce(sum(coalesce(amount, 0)), 0)` })
+        .select({
+          invoice: schema.payments.invoice,
+          paid: sql<number>`coalesce(sum(case
+            when coalesce(${schema.payments.amount}, 0) > 0
+              and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')
+              then ${schema.payments.amount}
+            when coalesce(${schema.payments.amount}, 0) < 0
+              and lower(coalesce(${schema.payments.gateway}, '')) = 'return'
+              then abs(${schema.payments.amount})
+            else 0
+          end), 0)`,
+        })
         .from(schema.payments)
-        .where(and(
-          sql`coalesce(${schema.payments.amount}, 0) > 0`,
-          sql`lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')`,
-        ))
+        .where(sql`(coalesce(${schema.payments.amount}, 0) > 0
+            and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid'))
+          or (coalesce(${schema.payments.amount}, 0) < 0
+            and lower(coalesce(${schema.payments.gateway}, '')) = 'return')`)
         .groupBy(schema.payments.invoice),
     ])
 
@@ -2424,12 +2799,23 @@ dashboardRouter.get('/dashboard/aging', async (_req, res) => {
         .from(schema.salesInvoices)
         .where(and(OUTSTANDING_WHERE, NOT_VOIDED, NOT_FOREIGN_SHOPIFY)),
       db!
-        .select({ invoice: schema.payments.invoice, paid: sql<number>`coalesce(sum(coalesce(amount, 0)), 0)` })
+        .select({
+          invoice: schema.payments.invoice,
+          paid: sql<number>`coalesce(sum(case
+            when coalesce(${schema.payments.amount}, 0) > 0
+              and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')
+              then ${schema.payments.amount}
+            when coalesce(${schema.payments.amount}, 0) < 0
+              and lower(coalesce(${schema.payments.gateway}, '')) = 'return'
+              then abs(${schema.payments.amount})
+            else 0
+          end), 0)`,
+        })
         .from(schema.payments)
-        .where(and(
-          sql`coalesce(${schema.payments.amount}, 0) > 0`,
-          sql`lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')`,
-        ))
+        .where(sql`(coalesce(${schema.payments.amount}, 0) > 0
+            and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid'))
+          or (coalesce(${schema.payments.amount}, 0) < 0
+            and lower(coalesce(${schema.payments.gateway}, '')) = 'return')`)
         .groupBy(schema.payments.invoice),
     ])
     const paidByInvoice = new Map(paidRows.map((r) => [r.invoice ?? '', num(r.paid)]))
@@ -2511,12 +2897,23 @@ dashboardRouter.get('/dashboard/aging/invoices', async (req, res) => {
       // Same paid basis as the bucket totals, so a row's amount always adds
       // back up to the bucket it was expanded from.
       db!
-        .select({ invoice: schema.payments.invoice, paid: sql<number>`coalesce(sum(coalesce(amount, 0)), 0)` })
+        .select({
+          invoice: schema.payments.invoice,
+          paid: sql<number>`coalesce(sum(case
+            when coalesce(${schema.payments.amount}, 0) > 0
+              and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')
+              then ${schema.payments.amount}
+            when coalesce(${schema.payments.amount}, 0) < 0
+              and lower(coalesce(${schema.payments.gateway}, '')) = 'return'
+              then abs(${schema.payments.amount})
+            else 0
+          end), 0)`,
+        })
         .from(schema.payments)
-        .where(and(
-          sql`coalesce(${schema.payments.amount}, 0) > 0`,
-          sql`lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid')`,
-        ))
+        .where(sql`(coalesce(${schema.payments.amount}, 0) > 0
+            and lower(coalesce(${schema.payments.status}, '')) in ('success', 'settled', 'paid'))
+          or (coalesce(${schema.payments.amount}, 0) < 0
+            and lower(coalesce(${schema.payments.gateway}, '')) = 'return')`)
         .groupBy(schema.payments.invoice),
     ])
     const paidByInvoice = new Map(paidRows.map((r) => [r.invoice ?? '', num(r.paid)]))
@@ -2549,7 +2946,9 @@ dashboardRouter.get('/dashboard/aging/invoices', async (req, res) => {
 dashboardRouter.get('/dashboard/profit', async (req, res) => {
   if (!requireDb(res)) return
   try {
-    const months = Math.min(24, Math.max(3, Number(req.query.months) || 12))
+    const query = req.query as Record<string, unknown>
+    const months = Math.min(24, Math.max(3, Number(query.months) || 12))
+    const locationId = typeof query.locationId === 'string' ? query.locationId.trim() : ''
 
     // Build the last N months (oldest first) keyed by YYYY-MM in IST
     const monthKeys: string[] = []
@@ -2559,32 +2958,222 @@ dashboardRouter.get('/dashboard/profit', async (req, res) => {
       d.setMonth(d.getMonth() - i)
       monthKeys.push(`${d.getFullYear()}-${pad(d.getMonth() + 1)}`)
     }
-    // Aggregated in SQL: monthly revenue/COGS, returns, purchases and the
-    // expense breakdown are grouped server-side, so the profit report no
-    // longer scans every invoice, expense and purchase row in JS.
     const firstMonth = `${monthKeys[0]}-01T00:00:00`
     const lastMonth = monthKeys[monthKeys.length - 1]
+    const [lastYear, lastMonthNumber] = lastMonth.split('-').map(Number)
+    const upperBound = new Date(lastYear, lastMonthNumber, 1)
+    const lastExclusive = `${upperBound.getFullYear()}-${pad(upperBound.getMonth() + 1)}-01T00:00:00`
+
     const invoiceMonth = sql<string>`to_char(${schema.salesInvoices.date}, 'YYYY-MM')`
     const returnMonth = sql<string>`to_char(${schema.salesReturns.date}, 'YYYY-MM')`
     const expenseMonth = sql<string>`to_char(${schema.expenses.date}, 'YYYY-MM')`
     const purchaseMonth = sql<string>`to_char(${schema.purchaseInvoices.date}, 'YYYY-MM')`
 
-    const [invoiceRows, returnRows, expenseRows, purchaseRows] = await Promise.all([
+    // Drafts and voided invoices never sold anything. A purchase invoice is
+    // inventory, NOT a sale: bulk receipts must never appear as negative COGS.
+    const activeInvoice = sql`lower(coalesce(${schema.salesInvoices.status}, '')) not in ('cancelled', 'refunded', 'draft', 'deleted') and lower(coalesce(${schema.salesInvoices.paymentStatus}, '')) <> 'refunded'`
+    const invoiceLocationFilter = locationId
+      ? sql`(
+          exists (select 1 from ${schema.salesInvoiceItems} filter_item where filter_item.invoice_id = ${schema.salesInvoices.id} and filter_item.location_id = ${locationId})
+          or exists (select 1 from ${schema.salesOrders} filter_order where filter_order.shopify_id = ${schema.salesInvoices.shopifyOrder} and filter_order.location_id = ${locationId})
+        )`
+      : undefined
+    const invoiceWhere = and(
+      gte(schema.salesInvoices.date, firstMonth),
+      lt(schema.salesInvoices.date, lastExclusive),
+      activeInvoice,
+      NOT_FOREIGN_SHOPIFY,
+      ...(locationId ? [invoiceLocationFilter] : []),
+    )
+
+    const [invoiceRows, products, variants] = await Promise.all([
       db!
         .select({
-          m: invoiceMonth,
-          revenue: sql<number>`coalesce(sum(grand_total), 0)`,
-          cogs: sql<number>`coalesce(sum(coalesce(silver_value, 0) + coalesce(making_charge, 0)), 0)`,
-          count: sql<number>`count(*)`,
+          id: schema.salesInvoices.id,
+          month: invoiceMonth,
+          subtotal: schema.salesInvoices.subtotal,
+          grandTotal: schema.salesInvoices.grandTotal,
+          discount: schema.salesInvoices.discount,
+          gst: schema.salesInvoices.gst,
+          shopifyOrder: schema.salesInvoices.shopifyOrder,
         })
         .from(schema.salesInvoices)
-        .where(and(gte(schema.salesInvoices.date, firstMonth), sql`${invoiceMonth} <= ${lastMonth}`))
-        .groupBy(invoiceMonth),
+        .where(invoiceWhere),
       db!
-        .select({ m: returnMonth, amount: sql<number>`coalesce(sum(coalesce(amount, 0)), 0)` })
-        .from(schema.salesReturns)
-        .where(gte(schema.salesReturns.date, firstMonth))
-        .groupBy(returnMonth),
+        .select({
+          id: schema.products.id,
+          sku: schema.products.sku,
+          name: schema.products.name,
+          costPrice: schema.products.costPrice,
+          sellingPrice: schema.products.sellingPrice,
+        })
+        .from(schema.products),
+      db!
+        .select({
+          id: schema.productVariants.id,
+          productId: schema.productVariants.productId,
+          sku: schema.productVariants.sku,
+          costPrice: schema.productVariants.costPrice,
+          title: schema.productVariants.title,
+        })
+        .from(schema.productVariants),
+    ])
+
+    const costIndex = buildCostIndex(products, variants)
+    const variantTitles = new Map(variants.map((v) => [v.id, String(v.title ?? '')]))
+    const invoicesById = new Map(invoiceRows.map((r) => [r.id, r]))
+    const invoiceIds = invoiceRows.map((r) => r.id)
+
+    // The store of an old invoice lives on its sales order, not on the header.
+    const orderRefs = [...new Set(invoiceRows.map((r) => String(r.shopifyOrder ?? '')).filter(Boolean))]
+    const orderLocations = orderRefs.length
+      ? new Map(
+          (await db!
+            .select({ shopifyId: schema.salesOrders.shopifyId, locationId: schema.salesOrders.locationId })
+            .from(schema.salesOrders)
+            .where(inArray(schema.salesOrders.shopifyId, orderRefs)))
+            .map((r) => [String(r.shopifyId ?? ''), String(r.locationId ?? '')]),
+        )
+      : new Map<string, string>()
+
+    const itemRows = invoiceIds.length
+      ? await db!
+          .select({
+            invoiceId: schema.salesInvoiceItems.invoiceId,
+            sku: schema.salesInvoiceItems.sku,
+            product: schema.salesInvoiceItems.product,
+            variantId: schema.salesInvoiceItems.variantId,
+            qty: schema.salesInvoiceItems.qty,
+            amount: schema.salesInvoiceItems.amount,
+            locationId: schema.salesInvoiceItems.locationId,
+          })
+          .from(schema.salesInvoiceItems)
+          .where(inArray(schema.salesInvoiceItems.invoiceId, invoiceIds))
+      : []
+
+    // Revenue is ex-GST: line taxable amounts less the invoice's discount
+    // backed out of GST. COGS is ex-GST too: qty × purchased unit cost.
+    const taxableByMonth = new Map<string, number>()
+    const cogsByMonth = new Map<string, number>()
+    const uncostedByMonth = new Map<string, number>()
+    const discountByMonth = new Map<string, number>()
+    const includedInvoices = new Map<string, string>()
+    const bestSellerMap = new Map<string, {
+      sku: string
+      name: string
+      variant: string | null
+      qty: number
+      revenue: number
+      cogs: number
+    }>()
+
+    for (const item of itemRows) {
+      const invoice = invoicesById.get(item.invoiceId)
+      if (!invoice) continue
+      if (locationId) {
+        const itemLocation = String(item.locationId ?? '')
+        const orderLocation = orderLocations.get(String(invoice.shopifyOrder ?? '')) ?? ''
+        if (itemLocation !== locationId && (itemLocation || orderLocation !== locationId)) continue
+      }
+      const month = String(invoice.month ?? '')
+      const qty = num(item.qty)
+      const amount = num(item.amount)
+      const unitCost = resolveUnitCost({ sku: item.sku, variantId: item.variantId }, costIndex)
+      const cogs = lineCogs(qty, unitCost)
+
+      taxableByMonth.set(month, (taxableByMonth.get(month) ?? 0) + amount)
+      cogsByMonth.set(month, (cogsByMonth.get(month) ?? 0) + cogs)
+      uncostedByMonth.set(month, (uncostedByMonth.get(month) ?? 0) + (unitCost > 0 ? 0 : 1))
+      includedInvoices.set(invoice.id, month)
+
+      const sku = String(item.sku ?? '').trim() || String(item.product ?? '').trim()
+      if (!sku) continue
+      const variant = item.variantId ? variantTitles.get(item.variantId) ?? null : null
+      const key = `${sku.toLowerCase()}|${variant ?? ''}`
+      const row = bestSellerMap.get(key) ?? {
+        sku,
+        name: String(item.product ?? sku),
+        variant,
+        qty: 0,
+        revenue: 0,
+        cogs: 0,
+      }
+      row.qty += qty
+      row.revenue += amount
+      row.cogs += cogs
+      bestSellerMap.set(key, row)
+    }
+
+    for (const id of includedInvoices.keys()) {
+      const invoice = invoicesById.get(id)
+      if (!invoice) continue
+      const month = String(invoice.month ?? '')
+      discountByMonth.set(
+        month,
+        (discountByMonth.get(month) ?? 0) + exGstAmount(num(invoice.discount), invoice.gst == null ? 3 : num(invoice.gst)),
+      )
+    }
+
+    const returnLocationFilter = locationId
+      ? sql`(
+          exists (select 1 from ${schema.salesInvoiceItems} return_item where return_item.invoice_id = ${schema.salesReturns.invoiceId} and return_item.location_id = ${locationId})
+          or exists (select 1 from ${schema.salesOrders} return_order where return_order.shopify_id = ${schema.salesReturns.order} and return_order.location_id = ${locationId})
+          or exists (
+            select 1 from ${schema.salesInvoices} credit_invoice
+            join ${schema.salesOrders} credit_order on credit_order.shopify_id = credit_invoice.shopify_order
+            where credit_invoice.id = ${schema.salesReturns.invoiceId} and credit_order.location_id = ${locationId}
+          )
+        )`
+      : undefined
+    const returnRows = await db!
+      .select({
+        month: returnMonth,
+        amount: schema.salesReturns.amount,
+        returnItems: schema.salesReturns.returnItems,
+        invoiceGst: schema.salesInvoices.gst,
+      })
+      .from(schema.salesReturns)
+      .leftJoin(schema.salesInvoices, eq(schema.salesInvoices.id, schema.salesReturns.invoiceId))
+      .where(and(
+        gte(schema.salesReturns.date, firstMonth),
+        lt(schema.salesReturns.date, lastExclusive),
+        sql`lower(coalesce(${schema.salesReturns.status}, '')) <> 'cancelled'`,
+        sql`not (${FOREIGN_RETURN})`,
+        ...(locationId ? [returnLocationFilter] : []),
+      ))
+
+    const returnedRevenueByMonth = new Map<string, number>()
+    const returnedCogsByMonth = new Map<string, number>()
+    for (const ret of returnRows) {
+      const month = String(ret.month ?? '')
+      const gst = ret.invoiceGst == null ? 3 : num(ret.invoiceGst)
+      const netReturn = exGstAmount(num(ret.amount), gst)
+      const returnedCogs = returnCogs(ret.returnItems, costIndex)
+      returnedRevenueByMonth.set(month, (returnedRevenueByMonth.get(month) ?? 0) + netReturn)
+      returnedCogsByMonth.set(month, (returnedCogsByMonth.get(month) ?? 0) + returnedCogs)
+
+      // A credit note reverses the SKU's revenue and the cost of the units it
+      // put back, so the best-seller ranking stays in step with the top KPIs.
+      for (const line of parseReturnItems(ret.returnItems)) {
+        // returnItems[].amount is the ex-GST line value captured at return time
+        // (the HEADER's `amount` is now GST-inclusive). Do not back out GST twice.
+        const returnedLineRevenue = line.amount ? num(line.amount) : 0
+        const returnedLineCogs = lineCogs(line.qty, resolveUnitCost({ sku: line.sku }, costIndex))
+        // One credit-note line belongs to one bucket. Applying it to every
+        // variant bucket sharing a parent SKU would reverse the same sale twice.
+        for (const [key, row] of bestSellerMap) {
+          if (!key.startsWith(`${line.sku}|`)) continue
+          const fallbackRevenue = row.qty > 0 ? (row.revenue / row.qty) * line.qty : 0
+          row.qty -= line.qty
+          row.revenue = round2(row.revenue - (returnedLineRevenue || fallbackRevenue))
+          row.cogs = round2(row.cogs - returnedLineCogs)
+          bestSellerMap.set(key, row)
+          break
+        }
+      }
+    }
+
+    const [expenseRows, purchaseRows] = await Promise.all([
       db!
         .select({
           m: expenseMonth,
@@ -2592,17 +3181,19 @@ dashboardRouter.get('/dashboard/profit', async (req, res) => {
           amount: sql<number>`coalesce(sum(coalesce(amount, 0)), 0)`,
         })
         .from(schema.expenses)
-        .where(gte(schema.expenses.date, firstMonth))
+        .where(and(gte(schema.expenses.date, firstMonth), lt(schema.expenses.date, lastExclusive)))
         .groupBy(expenseMonth, sql`coalesce(${schema.expenses.category}, 'Other')`),
       db!
         .select({ m: purchaseMonth, cost: sql<number>`coalesce(sum(coalesce(cost, 0)), 0)` })
         .from(schema.purchaseInvoices)
-        .where(gte(schema.purchaseInvoices.date, firstMonth))
+        .where(and(
+          gte(schema.purchaseInvoices.date, firstMonth),
+          lt(schema.purchaseInvoices.date, lastExclusive),
+          locationId ? eq(schema.purchaseInvoices.locationId, locationId) : undefined,
+        ))
         .groupBy(purchaseMonth),
     ])
 
-    const invoicesByMonth = new Map(invoiceRows.map((r) => [String(r.m ?? ''), r]))
-    const returnsByMonth = new Map(returnRows.map((r) => [String(r.m ?? ''), num(r.amount)]))
     const purchasesByMonth = new Map(purchaseRows.map((r) => [String(r.m ?? ''), num(r.cost)]))
     const expensesByMonth = new Map<string, number>()
     const expenseByCategory = new Map<string, number>()
@@ -2613,52 +3204,56 @@ dashboardRouter.get('/dashboard/profit', async (req, res) => {
       expenseByCategory.set(cat, (expenseByCategory.get(cat) ?? 0) + num(e.amount))
     }
 
+    const invoiceCountByMonth = new Map<string, number>()
+    for (const invoice of invoiceRows) {
+      const month = String(invoice.month ?? '')
+      invoiceCountByMonth.set(month, (invoiceCountByMonth.get(month) ?? 0) + 1)
+      // Legacy/header-only invoices have no item rows to derive revenue from;
+      // use the stored grand total backed out of GST rather than losing the sale.
+      if (!includedInvoices.has(invoice.id)) {
+        const gst = invoice.gst == null ? 3 : num(invoice.gst)
+        taxableByMonth.set(
+          month,
+          (taxableByMonth.get(month) ?? 0) + exGstAmount(num(invoice.grandTotal), gst),
+        )
+      }
+    }
+
     const monthly = monthKeys.map((m) => {
-      const inv = invoicesByMonth.get(m)
-      const revenue = num(inv?.revenue) - (returnsByMonth.get(m) ?? 0)
-      const cogs = num(inv?.cogs)
+      const revenue = round2(
+        (taxableByMonth.get(m) ?? 0) - (discountByMonth.get(m) ?? 0) - (returnedRevenueByMonth.get(m) ?? 0),
+      )
+      const cogs = round2((cogsByMonth.get(m) ?? 0) - (returnedCogsByMonth.get(m) ?? 0))
       const exp = expensesByMonth.get(m) ?? 0
       const purchases = purchasesByMonth.get(m) ?? 0
       return {
         month: m,
-        revenue: round2(revenue),
-        cogs: round2(cogs),
+        revenue,
+        cogs,
         grossProfit: round2(revenue - cogs),
         grossMargin: revenue > 0 ? round2(((revenue - cogs) / revenue) * 100) : 0,
         expenses: round2(exp),
         purchases: round2(purchases),
+        returns: round2(returnedRevenueByMonth.get(m) ?? 0),
+        uncostedLines: uncostedByMonth.get(m) ?? 0,
         netProfit: round2(revenue - cogs - exp),
-        invoices: Number(inv?.count ?? 0),
+        invoices: invoiceCountByMonth.get(m) ?? 0,
       }
     })
 
-    // Best sellers by profit contribution: grouped in SQL over all invoice
-    // items (key = SKU when present, else the product name); item profit is
-    // amount minus metal value (weight × rate).
-    const itemKey = sql<string>`coalesce(nullif(${schema.salesInvoiceItems.sku}, ''), ${schema.salesInvoiceItems.product}, '')`
-    const itemProfit = sql<number>`coalesce(sum(coalesce(${schema.salesInvoiceItems.amount}, 0) - coalesce(${schema.salesInvoiceItems.weight}, 0) * coalesce(${schema.salesInvoiceItems.silverRate}, 0)), 0)`
-    const bestSellerRows = await db!
-      .select({
-        sku: itemKey,
-        name: sql<string>`coalesce(max(${schema.salesInvoiceItems.product}), max(${schema.salesInvoiceItems.sku}), '')`,
-        qty: sql<number>`coalesce(sum(coalesce(${schema.salesInvoiceItems.qty}, 0)), 0)`,
-        revenue: sql<number>`coalesce(sum(coalesce(${schema.salesInvoiceItems.amount}, 0)), 0)`,
-        profit: itemProfit,
-      })
-      .from(schema.salesInvoiceItems)
-      .where(sql`${itemKey} <> ''`)
-      .groupBy(itemKey)
-      .orderBy(sql`${itemProfit} desc`)
-      .limit(10)
-    const bestSellers = bestSellerRows.map((r) => ({
-      sku: r.sku,
-      name: r.name,
-      qty: num(r.qty),
-      revenue: round2(num(r.revenue)),
-      profit: round2(num(r.profit)),
-    }))
+    const bestSellers = [...bestSellerMap.values()]
+      .map((row) => ({
+        sku: row.sku,
+        name: row.name,
+        variant: row.variant,
+        qty: row.qty,
+        revenue: round2(row.revenue),
+        profit: round2(row.revenue - row.cogs),
+      }))
+      .filter((row) => row.qty > 0 || row.revenue !== 0)
+      .sort((a, b) => b.profit - a.profit)
+      .slice(0, 10)
 
-    // Expense breakdown for the period (already grouped by month + category)
     const expenseBreakdown = [...expenseByCategory.entries()]
       .map(([category, amount]) => ({ category, amount: round2(amount) }))
       .sort((a, b) => b.amount - a.amount)
@@ -2666,26 +3261,44 @@ dashboardRouter.get('/dashboard/profit', async (req, res) => {
     const totals = monthly.reduce(
       (acc, m) => ({
         revenue: acc.revenue + m.revenue,
+        cogs: acc.cogs + m.cogs,
         grossProfit: acc.grossProfit + m.grossProfit,
         expenses: acc.expenses + m.expenses,
         netProfit: acc.netProfit + m.netProfit,
+        returns: acc.returns + m.returns,
+        uncostedLines: acc.uncostedLines + m.uncostedLines,
       }),
-      { revenue: 0, grossProfit: 0, expenses: 0, netProfit: 0 },
+      { revenue: 0, cogs: 0, grossProfit: 0, expenses: 0, netProfit: 0, returns: 0, uncostedLines: 0 },
     )
 
     res.json({
       months: monthly,
       totals: {
         revenue: round2(totals.revenue),
+        cogs: round2(totals.cogs),
         grossProfit: round2(totals.grossProfit),
         expenses: round2(totals.expenses),
         netProfit: round2(totals.netProfit),
+        returns: round2(totals.returns),
+        uncostedLines: totals.uncostedLines,
         grossMargin: totals.revenue > 0 ? round2((totals.grossProfit / totals.revenue) * 100) : 0,
       },
       bestSellers,
       expenseBreakdown,
+      costAnomalies: products
+        .filter((p) => num(p.costPrice) > 0 && num(p.sellingPrice) > 0 && num(p.costPrice) > num(p.sellingPrice))
+        .map((p) => ({
+          sku: String(p.sku ?? ''),
+          name: String(p.name ?? p.sku ?? ''),
+          costPrice: round2(num(p.costPrice)),
+          sellingPrice: round2(num(p.sellingPrice)),
+        })),
+      locationId: locationId || null,
+      basis: 'ex-gst',
+      expensesAreCompanyWide: true,
     })
-  } catch {
+  } catch (err) {
+    logger.error({ err: err instanceof Error ? err.message : String(err) }, 'profit analytics failed')
     res.status(500).json({ error: 'Internal server error' })
   }
 })
@@ -2788,7 +3401,9 @@ dashboardRouter.get('/reports/gst', async (req, res) => {
     // all come from grouped queries instead of loading every invoice in JS.
     const monthCond = sql`${schema.salesInvoices.date}::text like ${prefix + '%'}`
     const businessCond = sql`coalesce(${schema.salesInvoices.customer}, '') ~* ${BUSINESS_NAME_RE}`
-    const taxableAgg = sql<number>`coalesce(sum(coalesce(subtotal, 0) - coalesce(discount, 0)), 0)`
+    // Canonical rule: taxable value is the subtotal; discount only reduces the
+    // grand total. Subtracting it here under-reported GSTR-1 taxable value.
+    const taxableAgg = sql<number>`coalesce(sum(coalesce(subtotal, 0)), 0)`
     const gstAgg = sql<number>`coalesce(sum(coalesce(gst_amount, 0)), 0)`
     const monthAgg = async (extra: SQL | undefined) => {
       const aggRows = await db!
@@ -2833,6 +3448,7 @@ dashboardRouter.get('/reports/gst', async (req, res) => {
     const tcs = computeTcs(purchaseRows)
     const netGst = Math.max(0, round2(outputGst - inputGst))
     const itcUtilised = round2(Math.min(inputGst, outputGst))
+    const netSplit = splitGstEvenly(netGst)
 
     const gstByMonth = new Map(monthlyRows.map((r) => [String(r.m ?? ''), num(r.gst)]))
     const months: { label: string; gst: number }[] = []
@@ -2853,7 +3469,7 @@ dashboardRouter.get('/reports/gst', async (req, res) => {
     }
 
     res.json({
-      summary: { taxable: round2(taxable), outputGst: round2(outputGst), inputGst: round2(inputGst), netGst, itcUtilised, tcs, cgst: round2(netGst / 2), sgst: round2(netGst / 2) },
+      summary: { taxable: round2(taxable), outputGst: round2(outputGst), inputGst: round2(inputGst), netGst, itcUtilised, tcs, cgst: netSplit.cgst, sgst: netSplit.sgst },
       gstr1: {
         b2b: { invoices: b2b.count, taxable: round2(b2b.taxable) },
         b2c: { invoices: b2c.count, taxable: round2(b2c.taxable) },
@@ -2907,9 +3523,10 @@ dashboardRouter.get('/reports/gst/export', async (req, res) => {
     lines.push('Section,GSTIN of Recipient,Receiver Name,Invoice Number,Invoice Date,Invoice Value,Taxable Value,Rate,CGST,SGST,IGST')
     for (const inv of rows) {
       if (String(inv.status) === 'cancelled' || String(inv.status) === 'refunded') continue
-      const taxable = num(inv.subtotal) - num(inv.discount)
+      const taxable = reportTaxableValue(inv)
       const gst = num(inv.gstAmount)
       const ratePct = taxable > 0 ? Math.round((gst / taxable) * 100) : 0
+      const gstSplit = splitGstEvenly(gst)
       const section = isBusiness(String(inv.customer ?? '')) ? 'B2B' : 'B2C'
       lines.push(
         [
@@ -2921,21 +3538,20 @@ dashboardRouter.get('/reports/gst/export', async (req, res) => {
           num(inv.grandTotal).toFixed(2),
           taxable.toFixed(2),
           `${ratePct}%`,
-          (gst / 2).toFixed(2),
-          (gst / 2).toFixed(2),
+          gstSplit.cgst.toFixed(2),
+          gstSplit.sgst.toFixed(2),
           '0.00',
         ].join(','),
       )
     }
     lines.push('')
-    const totalTaxable = rows.filter((i) => i.status !== 'cancelled' && i.status !== 'refunded').reduce((a, i) => a + num(i.subtotal) - num(i.discount), 0)
-    const totalGst = rows.filter((i) => i.status !== 'cancelled' && i.status !== 'refunded').reduce((a, i) => a + num(i.gstAmount), 0)
-    lines.push(`TOTAL,,,,,${round2(totalTaxable + totalGst)},${round2(totalTaxable)},,${round2(totalGst / 2)},${round2(totalGst / 2)},0.00`)
+    const totals = gstr1ExportSummary(rows)
+    lines.push(`TOTAL,,,,,${round2(totals.grandTotal)},${round2(totals.taxable)},,${totals.cgst.toFixed(2)},${totals.sgst.toFixed(2)},0.00`)
 
     const json = {
       gstin: CONSTANTS.GSTIN_DEFAULT,
       period: prefix,
-      summary: { taxable: round2(totalTaxable), outputGst: round2(totalGst), cgst: round2(totalGst / 2), sgst: round2(totalGst / 2), invoiceCount: rows.length },
+      summary: { taxable: totals.taxable, outputGst: totals.gst, cgst: totals.cgst, sgst: totals.sgst, invoiceCount: rows.length },
     }
     if (String(req.query.format) === 'json') {
       res.setHeader('Content-Type', 'application/json')
@@ -3166,8 +3782,21 @@ dashboardRouter.get('/orders/:id/full', async (req, res) => {
     const [order] = await db!.select().from(schema.salesOrders).where(eq(schema.salesOrders.id, id)).limit(1)
     if (!order) return res.status(404).json({ error: 'Order not found' })
 
+    // An invoice links to its order by the Shopify order name (imported
+    // orders) or by the invoice number the order row carries (bookings and
+    // other ERP-created rows have no Shopify name). Prefer the order's own
+    // number — that is the invoice it points at — and keep the Shopify-name
+    // lookup as the fallback for rows that carry neither reliably.
+    const invoiceQuery = order.invoice
+      ? db!.select().from(schema.salesInvoices).where(eq(schema.salesInvoices.number, order.invoice)).limit(1).then(
+          (rows) => rows.length > 0
+            ? rows
+            : db!.select().from(schema.salesInvoices).where(eq(schema.salesInvoices.shopifyOrder, order.shopifyId ?? '')).limit(1),
+        )
+      : db!.select().from(schema.salesInvoices).where(eq(schema.salesInvoices.shopifyOrder, order.shopifyId ?? '')).limit(1)
+
     const [invoiceRows, pays, ship, events, customerRows] = await Promise.all([
-      db!.select().from(schema.salesInvoices).where(eq(schema.salesInvoices.shopifyOrder, order.shopifyId ?? '')).limit(1),
+      invoiceQuery,
       db!.select().from(schema.payments).where(eq(schema.payments.invoice, order.invoice ?? '')).orderBy(desc(schema.payments.date)),
       db!.select().from(schema.shipments).where(eq(schema.shipments.orderId, id)).limit(1),
       db!.select().from(schema.orderEvents).where(eq(schema.orderEvents.orderId, id)).orderBy(desc(schema.orderEvents.createdAt)),
@@ -3226,7 +3855,7 @@ dashboardRouter.get('/reports/hsn', async (req, res) => {
     // sales_invoices, so the report was always empty. The real line items live
     // in sales_invoice_items, and HSN comes from the product (items only carry
     // a SKU). GST is charged per invoice, so each line's taxable value takes a
-    // pro-rata share of (subtotal - discount) and is then taxed at the
+    // pro-rata share of the pre-discount subtotal and is then taxed at the
     // invoice's rate — which keeps the HSN totals reconciling with the invoice.
     //
     // Intra-state (CGST + SGST) when both states are known and match; a blank
@@ -3235,7 +3864,7 @@ dashboardRouter.get('/reports/hsn', async (req, res) => {
     const rows = (await db!.execute(sql`
       WITH inv AS (
         SELECT i.id,
-               coalesce(i.subtotal, 0) - coalesce(i.discount, 0) AS taxable_pool,
+               coalesce(i.subtotal, 0) AS taxable_pool,
                coalesce(i.gst, 0) AS gst,
                lower(coalesce(i.customer_state, '')) AS cstate
         FROM sales_invoices i
@@ -3262,8 +3891,7 @@ dashboardRouter.get('/reports/hsn', async (req, res) => {
       SELECT hsn,
              sum(qty)::bigint AS qty,
              round(sum(taxable)::numeric, 2) AS taxable_value,
-             round(sum(CASE WHEN cstate = '' OR cstate = lower(${bizState}) THEN taxable * gst / 100 / 2 ELSE 0 END)::numeric, 2) AS cgst,
-             round(sum(CASE WHEN cstate = '' OR cstate = lower(${bizState}) THEN taxable * gst / 100 / 2 ELSE 0 END)::numeric, 2) AS sgst,
+             round(sum(CASE WHEN cstate = '' OR cstate = lower(${bizState}) THEN taxable * gst / 100 ELSE 0 END)::numeric, 2) AS intra_gst,
              round(sum(CASE WHEN cstate <> '' AND cstate <> lower(${bizState}) THEN taxable * gst / 100 ELSE 0 END)::numeric, 2) AS igst
       FROM alloc
       GROUP BY hsn
@@ -3272,8 +3900,7 @@ dashboardRouter.get('/reports/hsn', async (req, res) => {
       hsn: string
       qty: string | number
       taxable_value: string | number
-      cgst: string | number
-      sgst: string | number
+      intra_gst: string | number
       igst: string | number
     }>
 
@@ -3285,9 +3912,7 @@ dashboardRouter.get('/reports/hsn', async (req, res) => {
 
     const out = rows.map((r) => {
       const taxableValue = Number(r.taxable_value ?? 0)
-      const cgst = Number(r.cgst ?? 0)
-      const sgst = Number(r.sgst ?? 0)
-      const igst = Number(r.igst ?? 0)
+      const { cgst, sgst, igst, totalTax } = hsnGstBreakup(Number(r.intra_gst ?? 0), Number(r.igst ?? 0))
       return {
         hsn: r.hsn,
         description: describe(r.hsn),
@@ -3296,7 +3921,7 @@ dashboardRouter.get('/reports/hsn', async (req, res) => {
         cgst,
         sgst,
         igst,
-        totalTax: Math.round((cgst + sgst + igst) * 100) / 100,
+        totalTax,
       }
     })
 
@@ -3361,7 +3986,7 @@ dashboardRouter.get('/reports/gst-reconciliation', async (req, res) => {
     const isBusiness = (name: string) => BUSINESS_NAME_PATTERN.test(String(name ?? ''))
 
     for (const inv of active) {
-      const taxable = num(inv.subtotal) - num(inv.discount)
+      const taxable = reportTaxableValue(inv)
       const gst = num(inv.gstAmount)
       outputGst += gst
       if (isBusiness(String(inv.customer ?? ''))) {
@@ -3370,9 +3995,8 @@ dashboardRouter.get('/reports/gst-reconciliation', async (req, res) => {
         b2cTaxable += taxable
       }
 
-      // Check: expected GST = taxable * rate / 100
-      const rate = Number(inv.gst || 3)
-      const expectedGst = Math.round(taxable * rate / 100 * 100) / 100
+      // Check: expected GST = discount-free taxable value × invoice rate.
+      const expectedGst = expectedInvoiceGst(inv)
       const diff = Math.abs(expectedGst - gst)
       if (diff > 0.01) {
         mismatches.push({

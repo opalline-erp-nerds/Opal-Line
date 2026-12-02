@@ -1,6 +1,7 @@
 ﻿import { db, schema } from '../db/client'
 import { upsertJournalEntry, removeJournalEntry, toIsoDate, ACCOUNT_CODES } from './journal'
 import { eq } from 'drizzle-orm'
+import { returnJournalAmounts } from '../invoiceReturn'
 
 const n = (v: unknown) => Number(v || 0) || 0
 const round2 = (v: number) => Math.round((v + Number.EPSILON) * 100) / 100
@@ -101,7 +102,11 @@ export async function postExpenseJournal(expenseId: string, createdBy?: string |
   const [exp] = await db.select().from(schema.expenses).where(eq(schema.expenses.id, expenseId)).limit(1)
   if (!exp) return null
   const amount = n(exp.amount)
-  if (amount <= 0) {
+  // Only an approved expense is a committed cost. A pending or rejected row
+  // stays an operational record, and any journal from an earlier approval is
+  // reversed when the status moves back.
+  const status = String(exp.status ?? '').toLowerCase()
+  if (status !== 'approved' || amount <= 0) {
     await removeJournalEntry('expense', expenseId, createdBy ?? null).catch(() => undefined)
     return null
   }
@@ -128,13 +133,17 @@ export async function postPaymentJournal(paymentId: string, createdBy?: string |
   if (!pay) return null
   const status = String(pay.status ?? '').toLowerCase()
   const amount = n(pay.amount)
-  if (status === 'failed' || status === 'cancelled' || amount === 0) {
+  const gateway = String(pay.gateway ?? '').toLowerCase()
+  // A credit note already reverses the receivable through `sales-return`;
+  // posting its negative payment trail as a cash refund would debit the
+  // receivable a second time and leave dues/GST books disagreeing.
+  const isCreditNoteTrail = amount < 0 && gateway === 'return'
+  if (status === 'failed' || status === 'cancelled' || amount === 0 || isCreditNoteTrail) {
     await removeJournalEntry('payment', paymentId, createdBy ?? null).catch(() => undefined)
     await removeJournalEntry('supplier-payment', paymentId, createdBy ?? null).catch(() => undefined)
     return null
   }
   const method = String(pay.method ?? '').toLowerCase()
-  const gateway = String(pay.gateway ?? '').toLowerCase()
   const cashLike = /cash|cod/.test(method)
   // Supplier payments live in `supplier_payments`, not here; they have their
   // own posting function so a customer whose name contains "SUP" can never be
@@ -204,16 +213,17 @@ export async function postSalesReturnJournal(returnId: string, createdBy?: strin
   let invoice: any = null
   if (ret.invoiceId) [invoice] = await db.select().from(schema.salesInvoices).where(eq(schema.salesInvoices.id, ret.invoiceId as string)).limit(1)
   else if (ret.order) [invoice] = await db.select().from(schema.salesInvoices).where(eq(schema.salesInvoices.shopifyOrder, String(ret.order))).limit(1)
-  const base = invoice ? Math.max(0.01, n(invoice.grandTotal) - n(invoice.tdsAmount)) : amount
-  const gstTotal = invoice ? n(invoice.gstAmount) : 0
-  const gstPortion = invoice && base > 0 ? round2(Math.min(gstTotal, (amount / base) * gstTotal)) : 0
-  const revenuePortion = round2(Math.max(0, amount - gstPortion))
+  // Credit notes are stored GST-INCLUSIVE (ex-GST line value + proportional
+  // GST, less discount/TDS). Mirror the invoice posting exactly so a full
+  // return reverses revenue, GST liability, TDS and the receivable.
+  const journal = invoice ? returnJournalAmounts(amount, invoice) : { amount, gst: 0, tds: 0, revenue: amount }
   const isShopify = !!(invoice?.shopifyOrder || ret.source === 'shopify' || String(ret.order ?? '').startsWith('#'))
   const lines: Array<{ accountCode: string; debit?: number; credit?: number; description?: string }> = [
-    { accountCode: ACCOUNT_CODES.salesRevenue, debit: revenuePortion, description: `Sales return ${ret.number}` },
-    { accountCode: ACCOUNT_CODES.receivable, credit: amount, description: `Credit note ${ret.creditNoteNumber || ret.number}` },
+    { accountCode: ACCOUNT_CODES.salesRevenue, debit: round2(journal.revenue), description: `Sales return ${ret.number}` },
+    { accountCode: ACCOUNT_CODES.receivable, credit: round2(journal.amount), description: `Credit note ${ret.creditNoteNumber || ret.number}` },
   ]
-  if (gstPortion > 0) lines.splice(1, 0, { accountCode: ACCOUNT_CODES.gstOutput, debit: gstPortion, description: `GST reversal ${ret.number}` })
+  if (journal.gst > 0) lines.splice(1, 0, { accountCode: ACCOUNT_CODES.gstOutput, debit: round2(journal.gst), description: `GST reversal ${ret.number}` })
+  if (journal.tds > 0) lines.push({ accountCode: ACCOUNT_CODES.tdsPayable, credit: round2(journal.tds), description: `TDS reversal ${ret.number}` })
   const debit = round2(lines.reduce((s, l) => s + n(l.debit), 0))
   const credit = round2(lines.reduce((s, l) => s + n(l.credit), 0))
   if (Math.abs(debit - credit) > 0.01) lines[0].debit = round2(n(lines[0].debit) + (credit - debit))

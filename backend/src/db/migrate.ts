@@ -73,6 +73,18 @@ async function main() {
   await client.unsafe(`ALTER TABLE "settings" ADD COLUMN IF NOT EXISTS "auto_update_mcx" boolean DEFAULT false;`)
   await client.unsafe(`ALTER TABLE "settings" ADD COLUMN IF NOT EXISTS "einvoice_mode" text DEFAULT 'off';`)
 
+  // Razorpay payment-link reconciliation: persisted link ids and strict
+  // gateway-side idempotency. Idempotent here and in bootstrap.ts.
+  console.log('Ensuring Razorpay reconciliation columns...')
+  await client.unsafe(`ALTER TABLE "sales_orders" ADD COLUMN IF NOT EXISTS "payment_link_id" text;`)
+  await client.unsafe(`ALTER TABLE "sales_invoices" ADD COLUMN IF NOT EXISTS "payment_link_id" text;`)
+  await client.unsafe(`ALTER TABLE "payments" ADD COLUMN IF NOT EXISTS "gateway_payment_id" text;`)
+  await client.unsafe(`ALTER TABLE "payments" ADD COLUMN IF NOT EXISTS "payment_link_id" text;`)
+  await client.unsafe(`CREATE UNIQUE INDEX IF NOT EXISTS "payments_gateway_payment_id_unique" ON "payments" ("gateway_payment_id") WHERE "gateway_payment_id" IS NOT NULL;`)
+  await client.unsafe(`CREATE INDEX IF NOT EXISTS "payments_payment_link_id_idx" ON "payments" ("payment_link_id") WHERE "payment_link_id" IS NOT NULL;`)
+  await client.unsafe(`ALTER TABLE "settings" ADD COLUMN IF NOT EXISTS "auto_reconcile_razorpay" boolean;`)
+  await client.unsafe(`ALTER TABLE "settings" ADD COLUMN IF NOT EXISTS "razorpay_webhook_secret_encrypted" text;`)
+
   console.log('Purchase line items, supplier payment ledger (idempotent)...')
   // Purchases previously stored only totals, so nothing could reach stock and
   // supplier payments had nowhere to be recorded.
@@ -266,6 +278,26 @@ async function main() {
   // counted as the connected shop's orders).
   await client.unsafe(`ALTER TABLE "sales_orders" ADD COLUMN IF NOT EXISTS "shopify_store" text;`)
   await client.unsafe(`ALTER TABLE "purchase_invoices" ADD COLUMN IF NOT EXISTS "location_id" text;`)
+
+  // One shipment per order. Dedupe legacy rows before creating the unique
+  // index so this manual upgrade path cannot fail on a real install either.
+  await client.unsafe(`
+    WITH ranked AS (
+      SELECT id,
+             row_number() OVER (
+               PARTITION BY order_id
+               ORDER BY CASE status
+                          WHEN 'delivered' THEN 0
+                          WHEN 'dispatched' THEN 1
+                          ELSE 2 END,
+                        COALESCE(delivered_at, dispatched_at, created_at) DESC NULLS LAST,
+                        id
+             ) AS rn
+        FROM shipments
+    )
+    DELETE FROM shipments s USING ranked r
+     WHERE s.id = r.id AND r.rn > 1;`)
+  await client.unsafe(`CREATE UNIQUE INDEX IF NOT EXISTS shipments_order_id_unique_idx ON shipments (order_id);`)
 
   console.log('Seeding default roles (idempotent)...')
   for (const [i, name] of roleNames.entries()) {

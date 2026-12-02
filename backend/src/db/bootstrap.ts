@@ -88,6 +88,86 @@ const INVENTORY_LOCATION_SHOPIFY_DDL: string[] = [
 ]
 
 /**
+ * Multi-store fulfilment traceability (Bookings Phase 4, Option A).
+ *
+ * Declared once and applied from BOTH createSchema (fresh installs) and
+ * applyUpgrades (existing installs) — the same rule STOCK_LEDGER_DDL
+ * documents. Additive only: `booking_allocations.line_id` is the stable
+ * booking-line identity (NULL on Phase-3 rows, which still resolve by
+ * line_index + identity), and the three sales_invoice_items columns record
+ * where each invoiced line was fulfilled from and which booking line and
+ * allocation it consumed. NULL everywhere on historical invoices — a NULL
+ * always means "legacy: resolve exactly as before", never a fabricated
+ * reference. No existing row is rewritten and no backfill runs.
+ */
+const BOOKING_FULFILMENT_DDL: string[] = [
+  `ALTER TABLE booking_allocations ADD COLUMN IF NOT EXISTS line_id text`,
+  `ALTER TABLE booking_allocations ADD COLUMN IF NOT EXISTS invoice_id text`,
+  `ALTER TABLE booking_allocations ADD COLUMN IF NOT EXISTS fulfilled_at timestamp`,
+  `ALTER TABLE sales_invoice_items ADD COLUMN IF NOT EXISTS location_id text`,
+  `ALTER TABLE sales_invoice_items ADD COLUMN IF NOT EXISTS booking_line_id text`,
+  `ALTER TABLE sales_invoice_items ADD COLUMN IF NOT EXISTS booking_allocation_id text`,
+  `CREATE INDEX IF NOT EXISTS sales_invoice_items_booking_line_idx ON sales_invoice_items (booking_line_id)`,
+]
+
+/**
+ * Which variant an invoiced line billed.
+ *
+ * Declared once and applied from BOTH createSchema and applyUpgrades (the
+ * BOOKING_FULFILMENT_DDL rule): booking conversion writes it so a converted
+ * booking's invoice keeps pointing at the exact variant its stock was taken
+ * from, and the manual invoice flows write it for the same reason. Additive
+ * only — historical lines stay NULL, which means "resolve through the SKU",
+ * exactly as before. No backfill runs.
+ */
+const INVOICE_VARIANT_DDL: string[] = [
+  `ALTER TABLE sales_invoice_items ADD COLUMN IF NOT EXISTS variant_id text`,
+  // The "Add to price (₹)" amount carried by the variant line, so the invoice
+  // breakdown can show it after a reload. NULL on historical/flat lines.
+  `ALTER TABLE sales_invoice_items ADD COLUMN IF NOT EXISTS price_adjustment numeric`,
+]
+
+/**
+ * Razorpay payment-link reconciliation state. Applied only from applyUpgrades
+ * (which also runs on fresh installs after every table exists): the payments
+ * table is created later in createSchema, so running these ALTERs in that
+ * statement loop would hit a relation that does not exist yet.
+ */
+const RAZORPAY_RECONCILIATION_DDL: string[] = [
+  `ALTER TABLE sales_orders ADD COLUMN IF NOT EXISTS payment_link_id text`,
+  `ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS payment_link_id text`,
+  `ALTER TABLE payments ADD COLUMN IF NOT EXISTS gateway_payment_id text`,
+  `ALTER TABLE payments ADD COLUMN IF NOT EXISTS payment_link_id text`,
+  // A captured pay_… id must never create two payment rows, however many
+  // webhook retries or concurrent manual syncs deliver it.
+  `CREATE UNIQUE INDEX IF NOT EXISTS payments_gateway_payment_id_unique ON payments (gateway_payment_id) WHERE gateway_payment_id is not null`,
+  `CREATE INDEX IF NOT EXISTS payments_payment_link_id_idx ON payments (payment_link_id) WHERE payment_link_id is not null`,
+  // The toggle ships in fresh schemas but older installs never received it.
+  `ALTER TABLE settings ADD COLUMN IF NOT EXISTS auto_reconcile_razorpay boolean`,
+  `ALTER TABLE settings ADD COLUMN IF NOT EXISTS razorpay_webhook_secret_encrypted text`,
+]
+
+/**
+ * Catalogue identity on purchase line items (order / invoice / return).
+ *
+ * Added by `applyUpgrades` ONLY, and deliberately not from createSchema's
+ * statement loop: that loop runs before `purchase_return_items` exists (the
+ * fresh path creates it inside applyUpgrades itself), so an ALTER there would
+ * abort a brand-new bootstrap. applyUpgrades runs on EVERY boot — fresh
+ * installs included — immediately after the schema is created and before the
+ * server accepts a request, so both populations gain the columns from the one
+ * idempotent list. NULL on hand-typed and historical lines.
+ */
+const PURCHASE_VARIANT_DDL: string[] = [
+  `ALTER TABLE purchase_order_items ADD COLUMN IF NOT EXISTS product_id text`,
+  `ALTER TABLE purchase_order_items ADD COLUMN IF NOT EXISTS variant_id text`,
+  `ALTER TABLE purchase_invoice_items ADD COLUMN IF NOT EXISTS product_id text`,
+  `ALTER TABLE purchase_invoice_items ADD COLUMN IF NOT EXISTS variant_id text`,
+  `ALTER TABLE purchase_return_items ADD COLUMN IF NOT EXISTS product_id text`,
+  `ALTER TABLE purchase_return_items ADD COLUMN IF NOT EXISTS variant_id text`,
+]
+
+/**
  * Per-location stock balances and the append-only movement ledger.
  *
  * Declared once and applied from both createSchema (fresh installs) and
@@ -196,6 +276,7 @@ const STOCK_LEDGER_DDL: string[] = [
     sku text NOT NULL,
     barcode text,
     selling_price numeric,
+    price_adjustment numeric,
     compare_at_price numeric,
     cost_price numeric,
     gross_weight numeric,
@@ -211,6 +292,9 @@ const STOCK_LEDGER_DDL: string[] = [
   `ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS title text`,
   `ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS option_values jsonb`,
   `ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS selling_price numeric`,
+  // Shopify-style per-variant "Add to price (₹)". Kept apart from the effective
+  // price in selling_price so a silver-rate reprice can rebuild base + add-on.
+  `ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS price_adjustment numeric`,
   `ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS compare_at_price numeric`,
   `ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS cost_price numeric`,
   `ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS gross_weight numeric`,
@@ -245,6 +329,25 @@ const STOCK_LEDGER_DDL: string[] = [
           SET selling_price = price
         WHERE selling_price IS NULL AND price IS NOT NULL;
      END IF;
+     -- One-time migration to the explicit add-on column. Before this column
+     -- existed, selling_price held the ADD-ON for a real option row. Seed the
+     -- new column from it, then materialise the EFFECTIVE price in selling_price
+     -- (base + add-on). The price_adjustment IS NULL guard makes this safe to
+     -- re-run on every boot and on installs that already use the new shape.
+     UPDATE product_variants
+        SET price_adjustment = COALESCE(selling_price, 0)
+      WHERE price_adjustment IS NULL
+        AND COALESCE(lower(btrim(title)), '') NOT IN ('', 'default title');
+     UPDATE product_variants
+        SET price_adjustment = 0
+      WHERE price_adjustment IS NULL;
+     UPDATE product_variants v
+        SET selling_price = ROUND((COALESCE(p.selling_price, 0) + COALESCE(v.price_adjustment, 0))::numeric, 2)
+       FROM products p
+      WHERE p.id = v.product_id
+        AND COALESCE(lower(btrim(v.title)), '') NOT IN ('', 'default title')
+        AND ROUND((COALESCE(p.selling_price, 0) + COALESCE(v.price_adjustment, 0))::numeric, 2)
+            IS DISTINCT FROM v.selling_price;
    END $$`,
   `CREATE UNIQUE INDEX IF NOT EXISTS product_variants_sku_idx ON product_variants (sku)`,
   `ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS shopify_variant_id text`,
@@ -572,6 +675,8 @@ async function createSchema(sql: postgres.Sql): Promise<void> {
         is_booking boolean,
         advance_paid numeric,
         note text,
+        expected_delivery timestamp,
+        gst numeric,
         shopify_gid text,
         shopify_financial_status text,
         shopify_fulfillment_status text,
@@ -602,6 +707,23 @@ async function createSchema(sql: postgres.Sql): Promise<void> {
       )`)
     await tx.unsafe(`CREATE INDEX IF NOT EXISTS order_events_order_id_idx ON order_events (order_id)`)
     await tx.unsafe(`CREATE INDEX IF NOT EXISTS order_events_created_idx ON order_events (created_at)`)
+
+    // Booking allocation planning (Bookings Phase 3): additive — bookings
+    // without rows here (every legacy/single-store booking) are unaffected.
+    await tx.unsafe(`
+      CREATE TABLE IF NOT EXISTS booking_allocations (
+        id text PRIMARY KEY,
+        order_id text NOT NULL,
+        line_index integer NOT NULL,
+        product_id text NOT NULL,
+        variant_id text,
+        sku text NOT NULL,
+        location_id text NOT NULL,
+        quantity integer NOT NULL,
+        created_at timestamp
+      )`)
+    await tx.unsafe(`CREATE UNIQUE INDEX IF NOT EXISTS booking_allocations_line_store_idx ON booking_allocations (order_id, line_index, location_id)`)
+    await tx.unsafe(`CREATE INDEX IF NOT EXISTS booking_allocations_order_idx ON booking_allocations (order_id)`)
 
     await tx.unsafe(`
       CREATE TABLE IF NOT EXISTS sales_invoices (
@@ -638,6 +760,7 @@ async function createSchema(sql: postgres.Sql): Promise<void> {
         invoice_id text NOT NULL,
         product text,
         sku text,
+        price_adjustment numeric,
         qty integer,
         weight numeric,
         silver_rate numeric,
@@ -785,12 +908,14 @@ async function createSchema(sql: postgres.Sql): Promise<void> {
         quotation_id text NOT NULL,
         product text,
         sku text,
+        price_adjustment numeric,
         qty integer,
         weight numeric,
         silver_rate numeric,
         making_charge numeric,
         amount numeric
       )`)
+    await tx.unsafe(`ALTER TABLE quotation_items ADD COLUMN IF NOT EXISTS price_adjustment numeric`)
     await tx.unsafe(`CREATE INDEX IF NOT EXISTS quotation_items_quotation_id_idx ON quotation_items (quotation_id)`)
 
     // ── Purchases & stock ─────────────────────────────────────────────────
@@ -933,6 +1058,8 @@ async function createSchema(sql: postgres.Sql): Promise<void> {
     for (const stmt of STOCK_LEDGER_DDL) await tx.unsafe(stmt)
     for (const stmt of SHOPIFY_OUTBOUND_DDL) await tx.unsafe(stmt)
     for (const stmt of COLLECTIONS_DDL) await tx.unsafe(stmt)
+    for (const stmt of BOOKING_FULFILMENT_DDL) await tx.unsafe(stmt)
+    for (const stmt of INVOICE_VARIANT_DDL) await tx.unsafe(stmt)
 
     // ── Finance ───────────────────────────────────────────────────────────
     await tx.unsafe(`
@@ -1005,6 +1132,9 @@ async function createSchema(sql: postgres.Sql): Promise<void> {
         created_at timestamp
       )`)
     await tx.unsafe(`CREATE INDEX IF NOT EXISTS shipments_order_id_idx ON shipments (order_id)`)
+    // Fresh installs have no legacy duplicates. Existing installs are handled
+    // by ensureShipmentUniqueIndex() on the upgrade path (dedupe, then index).
+    await tx.unsafe(`CREATE UNIQUE INDEX IF NOT EXISTS shipments_order_id_unique_idx ON shipments (order_id)`)
 
     await tx.unsafe(`
       CREATE TABLE IF NOT EXISTS activity_logs (
@@ -1605,6 +1735,12 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
     ...INVENTORY_LOCATION_SHOPIFY_DDL,
     ...STOCK_LEDGER_DDL,
     ...SHOPIFY_OUTBOUND_DDL,
+    ...BOOKING_FULFILMENT_DDL,
+    ...INVOICE_VARIANT_DDL,
+    ...RAZORPAY_RECONCILIATION_DDL,
+      // Quotations carry the same durable variant add-on as invoices. Existing
+      // installs need the column too, or a saved add-on is silently dropped.
+      `ALTER TABLE quotation_items ADD COLUMN IF NOT EXISTS price_adjustment numeric`,
       // Accounting: store the journal source so unified/Shopify filtering is exact.
       `ALTER TABLE journal_entries ADD COLUMN IF NOT EXISTS source text`,
       // Duplicate prevention at the database level: one journal per source record.
@@ -1710,6 +1846,7 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
         quotation_id text NOT NULL,
         product text,
         sku text,
+        price_adjustment numeric,
         qty integer,
         weight numeric,
         silver_rate numeric,
@@ -1724,6 +1861,21 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
         actor text,
         created_at timestamp
       )`,
+      // Booking allocation planning (Bookings Phase 3) — idempotent, so
+      // existing databases gain the table without touching their bookings.
+      `CREATE TABLE IF NOT EXISTS booking_allocations (
+        id text PRIMARY KEY,
+        order_id text NOT NULL,
+        line_index integer NOT NULL,
+        product_id text NOT NULL,
+        variant_id text,
+        sku text NOT NULL,
+        location_id text NOT NULL,
+        quantity integer NOT NULL,
+        created_at timestamp
+      )`,
+      `CREATE UNIQUE INDEX IF NOT EXISTS booking_allocations_line_store_idx ON booking_allocations (order_id, line_index, location_id)`,
+      `CREATE INDEX IF NOT EXISTS booking_allocations_order_idx ON booking_allocations (order_id)`,
       `ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS customer_phone text`,
       `ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS customer_address text`,
       `ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS customer_city text`,
@@ -1757,6 +1909,11 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
       `CREATE INDEX IF NOT EXISTS sales_orders_shopify_gid_idx ON sales_orders (shopify_gid)`,
       `ALTER TABLE sales_orders ADD COLUMN IF NOT EXISTS is_booking boolean`,
       `ALTER TABLE sales_orders ADD COLUMN IF NOT EXISTS advance_paid numeric`,
+      // Booking form: expected delivery date + the GST rate the booking was
+      // taken at (nullable — a NULL means "use the settings rate" so rows
+      // created before this column behave exactly as they always did).
+      `ALTER TABLE sales_orders ADD COLUMN IF NOT EXISTS expected_delivery timestamp`,
+      `ALTER TABLE sales_orders ADD COLUMN IF NOT EXISTS gst numeric`,
       `ALTER TABLE products ADD COLUMN IF NOT EXISTS metal text DEFAULT 'silver'`,
       `ALTER TABLE products ADD COLUMN IF NOT EXISTS purity_label text`,
       `ALTER TABLE products ADD COLUMN IF NOT EXISTS diamond_weight numeric`,
@@ -2257,6 +2414,12 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
          FROM sales_orders o
         WHERE r.currency IS NULL AND o.shopify_id = r.order
           AND o.currency IS NOT NULL AND btrim(o.currency) <> ''`,
+    // AFTER every CREATE TABLE above: the purchase item tables are created in
+    // this same list, so an ALTER placed with the other DDL spreads at the top
+    // would run against a table that does not exist yet — and the per-statement
+    // catch below would log and skip it, leaving the columns missing on a
+    // fresh install forever.
+    ...PURCHASE_VARIANT_DDL,
     ]
     for (const stmt of upgrades) {
       // Failures are swallowed so one impossible-to-apply statement cannot
@@ -2270,6 +2433,9 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
       )
     }
     await ensureSupplierUniqueIndexes(sql)
+    await ensureShipmentUniqueIndex(sql)
+    // Invoices raised by the pre-hotfix order path omitted payment_status.
+    await backfillNullInvoicePaymentStatus(sql)
     await sql.unsafe(`ALTER TABLE sales_orders ADD COLUMN IF NOT EXISTS customer_shopify_id text`).catch(() => undefined)
     await sql.unsafe(`CREATE INDEX IF NOT EXISTS sales_orders_customer_shopify_id_idx ON sales_orders (customer_shopify_id)`).catch(() => undefined)
     await sql.unsafe(`CREATE INDEX IF NOT EXISTS sales_orders_customer_email_idx ON sales_orders (customer_email)`).catch(() => undefined)
@@ -2346,4 +2512,139 @@ async function ensureSupplierUniqueIndexes(sql: postgres.Sql): Promise<void> {
       `CREATE UNIQUE INDEX IF NOT EXISTS suppliers_gstin_idx ON suppliers (lower(gstin)) WHERE gstin IS NOT NULL AND btrim(gstin) <> ''`,
     )
     .catch((err) => logger.warn({ err: (err as Error)?.message }, 'Bootstrap: could not create suppliers_gstin_idx'))
+}
+
+/**
+ * One shipment per order, WITHOUT making a legacy install fail to boot.
+ *
+ * Duplicates were possible before dispatch serialised its upsert, so a plain
+ * CREATE UNIQUE INDEX can abort Render startup. Determine the most useful row
+ * per order (delivered > dispatched, then latest activity, then id as a stable
+ * tie-break), delete the extras, and create the index. Every statement stays
+ * idempotent and non-fatal: a later boot retries if anything is blocked.
+ */
+async function ensureShipmentUniqueIndex(sql: postgres.Sql): Promise<void> {
+  const [state] = await sql<{ ready: boolean }[]>`
+    SELECT to_regclass('public.shipments') IS NOT NULL
+       AND to_regclass('public.shipments_order_id_unique_idx') IS NULL AS ready`
+    .catch(() => [] as { ready: boolean }[])
+  if (!state?.ready) return
+
+  const duplicates = await sql<{ orderId: string; count: number }[]>`
+    SELECT order_id AS "orderId", count(*)::int AS count
+      FROM shipments
+     GROUP BY order_id
+    HAVING count(*) > 1`
+    .catch(() => [] as { orderId: string; count: number }[])
+  if (duplicates.length > 0) {
+    logger.warn(
+      { duplicates: duplicates.map((d) => `${d.orderId} (x${d.count})`) },
+      'Bootstrap: deduplicating shipments before the order_id unique index',
+    )
+    const deleted = await sql.unsafe(`
+      WITH ranked AS (
+        SELECT id,
+               row_number() OVER (
+                 PARTITION BY order_id
+                 ORDER BY CASE status
+                            WHEN 'delivered' THEN 0
+                            WHEN 'dispatched' THEN 1
+                            ELSE 2 END,
+                          COALESCE(delivered_at, dispatched_at, created_at) DESC NULLS LAST,
+                          id
+               ) AS rn
+          FROM shipments
+      )
+      DELETE FROM shipments s USING ranked r
+       WHERE s.id = r.id AND r.rn > 1
+      RETURNING s.id, s.order_id`)
+      .catch((err) => {
+        logger.warn({ err: (err as Error)?.message }, 'Bootstrap: shipment dedupe failed')
+        return []
+      })
+    if (Array.isArray(deleted) && deleted.length > 0) {
+      logger.warn({ removed: deleted.length }, 'Bootstrap: removed duplicate shipment rows')
+    }
+  }
+
+  await sql
+    .unsafe(`CREATE UNIQUE INDEX IF NOT EXISTS shipments_order_id_unique_idx ON shipments (order_id)`)
+    .catch((err) =>
+      logger.warn({ err: (err as Error)?.message }, 'Bootstrap: could not create shipments_order_id_unique_idx'),
+    )
+}
+
+/**
+ * Repair invoices written by the order-to-invoice path that omitted
+ * `payment_status`: NULL is not "unknown but settled", it is unpaid. The same
+ * canonical normalizer used on every write decides the stored state (and the
+ * method/id), so a legacy row matches a freshly raised invoice. Only NULL rows
+ * are touched, batches are re-read until none remain, and a failure is logged
+ * and retried on the next boot rather than blocking startup.
+ */
+async function backfillNullInvoicePaymentStatus(sql: postgres.Sql): Promise<void> {
+  const [state] = await sql<{ ready: boolean }[]>`
+    SELECT to_regclass('public.sales_invoices') IS NOT NULL AS ready`
+    .catch(() => [] as { ready: boolean }[])
+  if (!state?.ready) return
+
+  // Dynamic import keeps this bootstrap module out of the invoice write-path
+  // dependency graph; invoicePayment.ts is pure and has no imports of its own.
+  const { normalizeInvoicePayment } = await import('../invoicePayment')
+  let repaired = 0
+  for (;;) {
+    const rows = await sql<{
+      id: string
+      paymentMethod: string | null
+      paymentId: string | null
+      status: string | null
+    }[]>`
+      SELECT id,
+             payment_method AS "paymentMethod",
+             payment_id AS "paymentId",
+             status
+        FROM sales_invoices
+       WHERE payment_status IS NULL
+       LIMIT 500`
+      .catch((err) => {
+        logger.warn({ err: (err as Error)?.message }, 'Bootstrap: could not read invoices with NULL payment_status')
+        return [] as Array<{ id: string; paymentMethod: string | null; paymentId: string | null; status: string | null }>
+      })
+    if (rows.length === 0) break
+
+    let failed = false
+    for (const row of rows) {
+      const normalized = normalizeInvoicePayment({
+        paymentMethod: row.paymentMethod,
+        paymentStatus: null,
+        paymentId: row.paymentId,
+        status: row.status,
+      })
+      const updated = await sql`
+        UPDATE sales_invoices
+           SET payment_status = ${normalized.paymentStatus},
+               payment_method = ${normalized.paymentMethod},
+               payment_id = ${normalized.paymentId},
+               status = coalesce(${normalized.status ?? null}::text, status)
+         WHERE id = ${row.id} AND payment_status IS NULL`
+        .catch((err) => {
+          logger.warn(
+            { err: (err as Error)?.message, invoiceId: row.id },
+            'Bootstrap: invoice payment backfill failed',
+          )
+          return null
+        })
+      if (!updated) {
+        failed = true
+        break
+      }
+      repaired++
+    }
+    // A failed UPDATE leaves the same rows selected forever. Stop this boot
+    // and let the next startup retry instead of spinning.
+    if (failed) break
+  }
+  if (repaired > 0) {
+    logger.info({ invoices: repaired }, 'Bootstrap: backfilled NULL invoice payment statuses')
+  }
 }

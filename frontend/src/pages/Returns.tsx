@@ -4,8 +4,6 @@ import {
   ArrowDownToLine,
   Ban,
   CheckCircle2,
-  ChevronLeft,
-  ChevronRight,
   ClipboardCheck,
   CreditCard,
   Eye,
@@ -26,6 +24,7 @@ import { Input } from '@/components/ui/input'
 import { Badge, type BadgeProps } from '@/components/ui/badge'
 import { Select } from '@/components/ui/select'
 import { DataTable } from '@/components/ui/data-table'
+import { Pager } from '@/components/ui/pager'
 import { AppDialog } from '@/components/ui/app-dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
@@ -54,13 +53,17 @@ const RETURN_STATUS: Record<string, { label: string; variant: BadgeVariant }> = 
   requested: { label: 'Requested', variant: 'warning' },
   approved: { label: 'Approved', variant: 'info' },
   in_transit: { label: 'In transit', variant: 'info' },
-  received: { label: 'Received', variant: 'purple' },
+  received: { label: 'Received', variant: 'brand' },
   completed: { label: 'Completed', variant: 'success' },
   rejected: { label: 'Rejected', variant: 'muted' },
   cancelled: { label: 'Cancelled', variant: 'muted' },
   // Credit notes raised by the older invoice-return flow: goods came back and
   // were credited, so they read as completed history rather than disappearing.
   processed: { label: 'Completed (credit note)', variant: 'success' },
+  // Statuses already present in older/seeded rows. Without a mapping they fell
+  // through to the raw identifier in lowercase, which read like an error.
+  pending: { label: 'Pending', variant: 'warning' },
+  refunded: { label: 'Refunded', variant: 'success' },
 }
 
 const REFUND_STATUS: Record<string, { label: string; variant: BadgeVariant }> = {
@@ -523,7 +526,7 @@ export default function ReturnsPage() {
         header: 'Source',
         meta: { align: 'center' as const },
         cell: ({ row }) => (
-          <Badge variant={row.original.source === 'shopify' ? 'purple' : 'outline'}>
+          <Badge variant={row.original.source === 'shopify' ? 'brand' : 'outline'}>
             {row.original.source === 'shopify' ? 'Shopify' : 'ERP'}
           </Badge>
         ),
@@ -622,7 +625,7 @@ export default function ReturnsPage() {
   const refundsPages = Math.max(1, Math.ceil(refundsTotal / limit))
 
   return (
-    <div className="mx-auto w-full max-w-[1600px] space-y-5 px-4 py-4 sm:py-6 lg:px-6">
+    <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
       <PageHeader
         title="Returns & Refunds"
         subtitle="Returned goods and money refunded, kept in step with Shopify."
@@ -993,7 +996,7 @@ export default function ReturnsPage() {
                       <Badge variant={(REFUND_STATUS[refund.status] ?? REFUND_STATUS.pending).variant} dot>
                         {(REFUND_STATUS[refund.status] ?? REFUND_STATUS.pending).label}
                       </Badge>
-                      <Badge variant={refund.source === 'shopify' ? 'purple' : 'outline'}>
+                      <Badge variant={refund.source === 'shopify' ? 'brand' : 'outline'}>
                         {refund.source === 'shopify' ? 'Shopify' : 'ERP'}
                       </Badge>
                       <span className="text-muted-foreground">{refund.paymentMethod ?? '—'}</span>
@@ -1265,24 +1268,8 @@ function Field({ label, value }: { label: string; value: string }) {
   )
 }
 
-function Pager({ page, pages, total, onChange }: { page: number; pages: number; total: number; onChange: (page: number) => void }) {
-  if (total === 0) return null
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-muted-foreground">
-      <span>
-        Page {page} of {pages} · {total} record{total === 1 ? '' : 's'}
-      </span>
-      <div className="flex items-center gap-1">
-        <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => onChange(page - 1)}>
-          <ChevronLeft className="h-3.5 w-3.5" /> Prev
-        </Button>
-        <Button variant="outline" size="sm" disabled={page >= pages} onClick={() => onChange(page + 1)}>
-          Next <ChevronRight className="h-3.5 w-3.5" />
-        </Button>
-      </div>
-    </div>
-  )
-}
+// The pagination footer moved to components/ui/pager.tsx so Bookings reuses
+// the same control instead of growing a second copy.
 
 // ── Legacy invoice-return view ───────────────────────────────────────────────
 // Credit notes raised by the invoice-return workflow still render through this
@@ -1436,7 +1423,7 @@ export function ReturnsView({ returns, loading, error, stats, onStatusChange }: 
   const columns = useMemo(() => returnsColumns(onStatusChange), [onStatusChange])
 
   return (
-    <div className="mx-auto w-full max-w-[1600px] space-y-5 px-4 py-4 sm:py-6 lg:px-6">
+    <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
       <PageHeader
         title="Sales Returns"
         subtitle="Returns requested against Shopify orders — approve and refund through Razorpay."

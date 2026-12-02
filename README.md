@@ -7,7 +7,7 @@ self-hosted web stack.
 **Frontend** React 19 + Vite + Tailwind · **Backend** Express + Drizzle +
 PostgreSQL (postgres.js) · **Desktop** Electron (Windows NSIS installer, signed)
 
----
+---        
 
 ## What it does
 

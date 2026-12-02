@@ -188,6 +188,120 @@ test(
       const [stockAfterReject] = await raw.unsafe(`SELECT stock FROM products WHERE sku = 'SKU-B'`)
       assert.equal(Number(stockAfterReject.stock), 10, 'rejecting a received return undoes its restock')
 
+      // ── 4b. RMA restock follows the stored variant, not a stale SKU ───────
+      await raw.unsafe(
+        `INSERT INTO products (id, sku, name, category, stock, selling_price)
+         VALUES ('prod-variant', 'PARENT-VARIANT', 'Variant Ring', 'Rings', 0, 100)`,
+      )
+      await raw.unsafe(
+        `INSERT INTO product_variants (id, product_id, title, option_values, sku, stock, status)
+         VALUES ('var-red', 'prod-variant', 'Red', '["Red"]'::jsonb, 'OLD-RED', 0, 'active'),
+                ('var-white', 'prod-variant', 'White', '["White"]'::jsonb, 'V-WHITE', 0, 'active')`,
+      )
+      const variantLines = [
+        { sku: 'OLD-RED', variantId: 'var-red', title: 'Variant Ring', quantity: 1, price: 100 },
+        { sku: '', variantId: 'var-white', title: 'Variant Ring', quantity: 1, price: 100 },
+      ]
+      await raw.unsafe(
+        `INSERT INTO sales_orders (id, shopify_id, customer, value, currency, payment, status, date, line_items)
+         VALUES ('ord-variant', '#7002', 'Variant Buyer', 200, 'USD', 'paid', 'imported', now(), $1::jsonb)`,
+        [JSON.stringify(variantLines)],
+      )
+
+      const variantStatus = await returns.getOrderReturnStatus('ord-variant')
+      assert.equal(variantStatus.ok, true)
+      if (!variantStatus.ok) return
+      assert.deepEqual(
+        variantStatus.lines.map((l) => [l.sku, l.variantId, l.remaining]),
+        [['OLD-RED', 'var-red', 1], ['', 'var-white', 1]],
+        'a blank SKU is still returnable when its order line names a variant',
+      )
+
+      const redReturn = await returns.createSalesReturn({
+        orderId: 'ord-variant',
+        items: [{ variantId: 'var-red', qty: 1 }],
+      })
+      assert.equal(redReturn.ok, true)
+      if (!redReturn.ok) return
+      // The document says OLD-RED; the catalogue no longer does. A SKU-based
+      // restock would silently land nowhere (or on the sibling).
+      await raw.unsafe(`UPDATE product_variants SET sku = 'NEW-RED' WHERE id = 'var-red'`)
+      await returns.setSalesReturnStatus(redReturn.id, 'approved')
+      const redReceived = await returns.setSalesReturnStatus(redReturn.id, 'received', {
+        inspection: [],
+      })
+      assert.equal(redReceived.ok, true)
+      if (!redReceived.ok) return
+      assert.equal(redReceived.restocked, 1)
+      assert.equal(redReceived.inspection[0]?.variantId, 'var-red', 'the inspection keeps the variant identity')
+
+      const [redLevel] = await raw.unsafe(
+        `SELECT qty FROM stock_levels WHERE product_id = 'prod-variant' AND variant_id = 'var-red' AND location_id = 'LOC-DEFAULT'`,
+      )
+      const [whiteLevel] = await raw.unsafe(
+        `SELECT qty FROM stock_levels WHERE product_id = 'prod-variant' AND variant_id = 'var-white' AND location_id = 'LOC-DEFAULT'`,
+      )
+      assert.equal(Number(redLevel?.qty ?? 0), 1, 'the renamed-SKU return lands on its variant')
+      assert.equal(Number(whiteLevel?.qty ?? 0), 0, 'the sibling variant is untouched')
+      const variantMirrors = await raw.unsafe(
+        `SELECT id, stock FROM product_variants WHERE product_id = 'prod-variant' ORDER BY id`,
+      ).then((rows) => Object.fromEntries(rows.map((r) => [r.id, Number(r.stock)])))
+      assert.equal(variantMirrors['var-red'], 1)
+      assert.equal(variantMirrors['var-white'], 0)
+
+      const [redMovement] = await raw.unsafe(
+        `SELECT sku, qty, variant_id FROM stock_movements
+          WHERE ref_type = 'return' AND ref_id = $1 AND type = 'sale_return_in'`,
+        [redReturn.id],
+      )
+      assert.equal(redMovement?.variant_id, 'var-red')
+      assert.equal(redMovement?.sku, 'PARENT-VARIANT', 'a renamed line uses the variant parent SKU')
+      assert.equal(Number(redMovement?.qty), 1)
+
+      const redRejected = await returns.setSalesReturnStatus(redReturn.id, 'rejected')
+      assert.equal(redRejected.ok, true)
+      const [undoneLevel] = await raw.unsafe(
+        `SELECT qty FROM stock_levels WHERE product_id = 'prod-variant' AND variant_id = 'var-red' AND location_id = 'LOC-DEFAULT'`,
+      )
+      assert.equal(Number(undoneLevel?.qty ?? 0), 0, 'rejection undoes the exact variant bucket')
+      const [undoMovement] = await raw.unsafe(
+        `SELECT variant_id, qty FROM stock_movements
+          WHERE ref_type = 'return' AND ref_id = $1 AND type = 'count_adjust'`,
+        [redReturn.id],
+      )
+      assert.equal(undoMovement?.variant_id, 'var-red', 'the undo names the returned variant')
+      assert.equal(Number(undoMovement?.qty), -1)
+
+      // A line whose SKU is BLANK is just as returnable: the id is the identity.
+      const whiteReturn = await returns.createSalesReturn({
+        orderId: 'ord-variant',
+        items: [{ variantId: 'var-white', qty: 1 }],
+      })
+      assert.equal(whiteReturn.ok, true)
+      if (!whiteReturn.ok) return
+      await returns.setSalesReturnStatus(whiteReturn.id, 'approved')
+      const whiteReceived = await returns.setSalesReturnStatus(whiteReturn.id, 'received', {
+        inspection: [],
+      })
+      assert.equal(whiteReceived.ok, true)
+      if (!whiteReceived.ok) return
+      assert.equal(whiteReceived.restocked, 1)
+      const [whiteAfter] = await raw.unsafe(
+        `SELECT qty FROM stock_levels WHERE product_id = 'prod-variant' AND variant_id = 'var-white' AND location_id = 'LOC-DEFAULT'`,
+      )
+      assert.equal(Number(whiteAfter?.qty ?? 0), 1, 'a blank-SKU line restocks by its variant id')
+      const [redAfter] = await raw.unsafe(
+        `SELECT qty FROM stock_levels WHERE product_id = 'prod-variant' AND variant_id = 'var-red' AND location_id = 'LOC-DEFAULT'`,
+      )
+      assert.equal(Number(redAfter?.qty ?? 0), 0, 'the other variant stays untouched')
+      const [whiteMovement] = await raw.unsafe(
+        `SELECT variant_id, sku, qty FROM stock_movements
+          WHERE ref_type = 'return' AND ref_id = $1 AND type = 'sale_return_in'`,
+        [whiteReturn.id],
+      )
+      assert.equal(whiteMovement?.variant_id, 'var-white')
+      assert.equal(whiteMovement?.sku, 'PARENT-VARIANT')
+
       // ── 5. Refunds are keyed by Shopify's refund id ───────────────────────
       const refundOne = await returns.recordRefund({
         shopifyRefundId: '900001',
