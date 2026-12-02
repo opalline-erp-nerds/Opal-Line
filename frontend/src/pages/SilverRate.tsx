@@ -596,27 +596,6 @@ export default function SilverRatePage() {
         }
       />
 
-      {autoStatus && !autoStatus.apiUrlConfigured ? (
-        <div
-          role="alert"
-          className="flex flex-col items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200 sm:flex-row sm:items-center sm:gap-x-3"
-        >
-          <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
-          <div className="min-w-0 sm:flex-1">
-            <p className="font-semibold">Rate source not configured</p>
-            <p className="text-[13px] text-amber-800">
-              Automatic spot-rate fetching stays off until SILVER_RATE_API_URL is set on the server.
-            </p>
-          </div>
-          <Link
-            to="/system/settings"
-            className="rounded-md border border-amber-400 bg-amber-100 px-3 py-1.5 text-xs font-semibold text-amber-900 transition-colors hover:bg-amber-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-700 focus-visible:ring-offset-1 dark:border-amber-700/60 dark:bg-amber-900/40 dark:text-amber-200 dark:hover:bg-amber-900/60 dark:focus-visible:ring-amber-500"
-          >
-            Open settings
-          </Link>
-        </div>
-      ) : null}
-
       {!canApprove ? (
         <div className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50/60 px-4 py-3 text-sm text-amber-800 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200">
           <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" />
