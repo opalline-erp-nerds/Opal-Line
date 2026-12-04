@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useMemo } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
-import { ChevronRight, LogOut, Gem, ShieldCheck } from 'lucide-react'
-import { navSections } from '@/config/navigation'
+import { LogOut, Gem, ShieldCheck } from 'lucide-react'
+import { navSections, sectionForPath } from '@/config/navigation'
 import { moduleForPath } from '@/lib/permissions'
 import { useAuth } from '@/auth/auth-context'
 import { cn } from '@/lib/utils'
@@ -16,44 +16,22 @@ export function Sidebar({ collapsed, onNavigate }: SidebarProps) {
   const location = useLocation()
   const navigate = useNavigate()
   const { hasPermission, currentUser, logout } = useAuth()
-  const [expanded, setExpanded] = useState<Record<string, boolean>>(() =>
-    Object.fromEntries(navSections.map((s) => [s.label, true])),
-  )
 
+  const activeSection = sectionForPath(location.pathname)
+
+  // A heading is shown only when at least one of its pages is readable —
+  // otherwise clicking it would land on a page RequireModule immediately
+  // redirects away from.
   const visibleSections = useMemo(
     () =>
       navSections
-        .map((s) => ({
-          ...s,
-          items: s.items.filter((i) => hasPermission(moduleForPath(i.path), 'view')),
+        .map((section) => ({
+          ...section,
+          items: section.items.filter((item) => hasPermission(moduleForPath(item.path), 'view')),
         }))
-        .filter((s) => s.items.length > 0),
+        .filter((section) => section.items.length > 0),
     [hasPermission],
   )
-
-  const isPathActive = useCallback(
-    (path: string) =>
-      path === '/'
-        ? location.pathname === '/'
-        : location.pathname === path || location.pathname.startsWith(`${path}/`),
-    [location.pathname],
-  )
-
-  useEffect(() => {
-    const section = visibleSections.find((s) =>
-      s.items.some((i) => i.path !== '/' && isPathActive(i.path)),
-    )
-    if (!section) return
-    // Defer the expand out of the effect body (react/set-state-in-effect).
-    queueMicrotask(() => setExpanded((prev) => ({ ...prev, [section.label]: true })))
-  }, [location.pathname, visibleSections, isPathActive])
-
-  const isActive = isPathActive
-
-  const toggleSection = (label: string) => {
-    if (collapsed) return
-    setExpanded((prev) => ({ ...prev, [label]: !prev[label] }))
-  }
 
   const handleLogout = () => {
     logout()
@@ -93,77 +71,45 @@ export function Sidebar({ collapsed, onNavigate }: SidebarProps) {
         </div>
       )}
 
-      <div className="flex-1 overflow-y-auto overflow-x-hidden px-4 py-5 sidebar-scroll">
+      <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-3 py-5">
         <TooltipProvider delayDuration={300}>
-          {visibleSections.map((section) => {
-            const isOpen = expanded[section.label]
-            return (
-              <div key={section.label} className="mb-5">
-                <button
-                  onClick={() => toggleSection(section.label)}
+          <nav className="space-y-1.5">
+            {visibleSections.map((section) => {
+              const active = activeSection?.label === section.label
+              // The heading opens the section's first page this user may see.
+              const target = section.items[0]?.path ?? section.path
+              const content = (
+                <Link
+                  to={target}
+                  onClick={onNavigate}
+                  aria-current={active ? 'page' : undefined}
                   className={cn(
-                    'flex w-full items-center px-3 pb-2 text-[10px] font-semibold uppercase tracking-[0.12em] text-sidebar-muted/90 transition-colors hover:text-primary-700',
-                    collapsed && 'justify-center',
+                    'group relative flex items-center gap-3 rounded-full px-3.5 py-2.5 text-[14px] font-medium transition-all duration-150',
+                    collapsed && 'justify-center px-0 py-2.5',
+                    active
+                      ? 'bg-sidebar-active text-sidebar-active-foreground shadow-sm shadow-primary-600/20'
+                      : 'text-sidebar-foreground/80 hover:bg-sidebar-hover hover:text-primary-700',
                   )}
                 >
-                  {!collapsed && (
-                    <>
-                      <span>{section.label}</span>
-                      <ChevronRight
-                        className={cn(
-                          'ml-auto h-3 w-3 transition-transform',
-                          isOpen && 'rotate-90',
-                        )}
-                      />
-                    </>
-                  )}
-                </button>
-                {isOpen && (
-                  <nav className={cn('space-y-1', collapsed && 'space-y-1.5')}>
-                    {section.items.map((item) => {
-                      const active = isActive(item.path)
-                      const content = (
-                        <Link
-                          to={item.path}
-                          onClick={onNavigate}
-                          className={cn(
-                            'group relative flex items-center gap-3 rounded-full px-3.5 py-2.5 text-[14px] font-medium transition-all duration-150',
-                            collapsed && 'justify-center px-0 py-2.5',
-                            active
-                              ? 'bg-sidebar-active text-sidebar-active-foreground shadow-sm shadow-primary-600/20'
-                              : 'text-sidebar-foreground/80 hover:bg-sidebar-hover hover:text-primary-700',
-                          )}
-                        >
-                          <item.icon
-                            className={cn(
-                              'h-[18px] w-[18px] shrink-0 transition-colors',
-                              active
-                                ? 'text-sidebar-active-foreground'
-                                : 'text-sidebar-muted group-hover:text-primary-700',
-                            )}
-                          />
-                          {!collapsed && <span className="truncate">{item.title}</span>}
-                          {!collapsed && item.badge && (
-                            <span className="ml-auto rounded-full bg-primary-600 px-1.5 py-0.5 text-[10px] font-semibold text-primary-foreground">
-                              {item.badge}
-                            </span>
-                          )}
-                        </Link>
-                      )
-                      return collapsed ? (
-                        <Tooltip key={item.path}>
-                          <TooltipTrigger asChild>{content}</TooltipTrigger>
-                          <TooltipContent side="right">{item.title}</TooltipContent>
-                        </Tooltip>
-                      ) : (
-                        <div key={item.path}>{content}</div>
-                      )
-                    })}
-                  </nav>
-                )}
-              </div>
-            )
-          })}
+                  <section.icon
+                    className={cn(
+                      'h-[18px] w-[18px] shrink-0 transition-colors',
+                      active ? 'text-sidebar-active-foreground' : 'text-sidebar-muted group-hover:text-primary-700',
+                    )}
+                  />
+                  {!collapsed && <span className="truncate">{section.label}</span>}
+                </Link>
+              )
+              return collapsed ? (
+                <Tooltip key={section.label}>
+                  <TooltipTrigger asChild>{content}</TooltipTrigger>
+                  <TooltipContent side="right">{section.label}</TooltipContent>
+                </Tooltip>
+              ) : (
+                <div key={section.label}>{content}</div>
+              )
+            })}
+          </nav>
         </TooltipProvider>
       </div>
 
@@ -192,11 +138,6 @@ export function Sidebar({ collapsed, onNavigate }: SidebarProps) {
           {!collapsed && <span>Logout</span>}
         </button>
       </div>
-      <style>{`
-        .sidebar-scroll::-webkit-scrollbar { width: 6px; }
-        .sidebar-scroll::-webkit-scrollbar-thumb { background: hsl(var(--sidebar-border)); border: 0; }
-        .sidebar-scroll::-webkit-scrollbar-thumb:hover { background: hsl(var(--primary-200)); }
-      `}</style>
     </aside>
   )
 }

@@ -73,7 +73,11 @@ test('system status page shows live server info, updates and logs', async ({ pag
 })
 
 test('navigation sidebar exposes the system section', async ({ page }) => {
+  // The sidebar lists section headings only; each section's pages live in the
+  // pill bar rendered under the page title.
   await page.goto('/')
+  await expect(page.getByRole('link', { name: /^System$/i })).toBeVisible()
+  await page.getByRole('link', { name: /^System$/i }).click()
   await expect(page.getByRole('link', { name: /System Status/i })).toBeVisible()
   await expect(page.getByRole('link', { name: /Users & Roles/i })).toBeVisible()
   await expect(page.getByRole('link', { name: /Backup & Restore/i })).toBeVisible()

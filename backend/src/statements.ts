@@ -2,7 +2,17 @@ import PDFDocument from 'pdfkit'
 import { db } from './db/client'
 import * as schema from './db/schema'
 import { logger } from './logger'
-import { collectedByInvoice, creditedByInvoice, invoiceCollected, invoiceCredit, invoiceTotal, isPaidFlag, OPEN_INVOICE_WHERE, UNPAID_INVOICE } from './outstanding'
+import {
+  collectedByInvoice,
+  creditedByInvoice,
+  invoiceCollected,
+  invoiceCredit,
+  invoiceTotal,
+  isPaidFlag,
+  OPEN_INVOICE_WHERE,
+  UNPAID_INVOICE,
+} from './outstanding'
+import { asc, sql } from 'drizzle-orm'
 
 export interface CustomerDue {
   customer: string
@@ -21,27 +31,36 @@ export interface CustomerDue {
  * pre-fill, the reminder emails and the dues statement all quote the SAME
  * number the payment endpoint will accept.
  */
+
+
 export async function collectDues(): Promise<CustomerDue[]> {
   if (!db) return []
+
+  const customerKey = sql<string>`coalesce(nullif(trim(${schema.salesInvoices.customer}), ''), 'Unknown')`
+
   const rows = await db
     .select({
-      customer: sql<string>`coalesce(nullif(trim(${schema.salesInvoices.customer}), ''), 'Unknown')`,
+      customer: customerKey,
       invoiceCount: sql<number>`count(*)::int`,
       total: sql<number>`coalesce(sum(${UNPAID_INVOICE}), 0)::float`,
       oldestDate: sql<string | null>`min(${schema.salesInvoices.date})::text`,
     })
     .from(schema.salesInvoices)
+    .where(OPEN_INVOICE_WHERE)
+    .groupBy(customerKey)
 
   const withInvoices = await db
     .select({
-      customer: sql<string>`coalesce(nullif(trim(${schema.salesInvoices.customer}), ''), 'Unknown')`,
+      customer: customerKey,
       number: schema.salesInvoices.number,
       date: schema.salesInvoices.date,
     })
     .from(schema.salesInvoices)
+    .where(OPEN_INVOICE_WHERE)
     .orderBy(asc(schema.salesInvoices.date))
 
   const numbersByCustomer = new Map<string, string[]>()
+
   for (const row of withInvoices) {
     const key = String(row.customer ?? 'Unknown')
     const list = numbersByCustomer.get(key) ?? []
@@ -57,7 +76,7 @@ export async function collectDues(): Promise<CustomerDue[]> {
     invoiceNumbers: numbersByCustomer.get(String(row.customer ?? 'Unknown')) ?? [],
   }))
 }
-
+ 
 export interface DuesStatement {
   buffer: Buffer
   totalDue: number

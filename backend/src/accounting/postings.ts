@@ -1,4 +1,4 @@
-﻿import { eq, inArray } from 'drizzle-orm'
+import { eq, inArray } from 'drizzle-orm'
 import { db, schema } from '../db/client'
 import { upsertJournalEntry, removeJournalEntry, toIsoDate, ACCOUNT_CODES } from './journal'
 
@@ -265,6 +265,36 @@ export async function postExpenseJournal(expenseId: string, createdBy?: string |
 
 export async function postPaymentJournal(paymentId: string, createdBy?: string | null) {
   if (!db) return null
+  const [payment] = await db.select().from(schema.payments).where(eq(schema.payments.id, paymentId)).limit(1)
+  if (!payment) return null
+  const signedAmount = round2(n(payment.amount))
+  const amount = round2(Math.abs(signedAmount))
+  const status = String(payment.status ?? '').toLowerCase()
+  const isRefund = status === 'refunded' || status === 'refund' || signedAmount < 0
+  const remove = async () => {
+    await removeJournalEntry('payment', paymentId, createdBy ?? null).catch(() => undefined)
+    await removeJournalEntry('supplier-payment', paymentId, createdBy ?? null).catch(() => undefined)
+    await removeJournalEntry('payment-refund', paymentId, createdBy ?? null).catch(() => undefined)
+  }
+  const [invoice] = payment.invoice
+    ? await db.select().from(schema.salesInvoices).where(eq(schema.salesInvoices.number, String(payment.invoice))).limit(1)
+    : []
+  const method = String(payment.method ?? '').toLowerCase()
+  const ref = String(payment.ref ?? '')
+  const gateway = String(payment.gateway ?? '').toLowerCase()
+  const isShopify = Boolean(invoice?.shopifyOrder) || /shopify/.test(method) || ref.startsWith('#')
+  const cashAccount = /cash|cod/.test(method) ? ACCOUNT_CODES.cash : ACCOUNT_CODES.bank
+  // A credit note writes a negative payment trail so the invoice's collected
+  // total can never go above what was billed. It is NOT a money movement: the
+  // sales-return journal already reverses revenue, GST and the receivable, so
+  // posting this row again would double-count the credit AND credit the bank
+  // for cash that never left the account.
+  const isCreditNoteTrail = gateway === 'return' || /credit note/.test(method)
+  if (isCreditNoteTrail) {
+    await remove()
+    return null
+  }
+  if (isRefund) {
     await removeJournalEntry('payment', paymentId, createdBy ?? null).catch(() => undefined)
     await removeJournalEntry('supplier-payment', paymentId, createdBy ?? null).catch(() => undefined)
     if (amount <= 0) return null
@@ -350,6 +380,44 @@ export async function postSalesReturnJournal(returnId: string, createdBy?: strin
     return null
   }
   let invoice: any = null
+  if (returnRow.invoiceId) {
+    [invoice] = await db.select().from(schema.salesInvoices).where(eq(schema.salesInvoices.id, String(returnRow.invoiceId))).limit(1)
+  } else if (returnRow.order) {
+    const orderKey = String(returnRow.order)
+    const byOrder = await db.select().from(schema.salesInvoices).where(eq(schema.salesInvoices.shopifyOrder, orderKey)).limit(1)
+    // Manual RMAs may name the invoice number instead of the Shopify order.
+    const byNumber = byOrder[0]
+      ? []
+      : await db.select().from(schema.salesInvoices).where(eq(schema.salesInvoices.number, orderKey)).limit(1)
+    invoice = byOrder[0] ?? byNumber[0] ?? null
+  }
+  const base = invoice ? Math.max(amount, 0.01, round2(n(invoice.grandTotal) + n(invoice.tdsAmount))) : amount
+  const gstTotal = invoice ? invoiceGstAmount(invoice) : 0
+  const gstPortion = invoice ? round2(Math.min(gstTotal, (amount / base) * gstTotal)) : 0
+  // A bill that added TDS/TCS put that amount in the receivable and in a tax
+  // payable account. Reversing it with the return keeps the tax liability from
+  // lingering on the balance sheet (and stops it being buried in revenue).
+  const tdsTotal = invoice ? Math.max(0, n(invoice.tdsAmount)) : 0
+  const tdsPortion = invoice ? round2(Math.min(tdsTotal, (amount / base) * tdsTotal)) : 0
+  const isTcs = String(invoice?.tdsType ?? '').toUpperCase() === 'TCS'
+  const revenuePortion = round2(Math.max(0, amount - gstPortion - tdsPortion))
+  const isShopify = Boolean(invoice?.shopifyOrder) || returnRow.source === 'shopify' || String(returnRow.order ?? '').startsWith('#')
+  const lines: JournalLine[] = [
+    { accountCode: ACCOUNT_CODES.salesRevenue, debit: revenuePortion, description: `Sales return ${returnRow.number}` },
+  ]
+  if (gstPortion > 0) lines.push({ accountCode: ACCOUNT_CODES.gstOutput, debit: gstPortion, description: `GST reversal ${returnRow.number}` })
+  if (tdsPortion > 0) {
+    lines.push({
+      accountCode: isTcs ? ACCOUNT_CODES.tcsPayable : ACCOUNT_CODES.tdsPayable,
+      debit: tdsPortion,
+      description: `${isTcs ? 'TCS' : 'TDS'} reversal ${returnRow.number}`,
+    })
+  }
+  lines.push({ accountCode: ACCOUNT_CODES.receivable, credit: amount, description: `Credit note ${returnRow.creditNoteNumber || returnRow.number}` })
+  const result = await upsertJournalEntry({
+    date: toIsoDate(returnRow.date ?? returnRow.receivedAt ?? returnRow.completedAt ?? returnRow.requestedAt),
+    description: `${isShopify ? 'Shopify' : 'ERP'} sales return ${returnRow.number}`,
+    reference: returnRow.creditNoteNumber || returnRow.number,
     referenceType: 'sales-return',
     referenceId: returnRow.id,
     source: isShopify ? 'shopify' : 'erp',

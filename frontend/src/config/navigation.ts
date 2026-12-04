@@ -51,13 +51,29 @@ export interface NavItem {
 }
 
 export interface NavSection {
+  /** Sidebar heading. The sidebar renders only these, never `items`. */
   label: string
+  /** Entry page of the section — where a section with no visible items links. */
+  path: string
+  /** Icon shown beside the heading in the sidebar. */
+  icon: LucideIcon
+  /** The pages of the section, rendered as the pill bar under each page title. */
   items: NavItem[]
 }
 
+/**
+ * Single source of truth for both navigation surfaces:
+ *   - the sidebar shows one heading per section,
+ *   - `SectionPills` renders the section's `items` under the page title.
+ *
+ * 'Main' from the old sidebar is gone; its three pages are the Dashboard
+ * section's items so no page or URL was dropped.
+ */
 export const navSections: NavSection[] = [
   {
-    label: 'Main',
+    label: 'Dashboard',
+    path: '/',
+    icon: LayoutDashboard,
     items: [
       { title: 'Dashboard', path: '/', icon: LayoutDashboard },
       { title: 'Owner Insights', path: '/owner-insights', icon: BarChart3 },
@@ -66,6 +82,8 @@ export const navSections: NavSection[] = [
   },
   {
     label: 'Sales',
+    path: '/sales/invoices',
+    icon: FileText,
     items: [
       { title: 'Sales Invoices', path: '/sales/invoices', icon: FileText },
       { title: 'Quotations', path: '/sales/quotations', icon: FileSpreadsheet },
@@ -80,6 +98,8 @@ export const navSections: NavSection[] = [
   },
   {
     label: 'Purchase',
+    path: '/purchase/orders',
+    icon: ShoppingBag,
     items: [
       { title: 'Purchase Orders', path: '/purchase/orders', icon: ShoppingBag },
       { title: 'Purchase Invoices', path: '/purchase/invoices', icon: Receipt },
@@ -89,6 +109,8 @@ export const navSections: NavSection[] = [
   },
   {
     label: 'Inventory',
+    path: '/inventory/products',
+    icon: Boxes,
     items: [
       { title: 'Products', path: '/inventory/products', icon: Gem },
       { title: 'Collections & Categories', path: '/inventory/collections', icon: Layers },
@@ -103,6 +125,8 @@ export const navSections: NavSection[] = [
   },
   {
     label: 'Accounts',
+    path: '/accounts/accounting',
+    icon: Wallet,
     items: [
       { title: 'Double-Entry Accounting', path: '/accounts/accounting', icon: Calculator },
       { title: 'Expenses', path: '/accounts/expenses', icon: Wallet },
@@ -114,6 +138,8 @@ export const navSections: NavSection[] = [
   },
   {
     label: 'Reports',
+    path: '/reports/business',
+    icon: BarChart3,
     items: [
       { title: 'Business Reports', path: '/reports/business', icon: BarChart3 },
       { title: 'Day Book', path: '/reports/day-book', icon: BookOpen },
@@ -127,6 +153,8 @@ export const navSections: NavSection[] = [
   },
   {
     label: 'Shopify',
+    path: '/shopify/dashboard',
+    icon: Sparkles,
     items: [
       { title: 'Shopify Dashboard', path: '/shopify/dashboard', icon: Sparkles },
       { title: 'Orders Sync', path: '/shopify/orders', icon: ListOrdered },
@@ -141,6 +169,8 @@ export const navSections: NavSection[] = [
   },
   {
     label: 'System',
+    path: '/system/users',
+    icon: Settings,
     items: [
       { title: 'Users & Roles', path: '/system/users', icon: UserCog },
       { title: 'Backup & Restore', path: '/system/backup', icon: DatabaseBackup },
@@ -156,3 +186,28 @@ export const navSections: NavSection[] = [
     ],
   },
 ]
+
+/** True when `path` (or one of its child routes) is the current page. */
+export function isNavItemActive(pathname: string, path: string): boolean {
+  if (path === '/') return pathname === '/'
+  return pathname === path || pathname.startsWith(`${path}/`)
+}
+
+/**
+ * The section owning the current page, found by the longest matching item
+ * path so detail routes (`/sales/invoices/:id`) and nested paths light up the
+ * right heading and pill bar.
+ */
+export function sectionForPath(pathname: string): NavSection | undefined {
+  let match: NavSection | undefined
+  let matchLength = -1
+  for (const section of navSections) {
+    for (const item of section.items) {
+      if (isNavItemActive(pathname, item.path) && item.path.length > matchLength) {
+        match = section
+        matchLength = item.path.length
+      }
+    }
+  }
+  return match
+}

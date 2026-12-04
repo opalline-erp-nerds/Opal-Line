@@ -1,4 +1,4 @@
-import { Router, type Response } from 'express'
+﻿import { Router, type Response } from 'express'
 import { and, asc, desc, eq, gte, ilike, inArray, lt, ne, or, sql, type AnyColumn, type SQL } from 'drizzle-orm'
 import { db, schema } from '../db/client'
 import { CONSTANTS } from '../constants'
@@ -46,7 +46,7 @@ const round2 = (n: number) => Math.round(n * 100) / 100
 
 // Paise are kept so the KPI reads exactly the same figure as the Sales
 // Overview card (which formats the raw amount), not a rounded look-alike.
-const inr = (n: number) => `${n < 0 ? '−' : ''}₹${Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+const inr = (n: number) => `${n < 0 ? 'âˆ’' : ''}\u20B9${Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 
 function pad(n: number) {
   return String(n).padStart(2, '0')
@@ -381,7 +381,7 @@ const STANDALONE_INVOICE = sql`not (${BILLED_BY_ORDER})`
 /** True only when the order's invoice reference resolves to a real invoice.
  * An order can keep the number of an invoice that was later deleted; that
  * order is an uninvoiced sale and must stay in the ledger, or Payment Status
- * loses it while Sales still counts it (₹13,161.80 on the live data). */
+ * loses it while Sales still counts it (\u20B913,161.80 on the live data). */
 const ORDER_OWNS_LIVE_INVOICE = sql`(
   nullif(trim(${schema.salesOrders.invoice}), '') is not null
   and exists (
@@ -536,7 +536,7 @@ const sourceWhere = (source: SourceKey) => source === 'shopify' ? SHOPIFY_INVOIC
  * Revenue definition (per bucket):
  *   eligible invoices (not cancelled/refunded, not foreign-store)
  * + uninvoiced live ERP orders (their value exists only on the order row)
- * − sales returns / credit notes
+ * âˆ’ sales returns / credit notes
  * The Shopify and ERP splits use the same invoice rows: an invoice with a
  * Shopify `#order` reference is Shopify revenue, anything else is ERP. An ERP
  * order that already owns an invoice is not added again (ERP_ORDER_SALE), so
@@ -568,7 +568,7 @@ export async function salesLedgerBuckets(format: string, range: { from: string; 
     // Invoiced value is the ERP record. Shopify revenue comes from the order
     // rows below instead: the Shopify order total is what the customer was
     // billed, and an invoice built before the amount mapping was fixed can
-    // still carry ₹0. invoiceCount stays on the invoice table because the
+    // still carry \u20B90. invoiceCount stays on the invoice table because the
     // Invoices KPI means generated invoices.
     db!
       .select({
@@ -588,7 +588,7 @@ export async function salesLedgerBuckets(format: string, range: { from: string; 
       ))
       .groupBy(sql`1`),
     // Orders are the sale record. Every live Shopify order contributes its own
-    // total (invoiced or not), so a stale ₹0 invoice cannot erase a real sale;
+    // total (invoiced or not), so a stale \u20B90 invoice cannot erase a real sale;
     // uninvoiced ERP orders contribute theirs the same way. Counts and revenue
     // share this one row set, so the cards, chart and rankings cannot drift.
     db!
@@ -1356,7 +1356,7 @@ dashboardRouter.get('/dashboard/top-category', async (req, res) => {
   }
 })
 
-// ── Dashboard summary widgets ──────────────────────────────────────────
+// â”€â”€ Dashboard summary widgets â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Every list below is aggregated and limited in SQL (five rows, six for recent
 // invoices) and every daily series is grouped by the shared range buckets.
 
@@ -1834,9 +1834,9 @@ dashboardRouter.get('/dashboard/payment-status', async (req, res) => {
     // and nothing to Paid, so no amount is counted twice.
     //
     // ERP sales raised without an invoice live only on the order row; reading
-    // sales_invoices alone dropped them from the widget (₹14,988.42 on one day
-    // where Sales showed ₹1,48,382.44 and this card showed only Shopify's
-    // ₹1,33,394.02). The order rows are the same ERP_ORDER_SALE set the sales
+    // sales_invoices alone dropped them from the widget (\u20B914,988.42 on one day
+    // where Sales showed \u20B91,48,382.44 and this card showed only Shopify's
+    // \u20B91,33,394.02). The order rows are the same ERP_ORDER_SALE set the sales
     // ledger adds, so an invoiced ERP order is never counted twice.
     const collectedSub = sql`(
       select ${schema.payments.invoice} as invoice,
@@ -1869,7 +1869,7 @@ dashboardRouter.get('/dashboard/payment-status', async (req, res) => {
     )`
     // Shopify invoices mirror their order, so the invoice row reports the
     // order total the customer was billed. Older imports left grand_total at
-    // ₹0 even though the order carried the real amount; Payment Status must
+    // \u20B90 even though the order carried the real amount; Payment Status must
     // read the same number the sales cards do. ERP invoices keep their own
     // total.
     const billedInvoiceTotal = sql`case
@@ -2034,7 +2034,7 @@ dashboardRouter.get('/dashboard/payment-status', async (req, res) => {
   }
 })
 
-// ── Silver Rate History ────────────────────────────────────────────────
+// â”€â”€ Silver Rate History â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // One point per IST calendar day for either a preset window (7 | 30 | 90
 // days ending today) or an explicit inclusive `from`/`to` custom range
 // (max 365 days, capped at today). silver_rates only records *changes*, so
@@ -2325,7 +2325,7 @@ dashboardRouter.get('/dashboard/activities', async (req, res) => {
     const items = pageRows.map((l) => ({
       id: l.id,
       type: activityType(l.module, l.action),
-      title: `${l.action ?? 'Activity'}${l.entity && !String(l.action ?? '').includes(l.entity) ? ` · ${l.entity}` : ''}`,
+      title: `${l.action ?? 'Activity'}${l.entity && !String(l.action ?? '').includes(l.entity) ? ` Â· ${l.entity}` : ''}`,
       detail: l.details ?? undefined,
       actor: l.user ?? 'System',
       time: friendlyTime(l.timestamp),
@@ -2502,9 +2502,9 @@ dashboardRouter.get('/dashboard/inventory-overview', async (_req, res) => {
   }
 })
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // FINANCIAL ANALYTICS: net revenue, income vs expense, top expense (range-aware)
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 dashboardRouter.get('/dashboard/financial', async (req, res) => {
   if (!requireDb(res)) return
@@ -2618,7 +2618,7 @@ dashboardRouter.get('/dashboard/financial', async (req, res) => {
       share: curExp.total > 0 ? round2((c.amount / curExp.total) * 100) : 0,
     }))
 
-    // ── Receivable Summary (as of now, ignores the range) ──────────────────
+    // â”€â”€ Receivable Summary (as of now, ignores the range) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     // Outstanding = the unpaid part of every open invoice (unpaid or partly
     // paid), excluding voided/cancelled ones. Aging bands are days past the
     // effective due date: invoices without a due date fall back to invoice
@@ -2641,7 +2641,7 @@ dashboardRouter.get('/dashboard/financial', async (req, res) => {
     const aging = AGING_BANDS.map((b) => ({ key: b.key, label: b.label, value: 0, count: 0 }))
     let outstanding = 0
     for (const row of openRows) {
-      const unpaid = Math.max(0, num(row.grandTotal) - collectedAmount(row, paidByInvoice) - invoiceCredit(row, credits))
+      const unpaid = Math.max(0, num(row.grandTotal) - invoiceCollected(row, paidByInvoice) - invoiceCredit(row, credits))
       outstanding += unpaid
       // Effective due date: real due date, else invoice date + 30 days (the
       // settings table has no payment-terms field), else today = not overdue.
@@ -2697,9 +2697,9 @@ dashboardRouter.get('/dashboard/financial', async (req, res) => {
   }
 })
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // RECEIVABLES AGING: outstanding balance bucketed by invoice due date
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 /** Parse a stored naive timestamp ('YYYY-MM-DD' or with a time part). */
 function parseNaive(s: string | null): Date | null {
@@ -2767,7 +2767,7 @@ dashboardRouter.get('/dashboard/aging', async (_req, res) => {
     let overdueTotal = 0
     let overdueCount = 0
     for (const row of openRows) {
-      const unpaid = Math.max(0, num(row.grandTotal) - collectedAmount(row, paidByInvoice) - invoiceCredit(row, credits))
+      const unpaid = Math.max(0, num(row.grandTotal) - invoiceCollected(row, paidByInvoice) - invoiceCredit(row, credits))
       total += unpaid
       const due = parseNaive(row.dueDate)
       if (!due || due > todayDate) {
@@ -2863,7 +2863,7 @@ dashboardRouter.get('/dashboard/aging/invoices', async (req, res) => {
         date: r.date,
         dueDate: r.dueDate,
         grandTotal: round2(num(r.grandTotal)),
-        outstanding: round2(Math.max(0, num(r.grandTotal) - collectedAmount(r, paidByInvoice) - invoiceCredit(r, credits))),
+        outstanding: round2(Math.max(0, num(r.grandTotal) - invoiceCollected(r, paidByInvoice) - invoiceCredit(r, credits))),
         paymentStatus: r.paymentStatus ?? '',
         status: r.status ?? '',
         daysOverdue: r.dueDate ? Number(r.daysOverdue ?? 0) : 0,
@@ -2875,9 +2875,9 @@ dashboardRouter.get('/dashboard/aging/invoices', async (req, res) => {
   }
 })
 
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // PROFIT ANALYTICS: owner-level profit trends, best sellers, expenses netting
-// ─────────────────────────────────────────────────────────────────────────────
+// â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 dashboardRouter.get('/dashboard/profit', async (req, res) => {
   if (!requireDb(res)) return
@@ -2988,7 +2988,7 @@ dashboardRouter.get('/dashboard/profit', async (req, res) => {
       : []
 
     // Revenue is ex-GST: line taxable amounts less the invoice's discount
-    // backed out of GST. COGS is ex-GST too: qty × purchased unit cost.
+    // backed out of GST. COGS is ex-GST too: qty Ã— purchased unit cost.
     const taxableByMonth = new Map<string, number>()
     const cogsByMonth = new Map<string, number>()
     const uncostedByMonth = new Map<string, number>()
@@ -3289,7 +3289,7 @@ dashboardRouter.get('/reports/product-margins', async (req, res) => {
       const entry = bySku.get(key) ?? { name: String(it.product ?? key), qty: 0, revenue: 0, cost: 0 }
       entry.qty += num(it.qty)
       entry.revenue += num(it.amount)
-      // Cost basis = metal value (weight × rate); making charge is revenue-generating labour
+      // Cost basis = metal value (weight Ã— rate); making charge is revenue-generating labour
       entry.cost += num(it.weight) * num(it.silverRate)
       bySku.set(key, entry)
     }
@@ -3661,7 +3661,7 @@ dashboardRouter.get('/dashboard/stock-running', async (_req, res) => {
   }
 })
 
-// ─── Day Book: everything that happened today on one page ────────────────────
+// â”€â”€â”€ Day Book: everything that happened today on one page â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 dashboardRouter.get('/reports/day-book', async (req, res) => {
   if (!requireDb(res)) return
   try {
@@ -3710,7 +3710,7 @@ dashboardRouter.get('/reports/day-book', async (req, res) => {
   }
 })
 
-// ─── Order Detail 360: one call = order + items + invoice + payments + shipment + events + customer ──
+// â”€â”€â”€ Order Detail 360: one call = order + items + invoice + payments + shipment + events + customer â”€â”€
 dashboardRouter.get('/orders/:id/full', async (req, res) => {
   if (!requireDb(res)) return
   try {
@@ -3768,7 +3768,7 @@ dashboardRouter.get('/orders/:id/full', async (req, res) => {
   }
 })
 
-// ─── HSN-wise Summary Report ──────────────────────────────────────
+// â”€â”€â”€ HSN-wise Summary Report â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 dashboardRouter.get('/reports/hsn', async (req, res) => {
   if (!requireDb(res)) return
   try {
@@ -3868,7 +3868,7 @@ dashboardRouter.get('/reports/hsn', async (req, res) => {
   }
 })
 
-// ─── GST Reconciliation Report ────────────────────────────────────
+// â”€â”€â”€ GST Reconciliation Report â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 dashboardRouter.get('/reports/gst-reconciliation', async (req, res) => {
   if (!requireDb(res)) return
   try {
@@ -3931,7 +3931,7 @@ dashboardRouter.get('/reports/gst-reconciliation', async (req, res) => {
         b2cTaxable += taxable
       }
 
-      // Check: expected GST = discount-free taxable value × invoice rate.
+      // Check: expected GST = discount-free taxable value Ã— invoice rate.
       const expectedGst = expectedInvoiceGst(inv)
       const diff = Math.abs(expectedGst - gst)
       if (diff > 0.01) {
@@ -3957,3 +3957,4 @@ dashboardRouter.get('/reports/gst-reconciliation', async (req, res) => {
     res.status(500).json({ error: 'Failed to generate GST reconciliation' })
   }
 })
+

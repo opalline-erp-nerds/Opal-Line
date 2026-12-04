@@ -40,6 +40,24 @@ import {
 } from '../lib/stockAging'
 import { gstOn, invoiceTotals } from '../invoiceTotals'
 import { normalizeInvoicePayment, normalizeInvoicePaymentPatch } from '../invoicePayment'
+import {
+  DEFAULT_LOCATION_ID,
+  ensureDefaultLocation,
+  availableAtLocation,
+  applyStockMovement,
+  assertStockAvailable,
+  InsufficientStockError,
+  setStockTotalTo,
+  resolveMovementLocation,
+  type StockSkuResolution,
+  type Tx,
+} from '../stock'
+
+import {
+  OPEN_INVOICE_WHERE,
+  collectedByInvoice,
+  invoiceOutstanding,
+} from '../outstanding'
 import { fixedPieceRateFor } from '../orderPricing'
 import {
   invoiceComponentTotals,
