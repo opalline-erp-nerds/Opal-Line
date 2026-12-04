@@ -468,8 +468,8 @@ export default function BarcodeLabelsPage() {
   }
 
   return (
-    <div className="mx-auto w-full max-w-[1600px] space-y-2 px-5 py-3 sm:py-4 lg:px-7">
-      <PageHeader
+    <div className="mx-auto w-full max-w-[1600px] space-y-1 px-5 py-3 sm:py-4 lg:px-7">
+      <PageHeader className="space-y-1 [&>nav]:hidden"
         title={
           <span className="flex items-center gap-3">
             <div className="flex h-11 w-11 items-center justify-center rounded-lg bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300 ring-1 ring-primary-100">
