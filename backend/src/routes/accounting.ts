@@ -1,38 +1,84 @@
 ﻿import { Router, type Request, type Response } from 'express'
-import { eq, and, gte, lte, desc, sql } from 'drizzle-orm'
+import { and, desc, eq, gte, inArray, isNotNull, lte, sql, type SQL } from 'drizzle-orm'
+import { randomBytes } from 'node:crypto'
 import { db, schema } from '../db/client'
 import { accounts, journalEntries, journalEntryLines, salesInvoices } from '../db/schema'
 import { requireAuth } from '../sessions'
 import { requirePermission } from '../rbac'
-import { randomBytes } from 'node:crypto'
 import { logger } from '../logger'
 import { routeParam } from '../lib/routeParams'
-import { ensureDefaultAccounts, postJournalEntry, toIsoDate, ACCOUNT_CODES } from '../accounting/journal'
+import { normalizeReportDate } from '../lib/reportDate'
+import { ensureDefaultAccounts, postJournalEntry, toIsoDate } from '../accounting/journal'
 import { postSalesInvoiceJournal } from '../accounting/postings'
+import {
+  accountingDashboardReport,
+  balanceSheetReport,
+  bankBalanceReport,
+  payablesReport,
+  profitAndLossReport,
+  trialBalanceReport,
+} from '../accounting/reports'
+import { reconcileAccountingJournals } from '../accounting/recovery'
+import { receivableSummary } from '../outstanding'
 
 const router = Router()
-const round2 = (n: number) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100
+const round2 = (value: number) => Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100
 
-const entrySource = (e: { source?: string | null; reference?: string | null; referenceType?: string | null; isAuto?: boolean | null }) => {
-  const stored = String(e.source ?? '').toLowerCase()
+// Report classification depends on the type, so an unknown one would drop an
+// account out of every statement while still appearing in the trial balance.
+const ACCOUNT_TYPES = new Set(['asset', 'liability', 'equity', 'revenue', 'expense'])
+
+// Automated postings own these reference types. A manual entry reusing one
+// could add a second "invoice" journal beside the real one (manual entries are
+// inserts, not upserts) and double the revenue in every report.
+const RESERVED_REFERENCE_TYPES = new Set([
+  'invoice', 'invoice-cogs', 'payment', 'payment-refund', 'refund',
+  'sales-return', 'sales-return-cogs', 'purchase-invoice', 'purchase-return',
+  'supplier-payment', 'expense',
+])
+
+const entrySource = (entry: { source?: string | null; reference?: string | null; referenceType?: string | null; isAuto?: boolean | null }) => {
+  const stored = String(entry.source ?? '').toLowerCase()
   if (stored === 'shopify' || stored === 'erp' || stored === 'manual' || stored === 'system') return stored
-  return String(e.reference ?? '').startsWith('#') || String(e.referenceType ?? '').includes('shopify') ? 'shopify' : (e.isAuto ? 'erp' : 'manual')
+  return String(entry.reference ?? '').startsWith('#') || String(entry.referenceType ?? '').includes('shopify')
+    ? 'shopify'
+    : entry.isAuto ? 'erp' : 'manual'
 }
 
-// GET /api/v1/accounts — list all accounts
+const entrySourceSql = () => sql<string>`case
+  when lower(coalesce(${journalEntries.source}, '')) in ('shopify', 'erp', 'manual', 'system') then lower(coalesce(${journalEntries.source}, ''))
+  when coalesce(${journalEntries.reference}, '') like '#%' or lower(coalesce(${journalEntries.referenceType}, '')) like '%shopify%' then 'shopify'
+  when ${journalEntries.isAuto} then 'erp'
+  else 'manual'
+end`
+
+const sourceCondition = (source?: string) => {
+  if (!source || source === 'all') return undefined
+  return sql`${entrySourceSql()} = ${source}`
+}
+
+const dateConditions = (column: any, dateFrom?: string, dateTo?: string) => {
+  const conditions = []
+  // Clamp impossible month-end dates ("2026-11-31") to the real last day —
+  // Postgres rejects them with 22008, which would fail the whole request.
+  const from = normalizeReportDate(dateFrom)
+  const to = normalizeReportDate(dateTo)
+  if (from) conditions.push(gte(column, from))
+  if (to) conditions.push(lte(column, to))
+  return conditions.length > 0 ? and(...conditions) : undefined
+}
+
 router.get('/', requireAuth, requirePermission('accounts', 'view'), async (_req: Request, res: Response) => {
   if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
   try {
     await ensureDefaultAccounts()
-    const rows = await db.select().from(accounts).orderBy(accounts.code)
-    res.json(rows)
+    res.json(await db.select().from(accounts).orderBy(accounts.code))
   } catch (err) {
     logger.error({ err }, 'Failed to list accounts')
     res.status(500).json({ error: 'Failed to fetch accounts' })
   }
 })
 
-// POST /api/v1/accounts — create account
 router.post('/', requireAuth, requirePermission('accounts', 'edit'), async (req: Request, res: Response) => {
   if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
   try {
@@ -40,10 +86,18 @@ router.post('/', requireAuth, requirePermission('accounts', 'edit'), async (req:
     if (!code || !name || !type) {
       res.status(400).json({ error: 'code, name, and type are required' }); return
     }
+    if (!ACCOUNT_TYPES.has(String(type))) {
+      res.status(400).json({ error: `type must be one of: ${[...ACCOUNT_TYPES].join(', ')}` }); return
+    }
+    const trimmedCode = String(code).trim()
+    const [duplicate] = await db.select({ id: accounts.id }).from(accounts).where(eq(accounts.code, trimmedCode)).limit(1)
+    if (duplicate) {
+      res.status(409).json({ error: `Account code ${trimmedCode} already exists` }); return
+    }
     const id = `ACC-${randomBytes(6).toString('hex')}`
     const [row] = await db.insert(accounts).values({
       id,
-      code: String(code).trim(),
+      code: trimmedCode,
       name: String(name).trim(),
       type: String(type),
       subType: subType ? String(subType) : null,
@@ -59,11 +113,15 @@ router.post('/', requireAuth, requirePermission('accounts', 'edit'), async (req:
     res.status(201).json(row)
   } catch (err) {
     logger.error({ err }, 'Failed to create account')
+    const message = err instanceof Error ? err.message : ''
+    const cause = err instanceof Error && err.cause instanceof Error ? err.cause.message : ''
+    if (/unique|duplicate key/i.test(`${message} ${cause}`)) {
+      res.status(409).json({ error: 'That account code already exists' }); return
+    }
     res.status(500).json({ error: 'Failed to create account' })
   }
 })
 
-// PATCH /api/v1/accounts/:id — update account
 router.patch('/:id', requireAuth, requirePermission('accounts', 'edit'), async (req: Request, res: Response) => {
   if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
   try {
@@ -71,7 +129,21 @@ router.patch('/:id', requireAuth, requirePermission('accounts', 'edit'), async (
     const updates: Record<string, unknown> = {}
     const { name, type, subType, parentId, isGroup, isActive, branchId } = req.body ?? {}
     if (name !== undefined) updates.name = String(name).trim()
-    if (type !== undefined) updates.type = String(type)
+    if (type !== undefined) {
+      if (!ACCOUNT_TYPES.has(String(type))) {
+        res.status(400).json({ error: `type must be one of: ${[...ACCOUNT_TYPES].join(', ')}` }); return
+      }
+      const [posted] = await db
+        .select({ id: journalEntryLines.id })
+        .from(journalEntryLines)
+        .where(eq(journalEntryLines.accountId, accountId))
+        .limit(1)
+      if (posted) {
+        res.status(400).json({ error: 'Cannot change the type of an account that has posted journal entries — reclassify it with a journal entry instead' })
+        return
+      }
+      updates.type = String(type)
+    }
     if (subType !== undefined) updates.subType = String(subType)
     if (parentId !== undefined) updates.parentId = String(parentId)
     if (isGroup !== undefined) updates.isGroup = Boolean(isGroup)
@@ -89,32 +161,41 @@ router.patch('/:id', requireAuth, requirePermission('accounts', 'edit'), async (
   }
 })
 
-// GET /api/v1/accounts/journal-entries — list with filters
 router.get('/journal-entries', requireAuth, requirePermission('accounts', 'view'), async (req: Request, res: Response) => {
   if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
   try {
     const { dateFrom, dateTo, referenceType, source } = req.query as Record<string, string | undefined>
-    const conditions = []
-    if (dateFrom) conditions.push(gte(journalEntries.date, dateFrom))
-    if (dateTo) conditions.push(lte(journalEntries.date, dateTo))
+    const limit = Math.min(Math.max(Number(req.query.limit) || 500, 1), 1000)
+    const offset = Math.max(Number(req.query.offset) || 0, 0)
+    const conditions: SQL[] = []
+    const dateFilter = dateConditions(journalEntries.date, dateFrom, dateTo)
+    const sourceFilter = sourceCondition(source)
+    if (dateFilter) conditions.push(dateFilter)
+    if (sourceFilter) conditions.push(sourceFilter)
     if (referenceType) conditions.push(eq(journalEntries.referenceType, referenceType))
-    const where = conditions.length > 0 ? and(...conditions) : undefined
-    const rows = await db.select().from(journalEntries).where(where).orderBy(desc(journalEntries.date))
-    const filtered = source && source !== 'all' ? rows.filter((r) => entrySource(r) === source) : rows
-    res.json(filtered)
+    const rows = await db
+      .select()
+      .from(journalEntries)
+      .where(conditions.length > 0 ? and(...conditions) : undefined)
+      .orderBy(desc(journalEntries.date), desc(journalEntries.id))
+      .limit(limit)
+      .offset(offset)
+    res.json(rows)
   } catch (err) {
     logger.error({ err }, 'Failed to list journal entries')
     res.status(500).json({ error: 'Failed to fetch journal entries' })
   }
 })
 
-// POST /api/v1/accounts/journal-entries — create manual journal entry
 router.post('/journal-entries', requireAuth, requirePermission('accounts', 'edit'), async (req: Request, res: Response) => {
   if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
   try {
     const { date, description, reference, referenceType, referenceId, lines } = req.body ?? {}
     if (!date || !Array.isArray(lines) || lines.length < 2) {
       res.status(400).json({ error: 'date and at least 2 lines are required' }); return
+    }
+    if (referenceType && RESERVED_REFERENCE_TYPES.has(String(referenceType).toLowerCase())) {
+      res.status(400).json({ error: `referenceType '${referenceType}' is reserved for automatic postings` }); return
     }
     const result = await postJournalEntry({
       date: toIsoDate(date),
@@ -140,135 +221,39 @@ router.post('/journal-entries', requireAuth, requirePermission('accounts', 'edit
   }
 })
 
-// GET /api/v1/accounts/trial-balance
 router.get('/trial-balance', requireAuth, requirePermission('accounts', 'view'), async (req: Request, res: Response) => {
   if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
   try {
-    await ensureDefaultAccounts()
     const { dateFrom, dateTo } = req.query as Record<string, string | undefined>
-    const conditions = []
-    if (dateFrom) conditions.push(gte(journalEntries.date, dateFrom))
-    if (dateTo) conditions.push(lte(journalEntries.date, dateTo))
-    const where = conditions.length > 0 ? and(...conditions) : undefined
-
-    const rows = await db
-      .select({
-        accountId: accounts.id,
-        accountCode: accounts.code,
-        accountName: accounts.name,
-        accountType: accounts.type,
-        totalDebit: sql<number>`COALESCE(SUM(${journalEntryLines.debit}), 0)`.as('total_debit'),
-        totalCredit: sql<number>`COALESCE(SUM(${journalEntryLines.credit}), 0)`.as('total_credit'),
-      })
-      .from(accounts)
-      .leftJoin(journalEntryLines, eq(journalEntryLines.accountId, accounts.id))
-      .leftJoin(journalEntries, eq(journalEntries.id, journalEntryLines.journalEntryId))
-      .where(where)
-      .groupBy(accounts.id, accounts.code, accounts.name, accounts.type)
-      .orderBy(accounts.code)
-
-    const balanceSheet = rows.map((r) => ({
-      ...r,
-      balance: Number(r.totalDebit) - Number(r.totalCredit),
-    }))
-
-    const totalDebit = balanceSheet.reduce((s, r) => s + Number(r.totalDebit), 0)
-    const totalCredit = balanceSheet.reduce((s, r) => s + Number(r.totalCredit), 0)
-
-    res.json({ accounts: balanceSheet, totalDebit, totalCredit, isBalanced: Math.abs(totalDebit - totalCredit) < 0.01 })
+    res.json(await trialBalanceReport({ dateFrom, dateTo }))
   } catch (err) {
     logger.error({ err }, 'Failed to generate trial balance')
     res.status(500).json({ error: 'Failed to generate trial balance' })
   }
 })
 
-// GET /api/v1/accounts/profit-and-loss
 router.get('/profit-and-loss', requireAuth, requirePermission('accounts', 'view'), async (req: Request, res: Response) => {
   if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
   try {
-    await ensureDefaultAccounts()
     const { dateFrom, dateTo } = req.query as Record<string, string | undefined>
-    const conditions = []
-    if (dateFrom) conditions.push(gte(journalEntries.date, dateFrom))
-    if (dateTo) conditions.push(lte(journalEntries.date, dateTo))
-    const where = conditions.length > 0 ? and(...conditions) : undefined
-
-    const rows = await db
-      .select({
-        accountId: accounts.id,
-        accountCode: accounts.code,
-        accountName: accounts.name,
-        accountType: accounts.type,
-        totalDebit: sql<number>`COALESCE(SUM(${journalEntryLines.debit}), 0)`.as('total_debit'),
-        totalCredit: sql<number>`COALESCE(SUM(${journalEntryLines.credit}), 0)`.as('total_credit'),
-      })
-      .from(accounts)
-      .leftJoin(journalEntryLines, eq(journalEntryLines.accountId, accounts.id))
-      .leftJoin(journalEntries, eq(journalEntries.id, journalEntryLines.journalEntryId))
-      .where(where)
-      .groupBy(accounts.id, accounts.code, accounts.name, accounts.type)
-      .orderBy(accounts.code)
-
-    const revenue = rows
-      .filter((r) => r.accountType === 'revenue')
-      .map((r) => ({ ...r, amount: Number(r.totalCredit) - Number(r.totalDebit) }))
-    const expenses = rows
-      .filter((r) => r.accountType === 'expense')
-      .map((r) => ({ ...r, amount: Number(r.totalDebit) - Number(r.totalCredit) }))
-
-    const totalRevenue = revenue.reduce((s, r) => s + r.amount, 0)
-    const totalExpenses = expenses.reduce((s, r) => s + r.amount, 0)
-    const netProfit = totalRevenue - totalExpenses
-
-    res.json({ revenue, expenses, totalRevenue, totalExpenses, netProfit })
+    res.json(await profitAndLossReport({ dateFrom, dateTo }))
   } catch (err) {
     logger.error({ err }, 'Failed to generate P&L')
     res.status(500).json({ error: 'Failed to generate profit and loss statement' })
   }
 })
 
-// GET /api/v1/accounts/balance-sheet
-router.get('/balance-sheet', requireAuth, requirePermission('accounts', 'view'), async (_req: Request, res: Response) => {
+router.get('/balance-sheet', requireAuth, requirePermission('accounts', 'view'), async (req: Request, res: Response) => {
   if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
   try {
-    await ensureDefaultAccounts()
-    const rows = await db
-      .select({
-        accountId: accounts.id,
-        accountCode: accounts.code,
-        accountName: accounts.name,
-        accountType: accounts.type,
-        totalDebit: sql<number>`COALESCE(SUM(${journalEntryLines.debit}), 0)`.as('total_debit'),
-        totalCredit: sql<number>`COALESCE(SUM(${journalEntryLines.credit}), 0)`.as('total_credit'),
-      })
-      .from(accounts)
-      .leftJoin(journalEntryLines, eq(journalEntryLines.accountId, accounts.id))
-      .leftJoin(journalEntries, eq(journalEntries.id, journalEntryLines.journalEntryId))
-      .groupBy(accounts.id, accounts.code, accounts.name, accounts.type)
-      .orderBy(accounts.code)
-
-    const assets = rows
-      .filter((r) => r.accountType === 'asset')
-      .map((r) => ({ ...r, balance: Number(r.totalDebit) - Number(r.totalCredit) }))
-    const liabilities = rows
-      .filter((r) => r.accountType === 'liability')
-      .map((r) => ({ ...r, balance: Number(r.totalCredit) - Number(r.totalDebit) }))
-    const equity = rows
-      .filter((r) => r.accountType === 'equity')
-      .map((r) => ({ ...r, balance: Number(r.totalCredit) - Number(r.totalDebit) }))
-
-    const totalAssets = assets.reduce((s, r) => s + r.balance, 0)
-    const totalLiabilities = liabilities.reduce((s, r) => s + r.balance, 0)
-    const totalEquity = equity.reduce((s, r) => s + r.balance, 0)
-
-    res.json({ assets, liabilities, equity, totalAssets, totalLiabilities, totalEquity })
+    const { dateFrom, dateTo } = req.query as Record<string, string | undefined>
+    res.json(await balanceSheetReport({ dateFrom, dateTo }))
   } catch (err) {
     logger.error({ err }, 'Failed to generate balance sheet')
     res.status(500).json({ error: 'Failed to generate balance sheet' })
   }
 })
 
-// POST /api/v1/accounts/journal-entries/post/:id — auto-generate journal entry for an invoice
 router.post('/journal-entries/post/:id', requireAuth, requirePermission('accounts', 'edit'), async (req: Request, res: Response) => {
   if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
   try {
@@ -283,26 +268,86 @@ router.post('/journal-entries/post/:id', requireAuth, requirePermission('account
   }
 })
 
-// GET /api/v1/accounts/ledger — unified/general ledger view
 router.get('/ledger', requireAuth, requirePermission('accounts', 'view'), async (req: Request, res: Response) => {
   if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
   try {
-    const { dateFrom, dateTo, source, search } = req.query as Record<string, string | undefined>
-    const conditions = []
-    if (dateFrom) conditions.push(gte(journalEntries.date, dateFrom))
-    if (dateTo) conditions.push(lte(journalEntries.date, dateTo))
-    const where = conditions.length > 0 ? and(...conditions) : undefined
-    const entries = await db.select().from(journalEntries).where(where).orderBy(desc(journalEntries.date)).limit(500)
-    let rows = entries.map((e) => ({
-      id: e.id, entryNumber: e.entryNumber, date: e.date, description: e.description, reference: e.reference,
-      referenceType: e.referenceType, referenceId: e.referenceId, isAuto: e.isAuto,
-      source: entrySource(e),
-    }))
-    if (source && source !== 'all') rows = rows.filter((r) => r.source === source)
-    if (search) {
-      const q = search.toLowerCase()
-      rows = rows.filter((r) => `${r.entryNumber} ${r.reference ?? ''} ${r.description ?? ''} ${r.referenceType ?? ''}`.toLowerCase().includes(q))
+    const { dateFrom, dateTo, source, search, accountId } = req.query as Record<string, string | undefined>
+    const limit = Math.min(Math.max(Number(req.query.limit) || 500, 1), 1000)
+    const offset = Math.max(Number(req.query.offset) || 0, 0)
+    const conditions: SQL[] = []
+    const dateFilter = dateConditions(journalEntries.date, dateFrom, dateTo)
+    const sourceFilter = sourceCondition(source)
+    if (dateFilter) conditions.push(dateFilter)
+    if (sourceFilter) conditions.push(sourceFilter)
+    if (accountId) {
+      conditions.push(sql`exists (
+        select 1 from ${journalEntryLines}
+        where ${eq(journalEntryLines.journalEntryId, journalEntries.id)}
+          and ${eq(journalEntryLines.accountId, accountId)}
+      )`)
     }
+    if (search) {
+      const pattern = `%${search.toLowerCase()}%`
+      conditions.push(sql`(
+        lower(coalesce(${journalEntries.entryNumber}, '')) like ${pattern}
+        or lower(coalesce(${journalEntries.reference}, '')) like ${pattern}
+        or lower(coalesce(${journalEntries.description}, '')) like ${pattern}
+        or lower(coalesce(${journalEntries.referenceType}, '')) like ${pattern}
+        or exists (
+          select 1 from journal_entry_lines ledger_search_line
+          left join accounts ledger_search_account on ledger_search_account.id = ledger_search_line.account_id
+          where ledger_search_line.journal_entry_id = ${journalEntries.id}
+            and (lower(coalesce(ledger_search_account.code, '')) like ${pattern} or lower(coalesce(ledger_search_account.name, '')) like ${pattern})
+        )
+      )`)
+    }
+    const entries = await db
+      .select()
+      .from(journalEntries)
+      .where(conditions.length > 0 ? and(...conditions) : undefined)
+      .orderBy(desc(journalEntries.date), desc(journalEntries.id))
+      .limit(limit)
+      .offset(offset)
+    const ids = entries.map((entry) => entry.id)
+    const lines = ids.length > 0
+      ? await db
+        .select({
+          id: journalEntryLines.id,
+          journalEntryId: journalEntryLines.journalEntryId,
+          accountId: journalEntryLines.accountId,
+          accountCode: accounts.code,
+          accountName: accounts.name,
+          debit: journalEntryLines.debit,
+          credit: journalEntryLines.credit,
+          description: journalEntryLines.description,
+        })
+        .from(journalEntryLines)
+        .leftJoin(accounts, eq(accounts.id, journalEntryLines.accountId))
+        .where(inArray(journalEntryLines.journalEntryId, ids))
+      : []
+    const linesByEntry = new Map<string, typeof lines>()
+    for (const line of lines) {
+      const list = linesByEntry.get(line.journalEntryId) ?? []
+      list.push(line)
+      linesByEntry.set(line.journalEntryId, list)
+    }
+    let rows = entries.map((entry) => {
+      const entryLines = linesByEntry.get(entry.id) ?? []
+      return {
+        id: entry.id,
+        entryNumber: entry.entryNumber,
+        date: entry.date,
+        description: entry.description,
+        reference: entry.reference,
+        referenceType: entry.referenceType,
+        referenceId: entry.referenceId,
+        isAuto: entry.isAuto,
+        source: entrySource(entry),
+        lines: entryLines,
+        totalDebit: round2(entryLines.reduce((sum, line) => sum + Number(line.debit ?? 0), 0)),
+        totalCredit: round2(entryLines.reduce((sum, line) => sum + Number(line.credit ?? 0), 0)),
+      }
+    })
     res.json(rows)
   } catch (err) {
     logger.error({ err }, 'Failed to fetch ledger')
@@ -310,113 +355,177 @@ router.get('/ledger', requireAuth, requirePermission('accounts', 'view'), async 
   }
 })
 
-// GET /api/v1/accounts/dashboard — accounting dashboard KPIs from journals/real data
+router.get('/ledger/:id', requireAuth, requirePermission('accounts', 'view'), async (req: Request, res: Response) => {
+  if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
+  try {
+    const id = routeParam(req.params.id)
+    const [entry] = await db.select().from(journalEntries).where(eq(journalEntries.id, id)).limit(1)
+    if (!entry) { res.status(404).json({ error: 'Journal entry not found' }); return }
+    const lines = await db
+      .select({
+        id: journalEntryLines.id,
+        accountId: journalEntryLines.accountId,
+        accountCode: accounts.code,
+        accountName: accounts.name,
+        debit: journalEntryLines.debit,
+        credit: journalEntryLines.credit,
+        description: journalEntryLines.description,
+      })
+      .from(journalEntryLines)
+      .leftJoin(accounts, eq(accounts.id, journalEntryLines.accountId))
+      .where(eq(journalEntryLines.journalEntryId, id))
+    res.json({
+      ...entry,
+      source: entrySource(entry),
+      lines,
+      totalDebit: round2(lines.reduce((sum, line) => sum + Number(line.debit ?? 0), 0)),
+      totalCredit: round2(lines.reduce((sum, line) => sum + Number(line.credit ?? 0), 0)),
+    })
+  } catch (err) {
+    logger.error({ err }, 'Failed to fetch journal entry')
+    res.status(500).json({ error: 'Failed to fetch journal entry' })
+  }
+})
+
+router.get('/bank-balance', requireAuth, requirePermission('accounts', 'view'), async (req: Request, res: Response) => {
+  if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
+  try {
+    const { dateFrom, dateTo } = req.query as Record<string, string | undefined>
+    res.json(await bankBalanceReport({ dateFrom, dateTo }))
+  } catch (err) {
+    logger.error({ err }, 'Failed to fetch bank balance')
+    res.status(500).json({ error: 'Failed to fetch bank balance' })
+  }
+})
+
 router.get('/dashboard', requireAuth, requirePermission('accounts', 'view'), async (req: Request, res: Response) => {
   if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
   try {
-    await ensureDefaultAccounts()
     const { dateFrom, dateTo } = req.query as Record<string, string | undefined>
-    const conditions = []
-    if (dateFrom) conditions.push(gte(journalEntries.date, dateFrom))
-    if (dateTo) conditions.push(lte(journalEntries.date, dateTo))
-    const where = conditions.length > 0 ? and(...conditions) : undefined
-
-    const sums = await db.execute(sql`
-      select
-        coalesce(sum(case when a.code = ${ACCOUNT_CODES.salesRevenue} then jel.credit - jel.debit else 0 end),0) as revenue,
-        coalesce(sum(case when a.type = 'expense' then jel.debit - jel.credit else 0 end),0) as expenses,
-        coalesce(sum(case when a.code in (${ACCOUNT_CODES.cash}, ${ACCOUNT_CODES.bank}) then jel.debit - jel.credit else 0 end),0) as bank_balance,
-        coalesce(sum(case when a.code = ${ACCOUNT_CODES.receivable} then jel.debit - jel.credit else 0 end),0) as receivable,
-        coalesce(sum(case when a.code = ${ACCOUNT_CODES.payable} then jel.credit - jel.debit else 0 end),0) as payable
-      from journal_entry_lines jel
-      join journal_entries je on je.id = jel.journal_entry_id
-      join accounts a on a.id = jel.account_id
-      ${where ? sql`where ${dateFrom ? sql`je.date >= ${dateFrom}` : sql`true`} and ${dateTo ? sql`je.date <= ${dateTo}` : sql`true`}` : sql``}
-    ` as any)
-    const row: any = (sums as any)?.rows?.[0] ?? (Array.isArray(sums) ? sums[0] : {}) ?? {}
-    const revenue = round2(Number(row.revenue || 0))
-    const expenses = round2(Number(row.expenses || 0))
-    const profit = round2(revenue - expenses)
-
-    const [invoiceCount] = await db.select({ count: sql<number>`count(*)` }).from(schema.salesInvoices)
-    const [expenseCount] = await db.select({ count: sql<number>`count(*)` }).from(schema.expenses)
-    const [shopifyOrders] = await db.select({ count: sql<number>`count(*)` }).from(schema.salesOrders).where(sql`${schema.salesOrders.shopifyId} is not null`)
-    res.json({
-      revenue, expenses, profit,
-      bankBalance: round2(Number(row.bank_balance || 0)),
-      receivable: round2(Number(row.receivable || 0)),
-      payable: round2(Number(row.payable || 0)),
-      counts: { invoices: Number(invoiceCount?.count ?? 0), expenses: Number(expenseCount?.count ?? 0), shopifyOrders: Number(shopifyOrders?.count ?? 0) },
-    })
+    res.json(await accountingDashboardReport({ dateFrom, dateTo }))
   } catch (err) {
     logger.error({ err }, 'Failed to fetch accounting dashboard')
     res.status(500).json({ error: 'Failed to fetch accounting dashboard' })
   }
 })
 
-// GET /api/v1/accounts/unified-transactions — real transactions view with source filter
+router.get('/receivables', requireAuth, requirePermission('accounts', 'view'), async (_req: Request, res: Response) => {
+  if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
+  try {
+    res.json(await receivableSummary())
+  } catch (err) {
+    logger.error({ err }, 'Failed to fetch receivables')
+    res.status(500).json({ error: 'Failed to fetch receivables' })
+  }
+})
+
+router.get('/payables', requireAuth, requirePermission('accounts', 'view'), async (_req: Request, res: Response) => {
+  if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
+  try {
+    res.json(await payablesReport())
+  } catch (err) {
+    logger.error({ err }, 'Failed to fetch payables')
+    res.status(500).json({ error: 'Failed to fetch payables' })
+  }
+})
+
 router.get('/unified-transactions', requireAuth, requirePermission('accounts', 'view'), async (req: Request, res: Response) => {
   if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
   try {
-    const { source = 'all', limit = '100' } = req.query as Record<string, string>
-    const lim = Math.min(Number(limit) || 100, 500)
-    const out: any[] = []
+    const { source = 'all', dateFrom, dateTo } = req.query as Record<string, string | undefined>
+    const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 500)
     const [invoices, purchases, expenses, payments, orders, refunds, salesReturns, purchaseReturns] = await Promise.all([
-      db.select().from(schema.salesInvoices).orderBy(desc(schema.salesInvoices.date)).limit(lim),
-      db.select().from(schema.purchaseInvoices).orderBy(desc(schema.purchaseInvoices.date)).limit(lim),
-      db.select().from(schema.expenses).orderBy(desc(schema.expenses.date)).limit(lim),
-      db.select().from(schema.payments).orderBy(desc(schema.payments.date)).limit(lim),
-      db.select().from(schema.salesOrders).where(sql`${schema.salesOrders.shopifyId} is not null`).orderBy(desc(schema.salesOrders.date)).limit(lim),
-      db.select().from(schema.refunds).orderBy(desc(schema.refunds.createdAt)).limit(lim),
-      db.select().from(schema.salesReturns).orderBy(desc(schema.salesReturns.date)).limit(lim),
-      db.select().from(schema.purchaseReturns).orderBy(desc(schema.purchaseReturns.date)).limit(lim),
+      db.select().from(schema.salesInvoices).where(dateConditions(schema.salesInvoices.date, dateFrom, dateTo)).orderBy(desc(schema.salesInvoices.date)).limit(limit),
+      db.select().from(schema.purchaseInvoices).where(dateConditions(schema.purchaseInvoices.date, dateFrom, dateTo)).orderBy(desc(schema.purchaseInvoices.date)).limit(limit),
+      db.select().from(schema.expenses).where(dateConditions(schema.expenses.date, dateFrom, dateTo)).orderBy(desc(schema.expenses.date)).limit(limit),
+      db.select().from(schema.payments).where(dateConditions(schema.payments.date, dateFrom, dateTo)).orderBy(desc(schema.payments.date)).limit(limit),
+      db.select().from(schema.salesOrders).where(and(isNotNull(schema.salesOrders.shopifyId), dateConditions(schema.salesOrders.date, dateFrom, dateTo))).orderBy(desc(schema.salesOrders.date)).limit(limit),
+      db.select().from(schema.refunds).where(dateConditions(schema.refunds.createdAt, dateFrom, dateTo)).orderBy(desc(schema.refunds.createdAt)).limit(limit),
+      db.select().from(schema.salesReturns).where(dateConditions(schema.salesReturns.date, dateFrom, dateTo)).orderBy(desc(schema.salesReturns.date)).limit(limit),
+      db.select().from(schema.purchaseReturns).where(dateConditions(schema.purchaseReturns.date, dateFrom, dateTo)).orderBy(desc(schema.purchaseReturns.date)).limit(limit),
     ])
-    for (const inv of invoices) out.push({ id: inv.id, date: inv.date, type: 'Sales Invoice', ref: inv.number, customer: inv.customer, amount: inv.grandTotal, status: inv.paymentStatus || inv.status, source: inv.shopifyOrder ? 'shopify' : 'erp' })
-    for (const p of purchases) out.push({ id: p.id, date: p.date, type: 'Purchase Invoice', ref: p.number, customer: p.supplier, amount: p.total, status: p.status, source: 'erp' })
-    for (const e of expenses) out.push({ id: e.id, date: e.date, type: 'Expense', ref: e.category, customer: e.by, amount: e.amount, status: e.status, source: 'erp' })
-    for (const p of payments) out.push({ id: p.id, date: p.date, type: 'Payment', ref: p.ref || p.invoice, customer: p.customer, amount: p.amount, status: p.status, source: p.gateway ? 'shopify' : 'erp' })
-    for (const o of orders) out.push({ id: o.id, date: o.date, type: 'Shopify Order', ref: o.shopifyId, customer: o.customer, amount: o.value, status: o.shopifyFinancialStatus || o.payment, source: 'shopify' })
-    for (const r of refunds) out.push({ id: r.id, date: r.processedAt || r.createdAt, type: r.source === 'shopify' ? 'Shopify Refund' : 'Refund', ref: r.shopifyRefundId || r.number, customer: r.customer, amount: r.refundedAmount || r.amount, status: r.status, source: r.source === 'shopify' ? 'shopify' : 'erp' })
-    for (const r of salesReturns) out.push({ id: r.id, date: r.date ?? r.requestedAt, type: r.source === 'shopify' ? 'Shopify Sales Return' : 'Sales Return', ref: r.creditNoteNumber || r.number, customer: r.customer, amount: r.amount, status: r.status, source: r.source === 'shopify' || String(r.order ?? '').startsWith('#') ? 'shopify' : 'erp' })
-    for (const r of purchaseReturns) out.push({ id: r.id, date: r.date, type: 'Purchase Return', ref: r.number, customer: r.supplier, amount: r.amount, status: r.status, source: 'erp' })
+    const invoiceByNumber = new Map(invoices.map((invoice) => [String(invoice.number), invoice]))
+    const allInvoices = invoiceByNumber.size > 0
+      ? await db.select().from(schema.salesInvoices).where(inArray(schema.salesInvoices.number, [...invoiceByNumber.keys()]))
+      : []
+    const shopifyInvoices = new Map(allInvoices.filter((invoice) => invoice.shopifyOrder).map((invoice) => [String(invoice.number), true]))
+    const allRefIds = [...new Set([
+      ...invoices.map((row) => row.id),
+      ...purchases.map((row) => row.id),
+      ...expenses.map((row) => row.id),
+      ...payments.map((row) => row.id),
+      ...refunds.map((row) => row.id),
+      ...salesReturns.map((row) => row.id),
+      ...purchaseReturns.map((row) => row.id),
+    ].filter(Boolean))]
+    const journals = allRefIds.length > 0
+      ? await db
+        .select({ referenceType: journalEntries.referenceType, referenceId: journalEntries.referenceId, id: journalEntries.id })
+        .from(journalEntries)
+        .where(inArray(journalEntries.referenceId, allRefIds))
+      : []
+    const journaled = new Set(journals.map((entry) => `${entry.referenceType}:${entry.referenceId}`))
+    const hasJournal = (type: string, id: string) => journaled.has(`${type}:${id}`)
+    const out: any[] = []
+    for (const row of invoices) out.push({ id: row.id, date: row.date, type: 'Sales Invoice', ref: row.number, party: row.customer, amount: round2(Number(row.grandTotal ?? 0) + Number(row.tdsAmount ?? 0)), status: row.paymentStatus || row.status, source: row.shopifyOrder ? 'shopify' : 'erp', journalPosted: hasJournal('invoice', row.id) })
+    for (const row of purchases) out.push({ id: row.id, date: row.date, type: 'Purchase Invoice', ref: row.number, party: row.supplier, amount: round2(Number(row.total ?? 0) + Number(row.tcsAmount ?? 0)), tcsAmount: round2(Number(row.tcsAmount ?? 0)), status: row.status, source: 'erp', journalPosted: hasJournal('purchase-invoice', row.id) })
+    for (const row of expenses) out.push({ id: row.id, date: row.date, type: 'Expense', ref: row.category, party: row.by, amount: round2(Number(row.amount ?? 0)), status: row.status, source: 'erp', journalPosted: hasJournal('expense', row.id) })
+    for (const row of payments) {
+      const shopify = shopifyInvoices.has(String(row.invoice ?? '')) || String(row.ref ?? '').startsWith('#')
+      out.push({ id: row.id, date: row.date, type: 'Payment', ref: row.ref || row.invoice, party: row.customer, amount: round2(Number(row.amount ?? 0)), status: row.status, source: shopify ? 'shopify' : 'erp', journalPosted: hasJournal('payment', row.id) || hasJournal('payment-refund', row.id) })
+    }
+    for (const row of orders) out.push({ id: row.id, date: row.date, type: 'Shopify Order', ref: row.shopifyId, party: row.customer, amount: round2(Number(row.value ?? 0)), status: row.shopifyFinancialStatus || row.payment, source: 'shopify', journalPosted: false })
+    for (const row of refunds) out.push({ id: row.id, date: row.processedAt || row.createdAt, type: row.source === 'shopify' ? 'Shopify Refund' : 'Refund', ref: row.shopifyRefundId || row.number, party: row.customer, amount: round2(Number(row.refundedAmount ?? row.amount ?? 0)), status: row.status, source: row.source === 'shopify' ? 'shopify' : 'erp', journalPosted: hasJournal('refund', row.id) })
+    for (const row of salesReturns) out.push({ id: row.id, date: row.date ?? row.requestedAt, type: row.source === 'shopify' ? 'Shopify Sales Return' : 'Sales Return', ref: row.creditNoteNumber || row.number, party: row.customer, amount: round2(Number(row.amount ?? 0)), status: row.status, source: row.source === 'shopify' || String(row.order ?? '').startsWith('#') ? 'shopify' : 'erp', journalPosted: hasJournal('sales-return', row.id) })
+    for (const row of purchaseReturns) out.push({ id: row.id, date: row.date, type: 'Purchase Return', ref: row.number, party: row.supplier, amount: round2(Number(row.amount ?? 0)), status: row.status, source: 'erp', journalPosted: hasJournal('purchase-return', row.id) })
     const filtered = source === 'all' ? out : out.filter((row) => row.source === source)
-    filtered.sort((a,b) => String(b.date ?? '').localeCompare(String(a.date ?? '')))
-    res.json(filtered.slice(0, lim))
+    filtered.sort((a, b) => String(b.date ?? '').localeCompare(String(a.date ?? '')))
+    res.json(filtered.slice(0, limit))
   } catch (err) {
     logger.error({ err }, 'Failed to fetch unified transactions')
     res.status(500).json({ error: 'Failed to fetch unified transactions' })
   }
 })
 
-// POST /api/v1/accounts/reconcile/shopify — basic Shopify payment reconciliation (orders vs invoices/payments/refunds)
-router.post('/reconcile/shopify', requireAuth, requirePermission('accounts', 'edit'), async (_req: Request, res: Response) => {
+router.post('/reconcile/shopify', requireAuth, requirePermission('accounts', 'edit'), async (req: Request, res: Response) => {
   if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
   try {
-    const orders = await db.select().from(schema.salesOrders).where(sql`${schema.salesOrders.shopifyId} is not null`)
+    const { dateFrom, dateTo } = req.body ?? {}
+    const range = dateConditions(schema.salesOrders.date, dateFrom ? String(dateFrom) : undefined, dateTo ? String(dateTo) : undefined)
+    const orders = await db.select().from(schema.salesOrders).where(and(isNotNull(schema.salesOrders.shopifyId), range))
     const invoices = await db.select().from(schema.salesInvoices).where(sql`${schema.salesInvoices.shopifyOrder} is not null`)
     const refunds = await db.select().from(schema.refunds)
     const journals = await db.select({ referenceId: journalEntries.referenceId }).from(journalEntries).where(eq(journalEntries.referenceType, 'invoice'))
-    const journaledInvoiceIds = new Set(journals.map((j) => String(j.referenceId ?? '')))
-    const invByOrder = new Map(invoices.map((i) => [String(i.shopifyOrder), i]))
-    const orderRefs = new Set(orders.map((o) => String(o.shopifyId ?? '')))
+    const journaledInvoiceIds = new Set(journals.map((entry) => String(entry.referenceId ?? '')))
+    const invoicesByOrder = new Map(invoices.map((invoice) => [String(invoice.shopifyOrder), invoice]))
+    const orderRefs = new Set(orders.map((order) => String(order.shopifyId ?? '')))
     let matched = 0, missingInvoice = 0, mismatched = 0, refunded = 0, missingJournal = 0
-    const unmatchedRefunds = refunds.filter((r) => r.source === 'shopify' && r.shopifyOrder && !orderRefs.has(String(r.shopifyOrder))).length
-    for (const o of orders) {
-      const inv = invByOrder.get(String(o.shopifyId))
-      if (!inv) { missingInvoice++; continue }
-      const orderRef = String(o.shopifyId ?? '')
-      const orderRefunds = refunds.filter((r) => String(r.shopifyOrder) === orderRef && r.status === 'completed')
-      const refundedAmt = orderRefunds.reduce((s,r) => s + Number(r.refundedAmount ?? r.amount ?? 0), 0)
-      if (refundedAmt > 0) refunded++
-      const diff = Math.abs(Number(inv.grandTotal ?? 0) - Number(o.value ?? 0))
-      if (!journaledInvoiceIds.has(String(inv.id))) missingJournal++
+    const unmatchedRefunds = refunds.filter((refund) => refund.source === 'shopify' && refund.shopifyOrder && !orderRefs.has(String(refund.shopifyOrder))).length
+    for (const order of orders) {
+      const invoice = invoicesByOrder.get(String(order.shopifyId))
+      if (!invoice) { missingInvoice++; continue }
+      const orderRefunds = refunds.filter((refund) => String(refund.shopifyOrder) === String(order.shopifyId) && refund.status === 'completed')
+      if (orderRefunds.some((refund) => Number(refund.refundedAmount ?? refund.amount ?? 0) > 0)) refunded++
+      const diff = Math.abs(round2(Number(invoice.grandTotal ?? 0)) - round2(Number(order.value ?? 0)))
+      const hasJournal = journaledInvoiceIds.has(String(invoice.id))
+      if (!hasJournal) missingJournal++
       if (diff > 1) mismatched++
-      else matched++
+      else if (hasJournal) matched++
     }
     res.json({ totalShopifyOrders: orders.length, matched, missingInvoice, mismatched, ordersWithRefunds: refunded, missingJournal, unmatchedRefunds })
   } catch (err) {
     logger.error({ err }, 'Failed to reconcile shopify')
     res.status(500).json({ error: 'Failed to reconcile shopify' })
+  }
+})
+
+router.post('/reconcile/journals', requireAuth, requirePermission('accounts', 'edit'), async (_req: Request, res: Response) => {
+  if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
+  try {
+    res.json(await reconcileAccountingJournals())
+  } catch (err) {
+    logger.error({ err }, 'Failed to reconcile journals')
+    res.status(500).json({ error: 'Failed to reconcile journals' })
   }
 })
 

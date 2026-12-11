@@ -468,8 +468,8 @@ export default function BarcodeLabelsPage() {
   }
 
   return (
-    <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
-      <PageHeader
+    <div className="mx-auto w-full max-w-[1600px] space-y-1 px-5 py-3 sm:py-4 lg:px-7">
+      <PageHeader className="space-y-1 [&>nav]:hidden"
         title={
           <span className="flex items-center gap-3">
             <div className="flex h-11 w-11 items-center justify-center rounded-lg bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300 ring-1 ring-primary-100">
@@ -501,7 +501,7 @@ export default function BarcodeLabelsPage() {
         }
       />
 
-      <div className="grid shrink-0 grid-cols-1 gap-3 md:grid-cols-3">
+      <div className="grid shrink-0 grid-cols-1 gap-2 md:grid-cols-3">
         {[
           { key: 'thermal', title: 'Thermal Label', desc: 'Direct thermal / label printer', icon: Printer },
           { key: 'jewellery', title: 'Jewellery Tag', desc: 'Tag-style jewellery labels', icon: Tag },
@@ -514,7 +514,7 @@ export default function BarcodeLabelsPage() {
               key={m.key}
               type="button"
               onClick={() => setPrinterMode(m.key as 'thermal' | 'jewellery' | 'sheet')}
-              className={`flex items-center gap-3 rounded-xl border p-4 text-left transition-all ${
+              className={`flex items-center gap-3 rounded-xl border p-2 text-left transition-all ${
                 active
                   ? 'border-primary bg-primary-50 shadow-sm ring-1 ring-primary/30 dark:bg-primary-50/60'
                   : 'border-border bg-card hover:border-primary/40 hover:bg-muted/40'

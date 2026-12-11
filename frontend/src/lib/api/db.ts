@@ -951,6 +951,11 @@ export const dbApi = {
       { method: 'PATCH', body: JSON.stringify(body) },
     ),
   getBankAccounts: () => list<BankAccount>('/db/bank-accounts', PAGED),
+  restoreBankAccount: (id: string, token: string) =>
+    request<{ ok: boolean; id: string }>(`/db/bank-accounts/${encodeURIComponent(id)}/undo`, {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    }),
   getLedgerEntries: () => list<LedgerEntry>('/db/ledger', PAGED),
   getExpenses: () => list<Expense>('/db/expenses', PAGED),
   getPayments: () => list<Payment>('/db/payments', PAGED),
@@ -1137,5 +1142,5 @@ export const dbApi = {
   update: <T = Record<string, unknown>>(resource: string, id: string, body: Record<string, unknown>) =>
     request<T>(`/db/${resource}/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   remove: (resource: string, id: string) =>
-    request<{ ok: boolean }>(`/db/${resource}/${id}`, { method: 'DELETE' }),
+    request<{ ok: boolean; undoToken?: string }>(`/db/${resource}/${id}`, { method: 'DELETE' }),
 }

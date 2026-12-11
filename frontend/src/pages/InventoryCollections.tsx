@@ -41,9 +41,9 @@ const PRICING_LABEL: Record<string, string> = {
  * follows.
  */
 export default function InventoryCollectionsPage() {
-  const { hasPermission } = useAuth()
-  const canCreate = hasPermission('inventory', 'create')
-  const canEdit = hasPermission('inventory', 'edit')
+  const { hasPagePermission } = useAuth()
+  const canCreate = hasPagePermission('/inventory/collections', 'create')
+  const canEdit = hasPagePermission('/inventory/collections', 'edit')
 
   const [collections, setCollections] = useState<ProductCollection[]>([])
   const [categories, setCategories] = useState<ProductCategory[]>([])

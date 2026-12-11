@@ -27,7 +27,7 @@ interface HeaderProps {
 
 export function Header({ onToggleSidebar, onOpenSearch }: HeaderProps) {
   const { rate: silverRate } = useSilverRate()
-  const { currentUser, logout, refresh, permissionsMeta, hasPermission } = useAuth()
+  const { currentUser, logout, refresh, permissionsMeta, hasPagePermission } = useAuth()
   const navigate = useNavigate()
   const [theme, setThemeState] = useState<Theme>(() => getTheme())
   const [notifications, setNotifications] = useState<Activity[]>([])
@@ -138,7 +138,7 @@ export function Header({ onToggleSidebar, onOpenSearch }: HeaderProps) {
       </button>
 
       <div className="ml-auto flex items-center gap-1.5 sm:gap-3">
-        {hasPermission('silver-rate', 'view') ? (
+        {hasPagePermission('/silver-rate', 'view') ? (
           <Link
             to="/silver-rate"
             className="group hidden items-center gap-3 rounded-full border border-primary-100 bg-primary-50/60 px-4 py-1.5 transition-colors hover:bg-primary-50 lg:flex"
@@ -271,22 +271,22 @@ export function Header({ onToggleSidebar, onOpenSearch }: HeaderProps) {
           </TooltipProvider>
           <DropdownMenuContent align="end" className="w-52">
             <DropdownMenuLabel className="text-xs text-muted-foreground">Create new</DropdownMenuLabel>
-            {hasPermission('sales', 'create') && (
+            {hasPagePermission('/sales/orders', 'create') && (
               <DropdownMenuItem onClick={() => navigate('/sales/orders?new=1')}>
                 <ShoppingBag className="h-3.5 w-3.5" /> Sales Order
               </DropdownMenuItem>
             )}
-            {hasPermission('sales', 'create') && (
+            {hasPagePermission('/sales/bookings', 'create') && (
               <DropdownMenuItem onClick={() => navigate('/sales/bookings?new=1')}>
                 <FileText className="h-3.5 w-3.5" /> Booking
               </DropdownMenuItem>
             )}
-            {hasPermission('inventory', 'create') && (
+            {hasPagePermission('/inventory/products', 'create') && (
               <DropdownMenuItem onClick={() => navigate('/inventory/products?new=1')}>
                 <Gem className="h-3.5 w-3.5" /> Product
               </DropdownMenuItem>
             )}
-            {hasPermission('sales', 'create') && (
+            {hasPagePermission('/sales/customers', 'create') && (
               <DropdownMenuItem onClick={() => navigate('/sales/customers?new=1')}>
                 <UserPlus className="h-3.5 w-3.5" /> Customer
               </DropdownMenuItem>

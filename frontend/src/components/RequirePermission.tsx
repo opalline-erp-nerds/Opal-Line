@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Navigate, useLocation, useNavigate } from 'react-router-dom'
 import { ShieldAlert, WifiOff } from 'lucide-react'
 import { useAuth } from '@/auth/auth-context'
-import { MODULES, moduleForPath, pathForModule } from '@/lib/permissions'
+import { MODULES, pathForModule } from '@/lib/permissions'
 import { navSections } from '@/config/navigation'
 import { Button } from '@/components/ui/button'
 import ChangePasswordPage from '@/pages/ChangePassword'
@@ -42,9 +42,9 @@ export function RequireAuth({ children }: { children: React.ReactNode }) {
 }
 
 export function RequireModule({ module, children }: { module: string; children: React.ReactNode }) {
-  const { hasPermission } = useAuth()
+  const { hasPermission, hasPagePermission } = useAuth()
   const location = useLocation()
-  if (hasPermission(module, 'view')) {
+  if (hasPagePermission(location.pathname, 'view') && hasPermission(module, 'view')) {
     return <>{children}</>
   }
   // Module not granted. Send the user to the first page they CAN see — a real
@@ -57,7 +57,7 @@ export function RequireModule({ module, children }: { module: string; children: 
   const target =
     navSections
       .flatMap((s) => s.items)
-      .find((i) => hasPermission(moduleForPath(i.path), 'view'))?.path ?? pathForModule(first.key)
+      .find((i) => hasPagePermission(i.path, 'view'))?.path ?? pathForModule(first.key)
   if (target === location.pathname) return <NoModulesAccess />
   return <Navigate to={target} replace />
 }

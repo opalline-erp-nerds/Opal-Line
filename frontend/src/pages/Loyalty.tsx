@@ -111,8 +111,8 @@ function points(value: number | null | undefined): string {
 }
 
 export default function LoyaltyPage() {
-  const { hasPermission } = useAuth()
-  const canAdjust = hasPermission('system', 'edit')
+  const { hasPagePermission } = useAuth()
+  const canAdjust = hasPagePermission('/sales/loyalty', 'edit')
 
   const [summary, setSummary] = useState<LoyaltySummary>(EMPTY_SUMMARY)
   const [config, setConfig] = useState<LoyaltyConfig | null>(null)

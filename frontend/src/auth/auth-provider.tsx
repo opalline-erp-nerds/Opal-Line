@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { authApi, dbApi, rbacApi, resetCsrfToken } from '@/lib/api'
-import { can } from '@/lib/permissions'
-import type { ModulePermission, Permissions, User, UserPermissions } from '@/types'
+import { can, pageAllows } from '@/lib/permissions'
+import type { Permissions, User, UserPermissions } from '@/types'
 import { AuthContext } from './auth-context'
 import { isConfirmedSessionLoss } from './sessionFailure'
 import { markSessionCleared, markSessionEstablished, onSessionLost } from './sessionSignal'
@@ -126,7 +126,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [load])
 
   const hasPermission = useCallback(
-    (moduleKey: string, action: keyof ModulePermission) => can(permissions, moduleKey, action),
+    (moduleKey: string, action: Parameters<typeof can>[2]) => can(permissions, moduleKey, action),
+    [permissions],
+  )
+  const hasPagePermission = useCallback(
+    (pathname: string, action: Parameters<typeof pageAllows>[2]) => pageAllows(permissions, pathname, action),
     [permissions],
   )
 
@@ -141,9 +145,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       login,
       logout,
       hasPermission,
+      hasPagePermission,
       refresh,
     }),
-    [currentUser, permissions, permissionsMeta, users, loading, sessionUnavailable, login, logout, hasPermission, refresh],
+    [currentUser, permissions, permissionsMeta, users, loading, sessionUnavailable, login, logout, hasPermission, hasPagePermission, refresh],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

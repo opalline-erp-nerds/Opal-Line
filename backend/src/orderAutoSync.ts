@@ -221,8 +221,7 @@ let lastResult: OrderAutoSyncRunResult | null = null
 let consecutiveFailures = 0
 
 export async function getOrderSyncIntervalSeconds(): Promise<number> {
-  // The Settings value wins so an operator can change it at runtime; the env
-  // var is the deployment default for headless instances.
+  if (process.env.ORDER_AUTO_SYNC_INTERVAL_SECONDS?.trim() === '0') return 0
   try {
     const settings = await readNotificationSettings()
     const stored = settings[ORDER_SYNC_INTERVAL_KEY]

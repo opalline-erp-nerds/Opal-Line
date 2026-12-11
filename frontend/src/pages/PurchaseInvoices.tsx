@@ -10,6 +10,7 @@ import {
   Plus,
   Receipt,
   RefreshCw,
+  ShoppingCart,
   Search,
   Trash2,
   Wallet,
@@ -503,10 +504,27 @@ export default function PurchaseInvoicesPage() {
         header: 'Balance',
         meta: { align: 'right' as const },
         cell: ({ row }) => {
-          const balance = row.original.balance ?? row.original.total
+          // The server sends the reconciled balance (total − recorded payments).
+          // Fall back only for an older payload, and never quote the whole bill
+          // as owed once it is paid.
           const paid = row.original.paidAmount ?? 0
-          if (paid <= 0) return <span className="tabular-nums text-muted-foreground">—</span>
-          return <span className="tabular-nums font-medium text-red-600 dark:text-red-400">{formatCurrency(balance)}</span>
+          const balance =
+            row.original.balance ??
+            (row.original.status === 'paid' ? 0 : Math.max(0, row.original.total - paid))
+          if (row.original.status === 'cancelled') {
+            return <span className="tabular-nums text-muted-foreground">—</span>
+          }
+          return (
+            <span
+              className={
+                balance > 0
+                  ? 'tabular-nums font-medium text-red-600 dark:text-red-400'
+                  : 'tabular-nums text-muted-foreground'
+              }
+            >
+              {formatCurrency(balance)}
+            </span>
+          )
         },
       },
       {
@@ -554,29 +572,20 @@ export default function PurchaseInvoicesPage() {
   return (
     <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
       <PageHeader
-        title="Purchase Invoices"
-        subtitle="Supplier invoices for raw silver received against purchase orders — each line lands in stock."
-        actions={
-          <>
-            <Button variant="outline" size="sm" onClick={() => exportTable('purchase-invoices.csv', columns, filtered)}>
-              <Download className="h-3.5 w-3.5" /> Export
-            </Button>
-            <Button size="sm" onClick={openCreate}>
-              <Plus className="h-4 w-4" /> Record Purchase
-            </Button>
-          </>
-        }
+        title="Purchase"
+        subtitle="Supplier bills, orders, returns and reports for silver stock."
+        icon={<ShoppingCart className="h-6 w-6" />}
       />
 
-      <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
-        <MiniCard icon={Receipt} label="Total Invoices" value={formatNumber(invoices.length)} sub="All time" tint="bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300" />
-        <MiniCard icon={Wallet} label="Total Value" value={formatCurrency(invoices.reduce((a, i) => a + i.total, 0))} sub="Including GST" tint="bg-info-50 text-info-700" />
-        <MiniCard icon={Wallet} label="Outstanding" value={formatCurrency(outstanding)} sub="Not yet paid" tint="bg-warning-50 text-warning-700" />
-        <MiniCard icon={Weight} label="Silver Received" value={formatWeight(totalWeight)} sub="Gross weight" tint="bg-success-50 text-success-700" />
-      </div>
-
       <Card>
-        <CardContent className="space-y-4 p-4">
+        <CardContent className="space-y-4 p-4 sm:p-5">
+          <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+            <MiniCard icon={Receipt} label="Total Invoices" value={formatNumber(invoices.length)} sub="All time" tint="bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300" />
+            <MiniCard icon={Wallet} label="Total Value" value={formatCurrency(invoices.reduce((a, i) => a + i.total, 0))} sub="Including GST" tint="bg-info-50 text-info-700" />
+            <MiniCard icon={Wallet} label="Outstanding" value={formatCurrency(outstanding)} sub="Not yet paid" tint="bg-warning-50 text-warning-700" />
+            <MiniCard icon={Weight} label="Silver Received" value={formatWeight(totalWeight)} sub="Gross weight" tint="bg-success-50 text-success-700" />
+          </div>
+
           <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
             <div className="relative min-w-[240px] flex-1">
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
@@ -599,8 +608,16 @@ export default function PurchaseInvoicesPage() {
               onValueChange={setStatusFilter}
               className="w-[140px]"
             />
-            <div className="ml-auto text-xs text-muted-foreground">
-              <span className="font-semibold text-foreground">{filtered.length}</span> of {invoices.length} invoices
+            <div className="ml-auto flex flex-wrap items-center gap-2">
+              <span className="text-xs text-muted-foreground">
+                <span className="font-semibold text-foreground">{filtered.length}</span> of {invoices.length} invoices
+              </span>
+              <Button variant="outline" size="sm" onClick={() => exportTable('purchase-invoices.csv', columns, filtered)}>
+                <Download className="h-3.5 w-3.5" /> Export
+              </Button>
+              <Button size="sm" onClick={openCreate}>
+                <Plus className="h-4 w-4" /> Record Purchase
+              </Button>
             </div>
           </div>
 
@@ -610,6 +627,7 @@ export default function PurchaseInvoicesPage() {
             loading={loading}
             emptyMessage="No purchase invoices found"
             onRowClick={openViewById}
+            stickyHeader
           />
         </CardContent>
       </Card>

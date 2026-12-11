@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { Router, type Response } from 'express'
 import { eq } from 'drizzle-orm'
 import { db, schema } from '../db/client'
-import { MODULES, MODULE_KEYS, computeUserPermissions, defaultRolePermissions, emptyPermissions } from '../rbac'
+import { MODULES, computeUserPermissions, defaultRolePermissions, sanitizePermissions } from '../rbac'
 import { requirePermission, requireSuperAdmin } from '../rbac'
 import { actorFromRequest, recordActivity } from '../activity'
 import { recountCustomerStatsBoth } from '../customerStats'
@@ -17,25 +17,6 @@ function requireDb(res: Response) {
     return false
   }
   return true
-}
-
-function sanitizePermissions(value: unknown): Permissions {
-  const out = emptyPermissions()
-  if (value && typeof value === 'object') {
-    for (const key of MODULE_KEYS) {
-      const cell = (value as Record<string, unknown>)[key]
-      if (cell && typeof cell === 'object') {
-        const c = cell as Record<string, unknown>
-        out[key] = {
-          view: Boolean(c.view),
-          create: Boolean(c.create),
-          edit: Boolean(c.edit),
-          delete: Boolean(c.delete),
-        }
-      }
-    }
-  }
-  return out
 }
 
 rbacRouter.get('/modules', (_req, res) => {
@@ -182,6 +163,12 @@ rbacRouter.put('/users/:id/permissions', requireSuperAdmin, async (req, res) => 
     }
     const [user] = await db!.select().from(schema.users).where(eq(schema.users.id, routeParam(req.params.id))).limit(1)
     if (!user) return res.status(404).json({ error: 'User not found' })
+    // Full access is what this role *is*, and computeUserPermissions returns it
+    // before reading any stored row: an override here would be a dead row that
+    // silently claims to restrict the account. Refuse it instead.
+    if (user.role === 'Super Admin') {
+      return res.status(400).json({ error: 'Super Admin always has full access and cannot be overridden' })
+    }
 
     const raw = req.body?.permissions
     const permissions: Permissions | null = raw === null || raw === undefined ? null : sanitizePermissions(raw)

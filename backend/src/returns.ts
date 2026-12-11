@@ -1155,7 +1155,7 @@ export async function recordRefund(input: RecordRefundInput): Promise<RecordRefu
       })
       return { id, number, created: true, status }
     })
-    void import('./accounting/hooks').then(({ queueRefundJournal }) => queueRefundJournal(saved.id, input.createdBy ?? null)).catch((err) => logger.warn({ err, refundId: saved.id }, 'Failed to sync refund journal'))
+    await import('./accounting/hooks').then(({ queueRefundJournal }) => queueRefundJournal(saved.id, input.createdBy ?? null)).catch((err) => logger.warn({ err, refundId: saved.id }, 'Failed to sync refund journal'))
     return saved
   } catch (err) {
     logger.error({ err, externalId, orderRef }, 'recordRefund failed')

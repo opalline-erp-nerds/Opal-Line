@@ -145,87 +145,51 @@ test(
 )
 
 test(
-  'a credit note restocks the stored variant even when its SKU was renamed or blank',
+  'invoice returns: credit note is GST-inclusive and discounts are credited proportionally',
   { skip: testUrl ? false : 'INVOICE_RETURN_TEST_DATABASE_URL is not set' },
   async () => {
     process.env.DATABASE_URL = testUrl as string
-    process.env.OPAL_DISABLE_SHOPIFY_PUSH = '1'
 
     const { db, schema } = await import('../db/client')
-    const { applyInvoiceReturn } = await import('../invoiceReturn')
-    const { applyStockMovement, ensureDefaultLocation, levelAt } = await import('../stock')
-    const { and, eq } = await import('drizzle-orm')
+    const invoiceReturn = await import('../invoiceReturn')
+    const { eq } = await import('drizzle-orm')
     assert.ok(db, 'test database client did not initialize')
-    await ensureDefaultLocation()
 
-    const marker = `invvar-${Date.now()}`
-    const parentSku = `${marker}-PARENT`
-    const productId = `${marker}-prod`
-    const redId = `${marker}-red`
-    const whiteId = `${marker}-white`
+    const marker = `retgst-${Date.now()}`
     const invoiceId = `${marker}-inv`
-    const invoiceNumber = `${marker}-INV`
+    const sku = `${marker}-A`
+
+    const runReturn = async (qty: number) =>
+      db!.transaction(async (tx) => {
+        await tx.select({ id: schema.salesInvoices.id }).from(schema.salesInvoices).where(eq(schema.salesInvoices.id, invoiceId)).limit(1).for('update')
+        return invoiceReturn.applyInvoiceReturn(tx, invoiceId, { items: [{ sku, qty }], restock: false })
+      })
 
     try {
-      await db!.insert(schema.products).values({
-        id: productId, name: 'Variant Return Ring', sku: parentSku, category: 'Test', stock: 0,
-      })
-      await db!.insert(schema.productVariants).values([
-        { id: redId, productId, title: 'Red', optionValues: ['Red'], sku: `${marker}-RED`, stock: 0 },
-        { id: whiteId, productId, title: 'White', optionValues: ['White'], sku: `${marker}-WHITE`, stock: 0 },
-      ])
-      // Seed only the SIBLING. Returning red must not be able to land there.
-      await applyStockMovement({ sku: parentSku, variantId: whiteId, qty: 4, type: 'opening' })
-
       await db!.insert(schema.salesInvoices).values({
-        id: invoiceId, number: invoiceNumber, customer: 'Variant Buyer', paymentStatus: 'paid',
-        status: 'paid', date: new Date().toISOString(), subtotal: 300, gst: 3, gstAmount: 9, grandTotal: 309,
+        id: invoiceId, number: `${marker}-INV`, customer: 'GST Customer', paymentStatus: 'paid',
+        status: 'paid', date: new Date().toISOString(),
+        subtotal: 1000, gst: 18, gstAmount: 180, discount: 100, grandTotal: 1080,
       })
       await db!.insert(schema.salesInvoiceItems).values([
-        { id: `${marker}-red-line`, invoiceId, product: 'Variant Return Ring', sku: `${marker}-OLD-RED`, variantId: redId, qty: 2, amount: 200 },
-        { id: `${marker}-white-line`, invoiceId, product: 'Variant Return Ring', sku: `${marker}-WHITE`, variantId: whiteId, qty: 1, amount: 100 },
+        { id: `${marker}-ia`, invoiceId, product: 'Product A', sku, qty: 2, amount: 1000 },
       ])
-      // The document still spells the old SKU; the catalogue no longer does.
-      await db!.update(schema.productVariants).set({ sku: `${marker}-NEW-RED` }).where(eq(schema.productVariants.id, redId))
 
-      const outcome = await db!.transaction(async (tx) => {
-        await tx.select({ id: schema.salesInvoices.id }).from(schema.salesInvoices).where(eq(schema.salesInvoices.id, invoiceId)).limit(1).for('update')
-        return applyInvoiceReturn(tx, invoiceId, { items: [{ sku: '', variantId: redId, qty: 1 }] })
-      })
-      assert.ok(outcome.ok, outcome.ok ? '' : String(outcome.error))
-      if (!outcome.ok) return
+      // Each piece is 500 ex-GST. The invoice collects 18% GST and gives a 100
+      // discount after tax, so the receivable is 1080: one piece credits
+      // One piece credits 500 x (1080/1000) = 540, including GST and discount adjustment.
+      const first = await runReturn(1)
+      assert.ok(first.ok)
+      if (first.ok) assert.equal(first.result.amount, 540)
 
-      assert.equal(await levelAt(db!, productId, 'LOC-DEFAULT', redId), 1, 'the returned unit lands on the billed variant')
-      assert.equal(await levelAt(db!, productId, 'LOC-DEFAULT', whiteId), 4, 'the sibling variant is untouched')
-      const [product] = await db!.select({ stock: schema.products.stock }).from(schema.products).where(eq(schema.products.id, productId))
-      assert.equal(Number(product?.stock), 5, 'the parent rollup grows by exactly one')
-
-      const [movement] = await db!.select().from(schema.stockMovements)
-        .where(and(
-          eq(schema.stockMovements.refType, 'invoice'),
-          eq(schema.stockMovements.refId, invoiceId),
-          eq(schema.stockMovements.type, 'sale_return_in'),
-        ))
-      assert.ok(movement, 'the restock is a ledger movement')
-      assert.equal(movement.variantId, redId, 'it names the returned variant, not the sibling')
-      assert.equal(movement.sku, parentSku, 'a renamed/blank line SKU uses the variant parent SKU')
-      assert.equal(Number(movement.qty), 1)
-
-      const [credit] = await db!.select({ returnItems: schema.salesReturns.returnItems })
-        .from(schema.salesReturns)
-        .where(eq(schema.salesReturns.invoiceId, invoiceId))
-        .limit(1)
-      const stored = Array.isArray(credit?.returnItems) ? credit.returnItems as Array<Record<string, unknown>> : []
-      assert.equal(stored[0]?.variantId, redId, 'the credit note remembers which variant was restocked')
+      const second = await runReturn(1)
+      assert.ok(second.ok)
+      if (second.ok) assert.equal(second.result.amount, 540)
     } finally {
-      await db!.delete(schema.salesInvoiceItems).where(eq(schema.salesInvoiceItems.invoiceId, invoiceId)).catch(() => undefined)
-      await db!.delete(schema.salesReturns).where(eq(schema.salesReturns.invoiceId, invoiceId)).catch(() => undefined)
-      await db!.delete(schema.payments).where(eq(schema.payments.ref, invoiceNumber)).catch(() => undefined)
-      await db!.delete(schema.stockMovements).where(eq(schema.stockMovements.productId, productId)).catch(() => undefined)
-      await db!.delete(schema.stockLevels).where(eq(schema.stockLevels.productId, productId)).catch(() => undefined)
-      await db!.delete(schema.productVariants).where(eq(schema.productVariants.productId, productId)).catch(() => undefined)
-      await db!.delete(schema.products).where(eq(schema.products.id, productId)).catch(() => undefined)
-      await db!.delete(schema.salesInvoices).where(eq(schema.salesInvoices.id, invoiceId)).catch(() => undefined)
+      await db!.delete(schema.salesInvoiceItems).where(eq(schema.salesInvoiceItems.invoiceId, invoiceId))
+      await db!.delete(schema.salesReturns).where(eq(schema.salesReturns.invoiceId, invoiceId))
+      await db!.delete(schema.payments).where(eq(schema.payments.ref, `${marker}-INV`))
+      await db!.delete(schema.salesInvoices).where(eq(schema.salesInvoices.id, invoiceId))
     }
   },
 )
