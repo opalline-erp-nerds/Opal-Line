@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react'
-import type { ModulePermission, Permissions, User, UserPermissions } from '@/types'
+import type { PermissionAction, Permissions, User, UserPermissions } from '@/types'
 
 export interface AuthContextValue {
   currentUser: User | null
@@ -11,7 +11,9 @@ export interface AuthContextValue {
   sessionUnavailable: boolean
   login: (username: string, password: string) => Promise<void>
   logout: () => void
-  hasPermission: (moduleKey: string, action: keyof ModulePermission) => boolean
+  hasPermission: (moduleKey: string, action: PermissionAction) => boolean
+  /** View, Add, Edit, or Delete for one tab. A page with no saved row follows its module. */
+  hasPagePermission: (pathname: string, action: PermissionAction) => boolean
   refresh: () => Promise<void>
 }
 

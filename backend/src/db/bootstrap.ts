@@ -1520,7 +1520,8 @@ async function repairAdminUserOverride(db: ReturnType<typeof drizzle>): Promise<
   const current_default = defaultRolePermissions('Admin') as unknown as Record<string, Record<string, boolean>>
   const [owner] = await db.select().from(schema.users).where(eq(schema.users.username, 'admin')).limit(1)
   if (!owner?.permissions) return
-  const current = owner.permissions as Record<string, Record<string, boolean>>
+  const current = owner.permissions as Record<string, { view?: boolean; create?: boolean; edit?: boolean; delete?: boolean; sections?: object }>
+  if (MODULE_KEYS.some((key) => current[key]?.sections && Object.keys(current[key].sections ?? {}).length > 0)) return
   // Only the exact legacy snapshot qualifies: every module matches today's Admin
   // defaults, except system.delete which is still the old `false`.
   const isLegacySnapshot = MODULE_KEYS.every((key) => {
@@ -1603,6 +1604,7 @@ function samePermissions(a: Permissions | null, b: Permissions): boolean {
     const lhs = x[k]
     const rhs = b[k]
     if (!lhs || !rhs) return false
+    if (lhs.sections && Object.keys(lhs.sections).length > 0) return false
     return lhs.view === rhs.view && lhs.create === rhs.create && lhs.edit === rhs.edit && lhs.delete === rhs.delete
   })
 }
@@ -2415,6 +2417,18 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
     await ensureShipmentUniqueIndex(sql)
     // Invoices raised by the pre-hotfix order path omitted payment_status.
     await backfillNullInvoicePaymentStatus(sql)
+    // Purchase bills marked paid before the paid amount was stored left a
+    // settled bill quoting its whole value as balance. Reconcile the stored
+    // rows with the payment ledger on every boot (idempotent: only disagreeing
+    // rows are written).
+    await import('../purchases')
+      .then((m) => m.reconcilePurchaseInvoicePayments())
+      .then((repaired) => {
+        if (repaired > 0) logger.info({ invoices: repaired }, 'Bootstrap: reconciled purchase invoice payments')
+      })
+      .catch((err) =>
+        logger.warn({ err: (err as Error)?.message }, 'Bootstrap: purchase payment reconciliation failed'),
+      )
     await sql.unsafe(`ALTER TABLE sales_orders ADD COLUMN IF NOT EXISTS customer_shopify_id text`).catch(() => undefined)
     await sql.unsafe(`CREATE INDEX IF NOT EXISTS sales_orders_customer_shopify_id_idx ON sales_orders (customer_shopify_id)`).catch(() => undefined)
     await sql.unsafe(`CREATE INDEX IF NOT EXISTS sales_orders_customer_email_idx ON sales_orders (customer_email)`).catch(() => undefined)

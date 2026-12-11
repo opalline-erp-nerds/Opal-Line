@@ -44,8 +44,8 @@ function ageTone(dateStr: string | null): 'success' | 'warning' | 'danger' | 'mu
 }
 
 export default function DuesPage() {
-  const { hasPermission } = useAuth()
-  const canEdit = hasPermission('sales', 'edit')
+  const { hasPagePermission } = useAuth()
+  const canEdit = hasPagePermission('/reports/dues', 'edit')
   const [data, setData] = useState<DuesResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')

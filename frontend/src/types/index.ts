@@ -1479,6 +1479,8 @@ export interface PurchaseInvoiceInput {
   supplier: string
   date?: string
   status?: string
+  /** Amount already paid. Pending is 0, paid is the full payable, partial is in between. */
+  paidAmount?: number
   supplierGstin?: string | null
   /** 0 disables TCS; otherwise a percentage of the pre-tax value. */
   tcsRate?: number
@@ -1796,11 +1798,18 @@ export interface User {
   requirePasswordChange?: boolean
 }
 
-export interface ModulePermission {
+export type PermissionAction = 'view' | 'create' | 'edit' | 'delete'
+
+export interface SectionPermission {
   view: boolean
   create: boolean
   edit: boolean
   delete: boolean
+}
+
+export interface ModulePermission extends SectionPermission {
+  /** Pages under this module. Absent means every page follows the module flags. */
+  sections?: Record<string, SectionPermission>
 }
 
 export type Permissions = Record<string, ModulePermission>

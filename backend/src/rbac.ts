@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm'
 import type { NextFunction, Request, Response } from 'express'
 import { db, schema } from './db/client'
-import type { ModulePermission, Permissions, RbacModule, UserPermissions } from './types'
+import type { ModulePermission, PermissionAction, Permissions, RbacModule, SectionPermission, UserPermissions } from './types'
 import { logger } from './logger'
 
 export const MODULES: RbacModule[] = [
@@ -17,6 +17,57 @@ export const MODULES: RbacModule[] = [
 ]
 
 export const MODULE_KEYS = MODULES.map((m) => m.key)
+
+/**
+ * Pages that can be granted inside a module. A stored role that omits
+ * `sections` still treats every page as the module flags. Unknown paths are
+ * dropped on save so the JSON cannot grow arbitrary keys.
+ */
+export const SECTION_PATHS: Record<string, readonly string[]> = {
+  dashboard: ['/', '/owner-insights'],
+  'silver-rate': ['/silver-rate'],
+  sales: ['/sales/invoices', '/sales/quotations', '/sales/orders', '/sales/pipeline', '/sales/dispatch', '/sales/customers', '/sales/loyalty', '/sales/returns', '/sales/bookings'],
+  purchase: ['/purchase/entry', '/purchase/orders', '/purchase/return', '/purchase/invoices', '/purchase/report'],
+  inventory: ['/inventory/products', '/inventory/collections', '/inventory/stock', '/inventory/transfers', '/inventory/locations', '/inventory/barcode', '/inventory/low-stock', '/inventory/stock-count', '/inventory/stock-running'],
+  accounts: ['/accounts/accounting', '/accounts/expenses', '/accounts/payments', '/accounts/bank', '/accounts/ledger', '/accounts/import'],
+  reports: ['/reports/business', '/reports/day-book', '/reports/gst', '/reports/hsn', '/reports/sales', '/reports/inventory', '/reports/dues', '/reports/supplier-dues'],
+  shopify: ['/shopify/dashboard', '/shopify/orders', '/shopify/products', '/shopify/compare', '/shopify/inventory', '/shopify/customers', '/shopify/price', '/shopify/logs', '/shopify/data-import'],
+  system: ['/system/users', '/system/backup', '/system/status', '/system/updates', '/system/settings', '/system/print-designer', '/system/connections', '/system/notifications', '/system/notification-log', '/system/audit', '/system/activity'],
+}
+
+const ACTIONS: PermissionAction[] = ['view', 'create', 'edit', 'delete']
+
+function sectionFlags(value: unknown): SectionPermission | null {
+  if (!value || typeof value !== 'object') return null
+  const cell = value as Record<string, unknown>
+  return {
+    view: Boolean(cell.view),
+    create: Boolean(cell.create),
+    edit: Boolean(cell.edit),
+    delete: Boolean(cell.delete),
+  }
+}
+
+/** Keep the nine modules and, when present, only the known pages under each. */
+export function sanitizePermissions(value: unknown): Permissions {
+  const out = emptyPermissions()
+  if (!value || typeof value !== 'object') return out
+  for (const key of MODULE_KEYS) {
+    const cell = (value as Record<string, unknown>)[key]
+    const flags = sectionFlags(cell)
+    if (!flags) continue
+    const sections: Record<string, SectionPermission> = {}
+    const rawSections = (cell as { sections?: unknown }).sections
+    if (rawSections && typeof rawSections === 'object') {
+      for (const path of SECTION_PATHS[key] ?? []) {
+        const page = sectionFlags((rawSections as Record<string, unknown>)[path])
+        if (page) sections[path] = page
+      }
+    }
+    out[key] = Object.keys(sections).length > 0 ? { ...flags, sections } : flags
+  }
+  return out
+}
 
 const all: ModulePermission = { view: true, create: true, edit: true, delete: true }
 
@@ -48,12 +99,29 @@ export function mergePermissions(rolePermissions: Permissions, overrides: Permis
   for (const m of MODULES) {
     const base = rolePermissions[m.key] ?? { view: false, create: false, edit: false, delete: false }
     const ov = overrides?.[m.key]
-    out[m.key] = {
-      view: ov?.view ?? base.view,
-      create: ov?.create ?? base.create,
-      edit: ov?.edit ?? base.edit,
-      delete: ov?.delete ?? base.delete,
+    const view = ov?.view ?? base.view
+    const create = ov?.create ?? base.create
+    const edit = ov?.edit ?? base.edit
+    const del = ov?.delete ?? base.delete
+    const paths = new Set([
+      ...Object.keys(base.sections ?? {}),
+      ...Object.keys(ov?.sections ?? {}),
+    ])
+    if (paths.size === 0) {
+      out[m.key] = { view, create, edit, delete: del }
+      continue
     }
+    const sections: Record<string, SectionPermission> = {}
+    for (const path of paths) {
+      const fromRole = base.sections?.[path]
+      const fromUser = ov?.sections?.[path]
+      const page: SectionPermission = { view, create, edit, delete: del }
+      for (const action of ACTIONS) {
+        page[action] = fromUser?.[action] ?? fromRole?.[action] ?? page[action]
+      }
+      sections[path] = page
+    }
+    out[m.key] = { view, create, edit, delete: del, sections }
   }
   return out
 }
@@ -128,7 +196,25 @@ export function requireSuperAdmin(req: Request, res: Response, next: NextFunctio
     })
 }
 
-export function requirePermission(moduleKey: string, action: keyof ModulePermission) {
+/**
+ * A saved page row narrows its module; a module with no rows keeps the
+ * module-only behaviour. The module flag is always required first, because
+ * every route still checks it.
+ */
+export function sectionAllows(
+  perms: Permissions,
+  moduleKey: string,
+  pagePath: string,
+  action: PermissionAction,
+): boolean {
+  if (!perms[moduleKey]?.[action]) return false
+  const section = perms[moduleKey]?.sections?.[pagePath]
+  if (!section) return true
+  return Boolean(section[action])
+}
+
+/** Module grant plus, when a saved row exists for `pagePath`, that page's grant. */
+function permissionGuard(moduleKey: string, action: PermissionAction, pagePath?: string) {
   return async (req: Request, res: Response, next: NextFunction) => {
     const userId = req.userId
     if (!userId) {
@@ -154,13 +240,24 @@ export function requirePermission(moduleKey: string, action: keyof ModulePermiss
       res.status(401).json({ error: 'User not found' })
       return
     }
-    const granted = perms.effective[moduleKey]?.[action]
+    const granted = pagePath
+      ? sectionAllows(perms.effective, moduleKey, pagePath, action)
+      : Boolean(perms.effective[moduleKey]?.[action])
     if (!granted) {
-        res.status(403).json({ error: 'Access denied' })
+      res.status(403).json({ error: 'Access denied' })
       return
     }
     next()
   }
+}
+
+export function requirePermission(moduleKey: string, action: PermissionAction) {
+  return permissionGuard(moduleKey, action)
+}
+
+/** Same check as requirePermission, narrowed to one page of the module. */
+export function requirePagePermission(moduleKey: string, pagePath: string, action: PermissionAction) {
+  return permissionGuard(moduleKey, action, pagePath)
 }
 
 const RESOURCE_MODULE: Record<string, string> = {
@@ -192,6 +289,25 @@ const RESOURCE_MODULE: Record<string, string> = {
   reports: 'reports',
 }
 
+/**
+ * Resources whose API surface belongs to exactly one page. Shared resources
+ * (products, customers, stats, search, settings…) stay module-level so denying
+ * a page's Edit cannot break another page that writes through the same table.
+ */
+const RESOURCE_PAGE: Record<string, string> = {
+  expenses: '/accounts/expenses',
+  payments: '/accounts/payments',
+  'bank-accounts': '/accounts/bank',
+  ledger: '/accounts/ledger',
+  'purchase-orders': '/purchase/orders',
+  'purchase-returns': '/purchase/return',
+  'sales-orders': '/sales/orders',
+  'audit-logs': '/system/audit',
+  'activity-logs': '/system/activity',
+  // print-templates is deliberately absent: invoices of every module print
+  // through it, so it must not depend on the Print Designer page.
+}
+
 export function enforceRbac(req: Request, res: Response, next: NextFunction) {
   const userId = req.userId
   if (!userId) {
@@ -209,7 +325,7 @@ export function enforceRbac(req: Request, res: Response, next: NextFunction) {
   if (!moduleKey) return next()
 
   const method = req.method.toLowerCase()
-  const action: keyof ModulePermission =
+  const action: PermissionAction =
     method === 'get' ? 'view' : method === 'post' ? 'create' : method === 'delete' ? 'delete' : 'edit'
 
   computeUserPermissions(userId)
@@ -218,8 +334,12 @@ export function enforceRbac(req: Request, res: Response, next: NextFunction) {
         res.status(401).json({ error: 'User not found' })
         return
       }
-      if (!perms.effective[moduleKey]?.[action]) {
-      res.status(403).json({ error: 'Access denied' })
+      const pagePath = RESOURCE_PAGE[first]
+      const granted = pagePath
+        ? sectionAllows(perms.effective, moduleKey, pagePath, action)
+        : Boolean(perms.effective[moduleKey]?.[action])
+      if (!granted) {
+        res.status(403).json({ error: 'Access denied' })
         return
       }
       next()

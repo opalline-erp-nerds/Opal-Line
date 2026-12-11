@@ -116,11 +116,18 @@ export interface SyncStore {
   lastError?: string
 }
 
-export interface ModulePermission {
+export type PermissionAction = 'view' | 'create' | 'edit' | 'delete'
+
+export interface SectionPermission {
   view: boolean
   create: boolean
   edit: boolean
   delete: boolean
+}
+
+export interface ModulePermission extends SectionPermission {
+  /** Pages under this module. Absent means every page follows the module flags. */
+  sections?: Record<string, SectionPermission>
 }
 
 export type Permissions = Record<string, ModulePermission>

@@ -32,10 +32,10 @@ const statusBadge: Record<Expense['status'], { label: string; variant: 'success'
 const EXPENSE_CATEGORIES = ['Marketing', 'Packaging', 'Shipping', 'Software', 'Labour', 'Rent', 'Utilities', 'Office', 'Other']
 
 export default function ExpensesPage() {
-  const { hasPermission } = useAuth()
-  const canCreate = hasPermission('accounts', 'create')
-  const canEdit = hasPermission('accounts', 'edit')
-  const canDelete = hasPermission('accounts', 'delete')
+  const { hasPagePermission } = useAuth()
+  const canCreate = hasPagePermission('/accounts/expenses', 'create')
+  const canEdit = hasPagePermission('/accounts/expenses', 'edit')
+  const canDelete = hasPagePermission('/accounts/expenses', 'delete')
   const [expenses, setExpenses] = useState<Expense[]>([])
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')

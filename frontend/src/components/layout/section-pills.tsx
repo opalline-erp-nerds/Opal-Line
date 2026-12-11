@@ -2,7 +2,6 @@ import { useContext } from 'react'
 import { Link, useInRouterContext, useLocation } from 'react-router-dom'
 import { AuthContext } from '@/auth/auth-context'
 import { isNavItemActive, sectionForPath } from '@/config/navigation'
-import { moduleForPath } from '@/lib/permissions'
 import { cn } from '@/lib/utils'
 
 interface SectionPillsProps {
@@ -34,7 +33,7 @@ function SectionPillsRow({ className }: SectionPillsProps) {
   if (!section) return null
 
   const items = section.items.filter(
-    (item) => !auth || auth.hasPermission(moduleForPath(item.path), 'view'),
+    (item) => !auth || auth.hasPagePermission(item.path, 'view'),
   )
   if (items.length === 0) return null
 

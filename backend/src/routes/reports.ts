@@ -2,7 +2,7 @@
 // Extracted verbatim from index.ts; same paths, same guards.
 import { Router, type Request, type Response } from 'express'
 import { getRawClient } from '../db/client'
-import { requirePermission } from '../rbac'
+import { requirePagePermission, requirePermission } from '../rbac'
 import { requireAuth } from '../sessions'
 import { logger } from '../logger'
 import { splitGstEvenly } from '../invoiceTotals'
@@ -28,7 +28,7 @@ function parseReportDates(req: Request): { from: string; to: string } | null {
 }
 
 // GET /api/v1/reports/hsn-summary
-reportsRouter.get('/hsn-summary', requireAuth, requirePermission('reports', 'view'), async (req, res) => {
+reportsRouter.get('/hsn-summary', requireAuth, requirePagePermission('reports', '/reports/hsn', 'view'), async (req, res) => {
   if (!requireDbReports(res)) return
   const dates = parseReportDates(req)
   if (!dates) return res.status(400).json({ error: 'Invalid or missing "from" / "to" query parameters (YYYY-MM-DD)' })
@@ -80,7 +80,7 @@ reportsRouter.get('/hsn-summary', requireAuth, requirePermission('reports', 'vie
 })
 
 // GET /api/v1/reports/gst-reconciliation
-reportsRouter.get('/gst-reconciliation', requireAuth, requirePermission('reports', 'view'), async (req, res) => {
+reportsRouter.get('/gst-reconciliation', requireAuth, requirePagePermission('reports', '/reports/gst', 'view'), async (req, res) => {
   if (!requireDbReports(res)) return
   const dates = parseReportDates(req)
   if (!dates) return res.status(400).json({ error: 'Invalid or missing "from" / "to" query parameters (YYYY-MM-DD)' })
@@ -171,7 +171,7 @@ reportsRouter.get('/gst-reconciliation', requireAuth, requirePermission('reports
 })
 
 // GET /api/v1/reports/sales-register
-reportsRouter.get('/sales-register', requireAuth, requirePermission('reports', 'view'), async (req, res) => {
+reportsRouter.get('/sales-register', requireAuth, requirePagePermission('reports', '/reports/sales', 'view'), async (req, res) => {
   if (!requireDbReports(res)) return
   const dates = parseReportDates(req)
   if (!dates) return res.status(400).json({ error: 'Invalid or missing "from" / "to" query parameters (YYYY-MM-DD)' })

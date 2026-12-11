@@ -25,6 +25,7 @@ const BookingsPage = lazy(() => import('@/pages/Bookings'))
 const CustomersPage = lazy(() => import('@/pages/Customers'))
 const LoyaltyPage = lazy(() => import('@/pages/Loyalty'))
 const ReturnsPage = lazy(() => import('@/pages/Returns'))
+const PurchaseEntryPage = lazy(() => import('@/pages/PurchaseEntry'))
 const PurchaseOrdersPage = lazy(() => import('@/pages/PurchaseOrders'))
 const PurchaseInvoicesPage = lazy(() => import('@/pages/PurchaseInvoices'))
 const SuppliersPage = lazy(() => import('@/pages/Suppliers'))
@@ -129,8 +130,11 @@ function App() {
             <Route path="/sales/returns" element={guarded('sales', <ReturnsPage />)} />
             <Route path="/sales/bookings" element={guarded('sales', <BookingsPage />)} />
 
+            <Route path="/purchase/entry" element={guarded('purchase', <PurchaseEntryPage />)} />
             <Route path="/purchase/orders" element={guarded('purchase', <PurchaseOrdersPage />)} />
+            <Route path="/purchase/return" element={guarded('purchase', <PurchaseEntryPage />)} />
             <Route path="/purchase/invoices" element={guarded('purchase', <PurchaseInvoicesPage />)} />
+            <Route path="/purchase/report" element={guarded('purchase', <PurchaseEntryPage />)} />
             <Route path="/purchase/suppliers" element={guarded('purchase', <SuppliersPage />)} />
             <Route path="/purchase/returns" element={guarded('purchase', <PurchaseReturnsPage />)} />
 

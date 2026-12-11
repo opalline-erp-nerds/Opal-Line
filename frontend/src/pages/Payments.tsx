@@ -61,10 +61,10 @@ const reconciliationOptions: SelectOption[] = [
 ]
 
 export default function PaymentsPage() {
-  const { hasPermission } = useAuth()
-  const canCreate = hasPermission('accounts', 'create')
-  const canEdit = hasPermission('accounts', 'edit')
-  const canDelete = hasPermission('accounts', 'delete')
+  const { hasPagePermission } = useAuth()
+  const canCreate = hasPagePermission('/accounts/payments', 'create')
+  const canEdit = hasPagePermission('/accounts/payments', 'edit')
+  const canDelete = hasPagePermission('/accounts/payments', 'delete')
   const [payments, setPayments] = useState<Payment[]>([])
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')

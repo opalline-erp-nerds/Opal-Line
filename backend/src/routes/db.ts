@@ -4521,7 +4521,22 @@ dbRouter.post('/purchase-orders/from-reorder', requirePermission('purchase', 'cr
   }
 })
 
-dbRouter.get('/purchase-invoices', listOf(s.purchaseInvoices, s.purchaseInvoices.date))
+// Purchase invoices with the status, paid amount and balance reconciled
+// against the payment ledger. A raw row has no balance, and a status that
+// outran its paid amount is exactly how a paid bill quoted its whole value as
+// still owed next to the purchase report calling it paid.
+dbRouter.get('/purchase-invoices', async (req, res) => {
+  if (!requireDb(res)) return
+  try {
+    const { enrichPurchaseInvoices } = await import('../purchases')
+    const result = await paginate(s.purchaseInvoices, req.query, s.purchaseInvoices.date, req)
+    const rows = result.data.map((row: Record<string, unknown>) => stripHash(row))
+    res.json({ ...result, data: await enrichPurchaseInvoices(rows) })
+  } catch (err) {
+    logger.error({ err }, 'purchase invoice list failed')
+    res.status(500).json({ error: 'Internal server error' })
+  }
+})
 // Line items + live balance for one purchase invoice.
 dbRouter.get('/purchase-invoices/:id/with-items', requirePermission('purchase', 'view'), async (req, res) => {
   try {
@@ -4545,7 +4560,7 @@ dbRouter.get('/purchase-invoices/:id/with-items', requirePermission('purchase', 
 async function insertPurchaseInvoice(input: Record<string, unknown>) {
   const {
     normalizePurchaseItems, purchaseTotals, saveInvoiceItems,
-    splitInputGst, getBusinessState, computeTcs,
+    splitInputGst, getBusinessState, computeTcs, resolvePurchaseOpeningPayment,
   } = await import('../purchases')
   const body = input
   const number = String(body.number ?? '').trim()
@@ -4562,6 +4577,12 @@ async function insertPurchaseInvoice(input: Record<string, unknown>) {
   const gstSplit = splitInputGst(totals.tax, supplierGstin, await getBusinessState())
   const tcs = computeTcs(totals.cost, body.tcsRate as number | null | undefined)
   const date = body.date ? String(body.date) : new Date().toISOString()
+  const opening = resolvePurchaseOpeningPayment({
+    status: body.status,
+    paidAmount: body.paidAmount,
+    total: totals.total,
+    tcsAmount: tcs.tcsAmount,
+  })
   const id = randomUUID()
   // Where the goods are being received. Absent means the default store.
   const locationId = await resolveMovementLocation(body.locationId as string | undefined)
@@ -4580,7 +4601,7 @@ async function insertPurchaseInvoice(input: Record<string, unknown>) {
         cost: totals.cost,
         tax: totals.tax,
         total: totals.total,
-        paidAmount: 0,
+        paidAmount: opening.paidAmount,
         supplierGstin,
         supplierState: gstSplit.supplierState || null,
         cgst: gstSplit.cgst,
@@ -4590,7 +4611,7 @@ async function insertPurchaseInvoice(input: Record<string, unknown>) {
         tcsAmount: tcs.tcsAmount,
         // Link back to the PO this received, so ordered-vs-received works.
         orderId: body.orderId ? String(body.orderId) : null,
-        status: String(body.status ?? 'pending'),
+        status: opening.status,
         date,
         // Goods can be delivered to a branch rather than the main store.
         locationId,
@@ -4621,6 +4642,9 @@ dbRouter.post('/purchase-invoices', requirePermission('purchase', 'create'), asy
     )
     res.status(201).json({ ...stripHash(result.row), items: result.items, lines: result.saved.lines, stockedSkus: result.saved.stocked })
   } catch (err) {
+    if (err instanceof Error && err.name === 'PurchasePaymentError') {
+      return res.status(400).json({ error: err.message })
+    }
     const msg = err instanceof Error ? err.message : 'Unknown error'
     logger.error({ err }, 'purchase invoice create failed')
     // Drizzle wraps the driver error, so the constraint text ("duplicate key
@@ -4681,6 +4705,16 @@ dbRouter.patch('/purchase-invoices/:id', requirePermission('purchase', 'edit'), 
       if (Number(totals.total) < paid - 0.01) {
         return res.status(400).json({ error: `Total is lower than the ${paid.toFixed(2)} already paid — adjust the payment first` })
       }
+    }
+
+    // A bill marked paid is settled in full. Writing only the status left the
+    // paid amount at 0, so the invoice list and detail quoted the whole bill
+    // as outstanding while the report called it paid.
+    if (nextStatus && nextStatus.toLowerCase() === 'paid') {
+      const gross =
+        (patch.total !== undefined ? Number(patch.total) : Number(existing.total ?? 0)) +
+        (patch.tcsAmount !== undefined ? Number(patch.tcsAmount) : Number(existing.tcsAmount ?? 0))
+      patch.paidAmount = Math.round(Math.max(0, gross) * 100) / 100
     }
 
     const { updated, reversedSkus, stockedSkus } = await db!.transaction(async (tx) => {

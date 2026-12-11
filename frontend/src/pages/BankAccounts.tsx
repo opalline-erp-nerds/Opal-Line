@@ -58,10 +58,10 @@ function normalizeAccount(value: BankAccount): BankAccount {
 }
 
 export default function BankAccountsPage() {
-  const { hasPermission } = useAuth()
-  const canCreate = hasPermission('accounts', 'create')
-  const canEdit = hasPermission('accounts', 'edit')
-  const canDelete = hasPermission('accounts', 'delete')
+  const { hasPagePermission } = useAuth()
+  const canCreate = hasPagePermission('/accounts/bank', 'create')
+  const canEdit = hasPagePermission('/accounts/bank', 'edit')
+  const canDelete = hasPagePermission('/accounts/bank', 'delete')
   const [accounts, setAccounts] = useState<BankAccount[]>([])
   // null means "not loaded" — showing ₹0 there would be a false balance.
   const [bankBalance, setBankBalance] = useState<number | null>(null)

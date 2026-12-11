@@ -1,27 +1,25 @@
 import { toast } from '@/components/ui/confirm'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react'
 import type { ColumnDef } from '@/lib/table'
-import { Clock, Eye, EyeOff, KeyRound, Loader2, Pencil, PlayCircle, Plus, Search, Shield, ShieldCheck, Trash2, UserCog, UserRoundPen, Users } from 'lucide-react'
+import { ChevronDown, ChevronRight, Clock, Eye, EyeOff, KeyRound, Loader2, Pencil, PlayCircle, Plus, Search, Shield, ShieldCheck, Trash2, UserCog, UserRoundPen, Users } from 'lucide-react'
 import { PageHeader } from '@/components/ui/page-header'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
-import { Switch } from '@/components/ui/switch'
 import { Badge } from '@/components/ui/badge'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { DataTable } from '@/components/ui/data-table'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import { DialogFooter } from '@/components/ui/dialog'
 import { AppDialog } from '@/components/ui/app-dialog'
 import { dbApi, rbacApi } from '@/lib/api'
-import { ACTIONS, MODULES, emptyPermissions } from '@/lib/permissions'
+import { ACTIONS, MODULES, allPermissions, applyModuleToggle, applyPageToggle, emptyPermissions, materializePermissions, pageChecked, pagesForModule } from '@/lib/permissions'
 import { useAuth } from '@/auth/auth-context'
 import type { Permissions, Role, User, UserPermissions } from '@/types'
 import { formatDateTime } from '@/lib/format'
-import { initials } from '@/lib/utils'
+import { cn, initials } from '@/lib/utils'
 
 const statusBadge: Record<User['status'], { label: string; variant: 'success' | 'muted' | 'info' }> = {
   active: { label: 'Active', variant: 'success' },
@@ -30,8 +28,8 @@ const statusBadge: Record<User['status'], { label: string; variant: 'success' | 
 }
 
 export default function UsersPage() {
-  const { hasPermission, refresh, currentUser } = useAuth()
-  const canEdit = hasPermission('system', 'edit')
+  const { hasPagePermission, refresh, currentUser } = useAuth()
+  const canEdit = hasPagePermission('/system/users', 'edit')
   // Module grants are the super admin's call — the backend enforces this
   // (requireSuperAdmin); the controls are hidden from other editors so they
   // are not clickable-then-403.
@@ -39,7 +37,7 @@ export default function UsersPage() {
   // Deleting a user or a custom role is a distinct server-side permission
   // (requirePermission('system', 'delete')), so it needs its own gate —
   // otherwise the button is clickable and always fails with 403.
-  const canDelete = hasPermission('system', 'delete')
+  const canDelete = hasPagePermission('/system/users', 'delete')
 
   const [users, setUsers] = useState<User[]>([])
   const [roles, setRoles] = useState<Role[]>([])
@@ -216,6 +214,10 @@ export default function UsersPage() {
     }
   }
 
+  // Full access is the definition of a Super Admin in the API, so their grid
+  // is read-only: neither this dialog nor the server may narrow it.
+  const permsLocked = permsUser?.role === 'Super Admin'
+
   const openPerms = async (user: User) => {
     setPermsUser(user)
     setPermsData(null)
@@ -235,7 +237,10 @@ export default function UsersPage() {
     setSaving(true)
     setError('')
     try {
-      const meta = await rbacApi.setUserPermissions(permsUser.id, permsData.overrides)
+      const meta = await rbacApi.setUserPermissions(
+        permsUser.id,
+        permsData.overrides === null ? null : materializePermissions(permsData.overrides),
+      )
       setPermsData(meta)
       setPermsOpen(false)
       refresh()
@@ -271,13 +276,13 @@ export default function UsersPage() {
         await rbacApi.updateRole(editingRole.id, {
           name: roleDraft.name.trim(),
           description: roleDraft.description.trim(),
-          permissions: roleDraft.permissions,
+          permissions: materializePermissions(roleDraft.permissions),
         })
       } else {
         await rbacApi.createRole({
           name: roleDraft.name.trim(),
           description: roleDraft.description.trim(),
-          permissions: roleDraft.permissions,
+          permissions: materializePermissions(roleDraft.permissions),
         })
       }
       setRoleDialogOpen(false)
@@ -430,131 +435,124 @@ export default function UsersPage() {
         }
       />
 
-      <Tabs defaultValue="users">
-        <TabsList>
-          <TabsTrigger value="users">
-            <Users className="h-3.5 w-3.5" /> Users
-          </TabsTrigger>
-          <TabsTrigger value="roles">
-            <Shield className="h-3.5 w-3.5" /> Roles
-          </TabsTrigger>
-        </TabsList>
+      <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-2 md:grid-cols-3">
+        <MiniCard icon={Users} label="Total Users" value={String(users.length)} sub="All accounts" tint="bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300" />
+        <MiniCard icon={UserCog} label="Active" value={String(activeCount)} sub="Currently active" tint="bg-success-50 text-success-700" />
+        <MiniCard icon={Shield} label="Roles" value={String(roles.length)} sub="Permission profiles" tint="bg-info-50 text-info-700" />
+      </div>
 
-        <TabsContent value="users">
-          <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-2 md:grid-cols-3">
-            <MiniCard icon={Users} label="Total Users" value={String(users.length)} sub="All accounts" tint="bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300" />
-            <MiniCard icon={UserCog} label="Active" value={String(activeCount)} sub="Currently active" tint="bg-success-50 text-success-700" />
-            <MiniCard icon={Shield} label="Roles" value={String(roles.length)} sub="Permission profiles" tint="bg-info-50 text-info-700" />
-          </div>
-
-          <Card>
-            <CardContent className="space-y-4 p-4">
-              <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
-                <div className="relative min-w-[240px] flex-1">
-                  <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                  <Input
-                    placeholder="Search name, email, role..."
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    className="pl-9"
-                  />
-                </div>
-                <Select
-                  options={[
-                    { value: '', label: 'All Roles' },
-                    ...roleNames.map((r) => ({ value: r, label: r })),
-                  ]}
-                  value={roleFilter}
-                  onValueChange={setRoleFilter}
-                  className="w-[170px]"
-                />
-                <Select
-                  options={[
-                    { value: '', label: 'All Status' },
-                    { value: 'active', label: 'Active' },
-                    { value: 'inactive', label: 'Inactive' },
-                    { value: 'invited', label: 'Invited' },
-                  ]}
-                  value={statusFilter}
-                  onValueChange={setStatusFilter}
-                  className="w-[140px]"
-                />
-                <div className="ml-auto text-xs text-muted-foreground">
-                  <span className="font-semibold text-foreground">{filtered.length}</span> of {users.length} users
-                </div>
-              </div>
-
-              <DataTable
-                columns={columns}
-                data={filtered}
-                loading={loading}
-                emptyMessage="No users found"
+      <Card>
+        <CardContent className="space-y-4 p-4">
+          <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
+            <div className="relative min-w-[240px] flex-1">
+              <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                placeholder="Search name, email, role..."
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                className="pl-9"
               />
-            </CardContent>
-          </Card>
-        </TabsContent>
+            </div>
+            <Select
+              options={[
+                { value: '', label: 'All Roles' },
+                ...roleNames.map((r) => ({ value: r, label: r })),
+              ]}
+              value={roleFilter}
+              onValueChange={setRoleFilter}
+              className="w-[170px]"
+            />
+            <Select
+              options={[
+                { value: '', label: 'All Status' },
+                { value: 'active', label: 'Active' },
+                { value: 'inactive', label: 'Inactive' },
+                { value: 'invited', label: 'Invited' },
+              ]}
+              value={statusFilter}
+              onValueChange={setStatusFilter}
+              className="w-[140px]"
+            />
+            <div className="ml-auto text-xs text-muted-foreground">
+              <span className="font-semibold text-foreground">{filtered.length}</span> of {users.length} users
+            </div>
+          </div>
 
-        <TabsContent value="roles">
-          <div className="flex items-center justify-end pb-1">
-            <Button size="sm" variant="outline" onClick={() => openRoleDialog()} disabled={!canEdit || !isSuperAdmin}>
-              <Plus className="h-4 w-4" /> New Role
-            </Button>
+          <DataTable
+            columns={columns}
+            data={filtered}
+            loading={loading}
+            emptyMessage="No users found"
+          />
+        </CardContent>
+      </Card>
+
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="flex items-center gap-1.5 text-sm font-semibold text-foreground">
+              <Shield className="h-4 w-4 text-primary" /> Roles
+            </h2>
+            <p className="text-xs text-muted-foreground">Permission profiles your users inherit.</p>
           </div>
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-            {roles.map((role) => {
-              const granted = MODULES.filter((m) => role.permissions[m.key]?.view).length
-              return (
-                <Card key={role.id} className="flex flex-col p-4">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-center gap-2.5">
-                      <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300">
-                        <Shield className="h-4.5 w-4.5" />
-                      </div>
-                      <div>
-                        <p className="text-sm font-semibold text-foreground">{role.name}</p>
-                        <p className="text-[11px] text-muted-foreground">
-                          {usersByRole.get(role.name) ?? 0} user(s)
-                        </p>
-                      </div>
+          <Button size="sm" variant="outline" onClick={() => openRoleDialog()} disabled={!canEdit || !isSuperAdmin}>
+            <Plus className="h-4 w-4" /> New Role
+          </Button>
+        </div>
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+          {roles.map((role) => {
+            const granted = MODULES.filter((m) => role.permissions[m.key]?.view).length
+            return (
+              <Card key={role.id} className="flex flex-col p-4">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300">
+                      <Shield className="h-4.5 w-4.5" />
                     </div>
-                    {role.isSystem ? (
-                      <Badge variant="info" className="shrink-0">System</Badge>
-                    ) : (
-                      <Badge variant="muted" className="shrink-0">Custom</Badge>
-                    )}
+                    <div>
+                      <p className="text-sm font-semibold text-foreground">{role.name}</p>
+                      <p className="text-[11px] text-muted-foreground">
+                        {usersByRole.get(role.name) ?? 0} user(s)
+                      </p>
+                    </div>
                   </div>
-                  <p className="mt-2.5 line-clamp-2 text-[12px] text-muted-foreground">
-                    {role.description || 'No description'}
-                  </p>
-                  <div className="mt-3 flex flex-wrap gap-1.5">
-                    <Badge variant="muted" className="text-[10px]">{granted} modules</Badge>
-                    {role.name === 'Super Admin' ? (
-                      <Badge variant="success" className="text-[10px]">Full access</Badge>
-                    ) : null}
-                  </div>
-                  <div className="mt-auto flex items-center justify-end gap-2 pt-4">
-                    <Button variant="outline" size="sm" disabled={!canEdit || !isSuperAdmin} onClick={() => openRoleDialog(role)}>
-                      <Pencil className="h-3.5 w-3.5" /> Edit
+                  {role.isSystem ? (
+                    <Badge variant="info" className="shrink-0">System</Badge>
+                  ) : (
+                    <Badge variant="muted" className="shrink-0">Custom</Badge>
+                  )}
+                </div>
+                <p className="mt-2.5 line-clamp-2 text-[12px] text-muted-foreground">
+                  {role.description || 'No description'}
+                </p>
+                <div className="mt-3 flex flex-wrap gap-1.5">
+                  <Badge variant="muted" className="text-[10px]">{granted} modules</Badge>
+                  {role.name === 'Super Admin' ? (
+                    <Badge variant="success" className="text-[10px]">Full access</Badge>
+                  ) : null}
+                </div>
+                <div className="mt-auto flex items-center justify-end gap-2 pt-4">
+                  <Button variant="outline" size="sm" disabled={!canEdit || !isSuperAdmin} onClick={() => openRoleDialog(role)}>
+                    <Pencil className="h-3.5 w-3.5" /> Edit
+                  </Button>
+                  <Button variant="ghost" size="sm" disabled={!canEdit || !isSuperAdmin} onClick={() => openRoleDialog(role)}>
+                    <KeyRound className="h-3.5 w-3.5" /> Permissions
+                  </Button>
+                  {!role.isSystem ? (
+                    <Button variant="ghost" size="sm" className="text-red-600 dark:text-red-400 hover:text-red-600 dark:text-red-400" disabled={!canDelete} onClick={() => deleteRole(role)}>
+                      <Trash2 className="h-3.5 w-3.5" />
                     </Button>
-                    <Button variant="ghost" size="sm" disabled={!canEdit || !isSuperAdmin} onClick={() => openRoleDialog(role)}>
-                      <KeyRound className="h-3.5 w-3.5" /> Permissions
-                    </Button>
-                    {!role.isSystem ? (
-                      <Button variant="ghost" size="sm" className="text-red-600 dark:text-red-400 hover:text-red-600 dark:text-red-400" disabled={!canDelete} onClick={() => deleteRole(role)}>
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
-                    ) : null}
-                  </div>
-                </Card>
-              )
-            })}
-          </div>
-          <p className="mt-4 text-xs text-muted-foreground">
-            System roles cannot be deleted. Permissions are stored per module as View / Add / Edit / Delete. Each user inherits their role
-            and can be fine-tuned with personal overrides.
-          </p>
-        </TabsContent>
-      </Tabs>
+                  ) : null}
+                </div>
+              </Card>
+            )
+          })}
+        </div>
+        <p className="text-xs text-muted-foreground">
+          System roles cannot be deleted. Permissions are stored per module as View / Add / Edit / Delete. Each user inherits their role
+          and can be fine-tuned with personal overrides.
+        </p>
+      </section>
 
       <AppDialog
         open={inviteOpen}
@@ -753,7 +751,7 @@ export default function UsersPage() {
         open={permsOpen}
         onOpenChange={setPermsOpen}
         size="xl"
-        isDirty={permsOpen && permsData !== null && JSON.stringify(permsData.overrides) !== permsBaseline}
+        isDirty={permsOpen && permsData !== null && !permsLocked && JSON.stringify(permsData.overrides) !== permsBaseline}
         title="Manage Permissions"
         description={
           <>
@@ -761,14 +759,45 @@ export default function UsersPage() {
             Toggle a cell to create a personal override; un-checking role defaults reverts to the role.
           </>
         }
-        footer={
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setPermsOpen(false)}>Cancel</Button>
-            <Button onClick={savePerms} disabled={saving || !permsData}>
-              {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
-              Save Permissions
+        headerActions={
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="success"
+              size="sm"
+              disabled={saving || !permsData || permsLocked}
+              onClick={() => setPermsData((p) => (p ? { ...p, overrides: allPermissions(true) } : p))}
+            >
+              Select all
             </Button>
-          </DialogFooter>
+            <Button
+              variant="destructive"
+              size="sm"
+              disabled={saving || !permsData || permsLocked}
+              onClick={() => setPermsData((p) => (p ? { ...p, overrides: allPermissions(false) } : p))}
+            >
+              Remove all
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={saving || !permsData || permsLocked || permsData.overrides === null}
+              onClick={() => setPermsData((p) => (p ? { ...p, overrides: null } : p))}
+            >
+              Reset to role defaults
+            </Button>
+          </div>
+        }
+        footer={
+          <div className="flex w-full flex-wrap items-center justify-between gap-3">
+            <PermissionLegend />
+            <div className="flex items-center gap-2">
+              <Button variant="outline" onClick={() => setPermsOpen(false)}>Cancel</Button>
+              <Button onClick={savePerms} disabled={saving || !permsData || permsLocked}>
+                {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : null}
+                Save permissions
+              </Button>
+            </div>
+          </div>
         }
       >
           {permsData ? (
@@ -777,19 +806,16 @@ export default function UsersPage() {
                 <ShieldCheck className="h-4 w-4 text-primary" />
                 <span className="text-xs text-muted-foreground">
                   Role: <span className="font-semibold text-foreground">{permsData.role}</span>
-                  {permsData.overrides ? ' · has personal overrides' : ' · uses role defaults'}
+                  {permsLocked
+                    ? ' · full access, locked'
+                    : permsData.overrides
+                      ? ' · has personal overrides'
+                      : ' · uses role defaults'}
                 </span>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="ml-auto"
-                  onClick={() => setPermsData((p) => (p ? { ...p, overrides: null } : p))}
-                >
-                  Reset to role defaults
-                </Button>
               </div>
               <PermissionGrid
-                permissions={permsData.overrides ?? emptyPermissions()}
+                permissions={permsData.overrides ?? permsData.effective}
+                disabled={permsLocked}
                 onChange={(next) => setPermsData((p) => (p ? { ...p, overrides: next } : p))}
               />
               <div className="rounded-md border bg-success-50 px-3 py-2">
@@ -858,53 +884,140 @@ export default function UsersPage() {
   )
 }
 
+/** Granted = green dot inside a dark ring; denied = empty dark ring. */
+function PermissionDot({
+  allowed,
+  label,
+  onToggle,
+  disabled = false,
+}: {
+  allowed: boolean
+  label: string
+  onToggle: () => void
+  disabled?: boolean
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={allowed}
+      aria-label={label}
+      disabled={disabled}
+      onClick={onToggle}
+      className={cn(
+        'inline-flex h-5 w-5 items-center justify-center rounded-full border border-foreground/80 bg-transparent transition-colors',
+        'hover:border-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40',
+        disabled && 'cursor-not-allowed opacity-50 hover:border-foreground/80 hover:bg-transparent',
+      )}
+    >
+      {allowed ? <span className="h-2 w-2 rounded-full bg-success" /> : null}
+    </button>
+  )
+}
+
+function PermissionLegend() {
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-muted-foreground">
+      <span className="flex items-center gap-1.5">
+        <span className="inline-flex h-4 w-4 items-center justify-center rounded-full border border-foreground/80">
+          <span className="h-1.5 w-1.5 rounded-full bg-success" />
+        </span>
+        Allowed
+      </span>
+      <span className="flex items-center gap-1.5">
+        <span className="inline-flex h-4 w-4 rounded-full border border-foreground/80" />
+        Not allowed
+      </span>
+    </div>
+  )
+}
+
 function PermissionGrid({
   permissions,
   onChange,
+  disabled = false,
 }: {
   permissions: Permissions
   onChange: (next: Permissions) => void
+  disabled?: boolean
 }) {
-  const toggle = (moduleKey: string, action: keyof Permissions[string]) => {
-    const next = { ...permissions }
-    const cell = { ...(next[moduleKey] ?? { view: false, create: false, edit: false, delete: false }) }
-    cell[action] = !cell[action]
-    next[moduleKey] = cell
-    onChange(next)
-  }
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const toggleRow = (moduleKey: string) =>
+    setExpanded((prev) => ({ ...prev, [moduleKey]: !prev[moduleKey] }))
 
   return (
-    <div className="overflow-hidden rounded-lg border">
-      <table className="w-full border-collapse">
+    <div className="max-h-[420px] overflow-auto rounded-lg border">
+      <table className="w-full table-fixed border-collapse">
+        <colgroup>
+          <col />
+          {ACTIONS.map((a) => (
+            <col key={a.key} className="w-[90px]" />
+          ))}
+        </colgroup>
         <thead>
-          <tr className="bg-muted/60 text-left text-[10.5px] font-semibold uppercase tracking-wide text-muted-foreground">
+          <tr className="text-left text-[10.5px] font-semibold uppercase tracking-wide text-muted-foreground [&_th]:sticky [&_th]:top-0 [&_th]:z-10 [&_th]:bg-muted">
             <th className="px-3 py-2 font-semibold">Module</th>
             {ACTIONS.map((a) => (
-              <th key={a.key} className="px-2 py-2 text-center font-semibold">{a.label}</th>
+              <th key={a.key} className="w-[90px] px-2 py-2 text-center font-semibold">{a.label}</th>
             ))}
           </tr>
         </thead>
         <tbody>
-          {MODULES.map((m, i) => (
-            <tr key={m.key} className={i % 2 ? 'bg-muted/20' : ''}>
-              <td className="px-3 py-2">
-                <p className="text-[13px] font-medium text-foreground">{m.label}</p>
-                <p className="text-[11px] text-muted-foreground">{m.description}</p>
-              </td>
-              {ACTIONS.map((a) => (
-                <td key={a.key} className="px-2 py-2 text-center">
-                  <div className="flex items-center justify-center">
-                    <span className="relative">
-                      <Switch
-                        checked={Boolean(permissions[m.key]?.[a.key])}
-                        onCheckedChange={() => toggle(m.key, a.key)}
+          {MODULES.map((m) => {
+            const pages = pagesForModule(m.key)
+            const open = Boolean(expanded[m.key])
+            return (
+              <Fragment key={m.key}>
+                <tr className="border-t border-border first:border-t-0">
+                  <td className="px-3 py-2.5">
+                    <button
+                      type="button"
+                      onClick={() => toggleRow(m.key)}
+                      aria-expanded={open}
+                      className="flex w-full items-center gap-2 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+                    >
+                      {open ? (
+                        <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
+                      ) : (
+                        <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
+                      )}
+                      <span className="truncate text-[13px] font-semibold text-foreground">{m.label}</span>
+                      <span className="ml-auto shrink-0 text-[10.5px] text-muted-foreground">{pages.length}</span>
+                    </button>
+                  </td>
+                  {ACTIONS.map((a) => (
+                    <td key={a.key} className="px-2 py-2.5 text-center">
+                      <PermissionDot
+                        allowed={Boolean(permissions[m.key]?.[a.key])}
+                        label={`${m.label} ${a.label} (all pages)`}
+                        disabled={disabled}
+                        onToggle={() => onChange(applyModuleToggle(permissions, m.key, a.key))}
                       />
-                    </span>
-                  </div>
-                </td>
-              ))}
-            </tr>
-          ))}
+                    </td>
+                  ))}
+                </tr>
+                {open
+                  ? pages.map((page) => (
+                      <tr key={page.path} className="border-t border-border/40 bg-muted/40">
+                        <td className="py-1.5 pl-9 pr-3">
+                          <span className="text-[12px] text-foreground">{page.label}</span>
+                        </td>
+                        {ACTIONS.map((a) => (
+                          <td key={a.key} className="px-2 py-1.5 text-center">
+                            <PermissionDot
+                              allowed={pageChecked(permissions, m.key, page.path, a.key)}
+                              label={`${page.label} ${a.label}`}
+                              disabled={disabled}
+                              onToggle={() => onChange(applyPageToggle(permissions, m.key, page.path, a.key))}
+                            />
+                          </td>
+                        ))}
+                      </tr>
+                    ))
+                  : null}
+              </Fragment>
+            )
+          })}
         </tbody>
       </table>
     </div>

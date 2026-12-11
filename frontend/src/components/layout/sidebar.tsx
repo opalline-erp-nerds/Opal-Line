@@ -2,7 +2,6 @@ import { useMemo } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { LogOut, Gem, ShieldCheck } from 'lucide-react'
 import { navSections, sectionForPath } from '@/config/navigation'
-import { moduleForPath } from '@/lib/permissions'
 import { useAuth } from '@/auth/auth-context'
 import { cn } from '@/lib/utils'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
@@ -15,7 +14,7 @@ interface SidebarProps {
 export function Sidebar({ collapsed, onNavigate }: SidebarProps) {
   const location = useLocation()
   const navigate = useNavigate()
-  const { hasPermission, currentUser, logout } = useAuth()
+  const { hasPagePermission, currentUser, logout } = useAuth()
 
   const activeSection = sectionForPath(location.pathname)
 
@@ -27,10 +26,10 @@ export function Sidebar({ collapsed, onNavigate }: SidebarProps) {
       navSections
         .map((section) => ({
           ...section,
-          items: section.items.filter((item) => hasPermission(moduleForPath(item.path), 'view')),
+          items: section.items.filter((item) => hasPagePermission(item.path, 'view')),
         }))
         .filter((section) => section.items.length > 0),
-    [hasPermission],
+    [hasPagePermission],
   )
 
   const handleLogout = () => {

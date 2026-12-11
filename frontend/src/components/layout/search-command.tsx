@@ -41,7 +41,7 @@ interface SearchCommandProps {
 
 export function SearchCommand({ open, onOpenChange }: SearchCommandProps) {
   const navigate = useNavigate()
-  const { hasPermission } = useAuth()
+  const { hasPagePermission } = useAuth()
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
   const [results, setResults] = useState<SearchResults | null>(null)
@@ -99,7 +99,7 @@ export function SearchCommand({ open, onOpenChange }: SearchCommandProps) {
       path: (id: string) => id,
       results: navSections
         .flatMap((section) => section.items)
-        .filter((item) => match(item.title))
+        .filter((item) => match(item.title) && hasPagePermission(item.path, 'view'))
         .slice(0, 6)
         .map((item) => ({
           id: item.path,
@@ -216,8 +216,12 @@ export function SearchCommand({ open, onOpenChange }: SearchCommandProps) {
             icon: CircleDollarSign,
           })),
       },
-    ].filter((g) => g.results.length > 0 && hasPermission(g.module, 'view'))
-  }, [query, results, hasPermission])
+    ].filter((g) => {
+      if (g.results.length === 0) return false
+      if (g.label === 'Pages' || !g.path) return g.label === 'Pages'
+      return hasPagePermission(g.path('x'), 'view')
+    })
+  }, [query, results, hasPagePermission])
 
   const flat = useMemo(
     () =>

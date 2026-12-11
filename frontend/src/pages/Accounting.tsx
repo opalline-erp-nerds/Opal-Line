@@ -527,8 +527,8 @@ function newManualLine(): ManualLine {
 }
 
 function JournalEntriesTab() {
-  const { hasPermission } = useAuth()
-  const canPost = hasPermission('accounts', 'edit')
+  const { hasPagePermission } = useAuth()
+  const canPost = hasPagePermission('/accounts/accounting', 'edit')
   const ledgerRequestRef = useRef(0)
   const [entries, setEntries] = useState<LedgerRow[]>([])
   const [accounts, setAccounts] = useState<Account[]>([])

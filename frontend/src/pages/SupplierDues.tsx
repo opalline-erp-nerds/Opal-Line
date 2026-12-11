@@ -24,8 +24,8 @@ function ageBucket(due: SupplierDue): { label: string; variant: 'success' | 'war
 }
 
 export default function SupplierDuesPage() {
-  const { hasPermission } = useAuth()
-  const canEdit = hasPermission('purchase', 'edit')
+  const { hasPagePermission } = useAuth()
+  const canEdit = hasPagePermission('/reports/supplier-dues', 'edit')
   const [data, setData] = useState<SupplierDuesResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')

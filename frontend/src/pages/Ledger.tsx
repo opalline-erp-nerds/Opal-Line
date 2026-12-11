@@ -56,9 +56,9 @@ function isMirroredLegacyEntry(entry: LedgerEntry, keys: Set<string>) {
 }
 
 export default function LedgerPage() {
-  const { hasPermission } = useAuth()
-  const canEdit = hasPermission('accounts', 'edit')
-  const canDelete = hasPermission('accounts', 'delete')
+  const { hasPagePermission } = useAuth()
+  const canEdit = hasPagePermission('/accounts/ledger', 'edit')
+  const canDelete = hasPagePermission('/accounts/ledger', 'delete')
   const [entries, setEntries] = useState<LedgerViewRow[]>([])
   const [accounts, setAccounts] = useState<Array<{ id: string; code: string; name: string }>>([])
   const [bankBalance, setBankBalance] = useState<number | null>(null)

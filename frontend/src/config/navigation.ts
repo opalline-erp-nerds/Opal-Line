@@ -28,6 +28,7 @@ import {
   Server,
   Settings,
   ShoppingBag,
+  ShoppingCart,
   Sparkles,
   ScrollText,
   Tags,
@@ -98,13 +99,14 @@ export const navSections: NavSection[] = [
   },
   {
     label: 'Purchase',
-    path: '/purchase/orders',
+    path: '/purchase/entry',
     icon: ShoppingBag,
     items: [
-      { title: 'Purchase Orders', path: '/purchase/orders', icon: ShoppingBag },
-      { title: 'Purchase Invoices', path: '/purchase/invoices', icon: Receipt },
-      { title: 'Suppliers', path: '/purchase/suppliers', icon: Building2 },
-      { title: 'Returns', path: '/purchase/returns', icon: Undo2 },
+      { title: 'Purchase Entry', path: '/purchase/entry', icon: FileText },
+      { title: 'Purchase Order Entry', path: '/purchase/orders', icon: ShoppingCart },
+      { title: 'Purchase Return', path: '/purchase/return', icon: Undo2 },
+      { title: 'Purchase Invoice', path: '/purchase/invoices', icon: Receipt },
+      { title: 'Purchase Report', path: '/purchase/report', icon: FileSpreadsheet },
     ],
   },
   {
