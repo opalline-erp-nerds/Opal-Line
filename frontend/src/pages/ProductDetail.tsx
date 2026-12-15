@@ -1,6 +1,6 @@
 import { toast } from '@/components/ui/confirm'
 import { useEffect, useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router-dom'
+import { Link, useParams } from 'react-router-dom'
 import {
   ArrowLeftRight,
   ChevronRight,
@@ -27,6 +27,7 @@ import { Progress } from '@/components/ui/progress'
 import { Separator } from '@/components/ui/separator'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Skeleton } from '@/components/ui/skeleton'
+import { ProductDialog } from '@/components/product-dialog'
 import { productImageGallery } from '@/lib/product-image'
 import { sanitizeProductDescription } from '@/lib/sanitizeHtml'
 import { variantEffectivePrice } from '@/lib/productVariants'
@@ -39,11 +40,11 @@ import { cn } from '@/lib/utils'
 
 export default function ProductDetailPage() {
   const { id } = useParams()
-  const navigate = useNavigate()
   const [product, setProduct] = useState<Product | null>(null)
   const [loading, setLoading] = useState(true)
   const [silverRate, setSilverRate] = useState<SilverRate | null>(null)
   const [error, setError] = useState('')
+  const [editOpen, setEditOpen] = useState(false)
   const [notice, setNotice] = useState('')
   const [syncing, setSyncing] = useState(false)
   const [galleryIdx, setGalleryIdx] = useState(0)
@@ -170,7 +171,7 @@ export default function ProductDetailPage() {
             <Button variant="outline" size="sm" onClick={syncShopify} disabled={syncing}>
               <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} /> Sync Shopify
             </Button>
-            <Button size="sm" onClick={() => navigate(`/products/${product.id}/edit`)}>
+            <Button size="sm" onClick={() => setEditOpen(true)}>
               <Edit className="h-3.5 w-3.5" /> Edit Product
             </Button>
           </>
@@ -183,6 +184,20 @@ export default function ProductDetailPage() {
           <p>{notice}</p>
         </div>
       ) : null}
+
+      <ProductDialog
+        open={editOpen}
+        onOpenChange={setEditOpen}
+        mode="edit"
+        product={product}
+        onSaved={(saved, pushed) => {
+          setProduct(saved)
+          loadVariants(saved)
+          setNotice(pushed
+            ? `Updated "${saved.name}" and pushed it to Shopify (content, images and price where changed).`
+            : `Updated "${saved.name}".`)
+        }}
+      />
 
       {gallerySrcs.length > 0 ? (
         <Card className="overflow-hidden">

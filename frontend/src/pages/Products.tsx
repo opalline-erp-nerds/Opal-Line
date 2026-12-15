@@ -38,6 +38,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import { ProductDialog } from '@/components/product-dialog'
 import { BulkImportDialog } from '@/components/bulk-import-dialog'
 import { AppDialog } from '@/components/ui/app-dialog'
 import { dbApi, shopifyApi, backupApi } from '@/lib/api'
@@ -105,6 +106,7 @@ export default function ProductsPage() {
   const [category, setCategory] = useState('')
   const [purity, setPurity] = useState('')
   const [stockStatus, setStockStatus] = useState('')
+  const [addOpen, setAddOpen] = useState(false)
   const [bulkMode, setBulkMode] = useState<'csv' | 'images' | null>(null)
   const [selectedProducts, setSelectedProducts] = useState<Product[]>([])
   const [viewProduct, setViewProduct] = useState<Product | null>(null)
@@ -510,7 +512,7 @@ export default function ProductsPage() {
             <Button variant="outline" size="sm" onClick={syncShopify} disabled={syncing}>
               <RefreshCw className={cn('h-3.5 w-3.5', syncing && 'animate-spin')} /> <span className="hidden sm:inline">{syncing ? 'Syncing...' : 'Sync Live Products'}</span><span className="sm:hidden">Sync</span>
             </Button>
-            <Button size="sm" onClick={() => navigate('/products/new')}>
+            <Button size="sm" onClick={() => setAddOpen(true)}>
               <Plus className="h-4 w-4" /> Add
             </Button>
           </div>
@@ -536,6 +538,25 @@ export default function ProductsPage() {
           </CardContent>
         </Card>
       )}
+
+      <ProductDialog
+        open={addOpen}
+        onOpenChange={setAddOpen}
+        mode="add"
+        products={products}
+        onEditProduct={(p) => {
+          setAddOpen(false)
+          navigate(`/products/${p.id}/edit`)
+        }}
+        onSaved={(product, pushed) => {
+          setPushMessage(
+            pushed
+              ? { ok: true, text: `Created "${product.name}" and pushed to Shopify.` }
+              : { ok: true, text: `Created "${product.name}".` },
+          )
+          load()
+        }}
+      />
 
       <BulkImportDialog
         open={bulkMode !== null}

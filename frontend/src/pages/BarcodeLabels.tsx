@@ -456,21 +456,29 @@ export default function BarcodeLabelsPage() {
 
   if (loading) {
     return (
-      <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
+      <div className="flex h-full flex-col gap-4 p-4 lg:p-6">
         <Skeleton className="h-10 w-64" />
-        <div className="grid grid-cols-3 gap-4">
-          <Skeleton className="h-64" />
-          <Skeleton className="h-64" />
-          <Skeleton className="h-64" />
+        <div className="grid flex-1 grid-cols-3 gap-4">
+          <Skeleton className="h-full" />
+          <Skeleton className="h-full" />
+          <Skeleton className="h-full" />
         </div>
       </div>
     )
   }
 
   return (
-    <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
+    <div className="mx-auto w-full max-w-[1600px] space-y-1 px-5 py-3 sm:py-4 lg:px-7">
       <PageHeader
-        title="QR Labels"
+        className="space-y-1 [&>nav]:hidden"
+        title={
+          <span className="flex items-center gap-3">
+            <div className="flex h-11 w-11 items-center justify-center rounded-lg bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300 ring-1 ring-primary-100">
+              <Tag className="h-5 w-5" />
+            </div>
+            <span>QR Labels</span>
+          </span>
+        }
         subtitle="Design, preview and print labels at true physical size from your product catalog"
         actions={
           <>

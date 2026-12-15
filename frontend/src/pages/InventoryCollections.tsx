@@ -230,7 +230,7 @@ export default function InventoryCollectionsPage() {
     <div className="mx-auto flex h-full min-h-0 w-full max-w-[1600px] flex-col gap-5 overflow-hidden px-5 py-5 sm:py-6 lg:px-7">
       <PageHeader
         className="shrink-0"
-        title="Collections & categories"
+        title="Collections & Categories"
         subtitle="Group the catalogue for pricing and manage its categories."
         actions={
           canCreate ? (
@@ -392,35 +392,47 @@ export default function InventoryCollectionsPage() {
                   </p>
                 </div>
               ) : (
-                <div className="divide-y divide-border overflow-hidden rounded-xl border border-border">
+                <div
+                  role="table"
+                  aria-label="Categories"
+                  className="divide-y divide-border overflow-hidden rounded-xl border border-border"
+                >
                   {filtered.map((category) => (
                     <div
                       key={category.id}
-                      className="flex flex-wrap items-center gap-3 px-3.5 py-3 transition-colors hover:bg-muted/40 sm:flex-nowrap"
+                      role="row"
+                      className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3.5 py-3 transition-colors hover:bg-muted/40 sm:flex-nowrap"
                     >
-                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300">
-                        <FolderTree className="h-4 w-4" />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm font-semibold text-foreground">{category.name}</p>
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                          <Badge variant="outline" className="gap-1 font-mono text-xs">
-                            <Tags className="h-3 w-3" /> {category.prefix}
-                          </Badge>
-                          <Badge variant={category.productCount > 0 ? 'success' : 'muted'} className="text-xs">
-                            {plural(category.productCount ?? 0, 'product')}
-                          </Badge>
+                      <div role="cell" className="flex min-w-0 flex-1 items-center gap-3">
+                        <div
+                          aria-hidden="true"
+                          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300"
+                        >
+                          <FolderTree className="h-4 w-4" />
                         </div>
+                        <p className="truncate text-sm font-semibold text-foreground">{category.name}</p>
+                      </div>
+                      <div role="cell" className="inline-flex">
+                        <Badge variant="outline" className="gap-1 font-mono text-xs">
+                          <Tags aria-hidden="true" className="h-3 w-3" /> {category.prefix}
+                        </Badge>
+                      </div>
+                      <div role="cell" className="inline-flex">
+                        <Badge variant={category.productCount > 0 ? 'success' : 'muted'} className="text-xs">
+                          {plural(category.productCount ?? 0, 'product')}
+                        </Badge>
                       </div>
                       {canEdit ? (
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => openEditCategory(category)}
-                          aria-label={`Edit ${category.name}`}
-                        >
-                          <Pencil className="h-3.5 w-3.5" /> Edit
-                        </Button>
+                        <div role="cell" className="inline-flex">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => openEditCategory(category)}
+                            aria-label={`Edit ${category.name}`}
+                          >
+                            <Pencil className="h-3.5 w-3.5" /> Edit
+                          </Button>
+                        </div>
                       ) : null}
                     </div>
                   ))}
