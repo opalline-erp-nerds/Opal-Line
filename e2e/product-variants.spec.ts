@@ -137,7 +137,7 @@ test.describe('product codes & variants', () => {
 
     // No Shopify push from the test (the dev store may be unreachable).
     await dialog.getByRole('switch').last().click()
-    await dialog.getByRole('button', { name: 'Create Product' }).click()
+    await dialog.getByRole('button', { name: 'Save' }).click()
     await expect(dialog).toHaveCount(0, { timeout: 20000 })
 
     // ── 4. List + detail show the variants and the rolled-up stock ───────

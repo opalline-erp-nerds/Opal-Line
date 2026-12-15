@@ -1,6 +1,6 @@
 import { toast } from '@/components/ui/confirm'
 import { useEffect, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
   ArrowLeftRight,
   ChevronRight,
@@ -27,7 +27,6 @@ import { Progress } from '@/components/ui/progress'
 import { Separator } from '@/components/ui/separator'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Skeleton } from '@/components/ui/skeleton'
-import { ProductDialog } from '@/components/product-dialog'
 import { productImageGallery } from '@/lib/product-image'
 import { sanitizeProductDescription } from '@/lib/sanitizeHtml'
 import { variantEffectivePrice } from '@/lib/productVariants'
@@ -40,11 +39,11 @@ import { cn } from '@/lib/utils'
 
 export default function ProductDetailPage() {
   const { id } = useParams()
+  const navigate = useNavigate()
   const [product, setProduct] = useState<Product | null>(null)
   const [loading, setLoading] = useState(true)
   const [silverRate, setSilverRate] = useState<SilverRate | null>(null)
   const [error, setError] = useState('')
-  const [editOpen, setEditOpen] = useState(false)
   const [notice, setNotice] = useState('')
   const [syncing, setSyncing] = useState(false)
   const [galleryIdx, setGalleryIdx] = useState(0)
@@ -146,7 +145,7 @@ export default function ProductDetailPage() {
   return (
     <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
       <div className="flex items-center gap-2 text-xs text-muted-foreground">
-        <Link to="/inventory/products" className="hover:text-primary-700">Products</Link>
+        <Link to="/products" className="hover:text-primary-700">Products</Link>
         <ChevronRight className="h-3 w-3" />
         <span className="font-medium text-foreground">{product.name}</span>
       </div>
@@ -171,7 +170,7 @@ export default function ProductDetailPage() {
             <Button variant="outline" size="sm" onClick={syncShopify} disabled={syncing}>
               <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} /> Sync Shopify
             </Button>
-            <Button size="sm" onClick={() => setEditOpen(true)}>
+            <Button size="sm" onClick={() => navigate(`/products/${product.id}/edit`)}>
               <Edit className="h-3.5 w-3.5" /> Edit Product
             </Button>
           </>
@@ -184,20 +183,6 @@ export default function ProductDetailPage() {
           <p>{notice}</p>
         </div>
       ) : null}
-
-      <ProductDialog
-        open={editOpen}
-        onOpenChange={setEditOpen}
-        mode="edit"
-        product={product}
-        onSaved={(saved, pushed) => {
-          setProduct(saved)
-          loadVariants(saved)
-          setNotice(pushed
-            ? `Updated "${saved.name}" and pushed it to Shopify (content, images and price where changed).`
-            : `Updated "${saved.name}".`)
-        }}
-      />
 
       {gallerySrcs.length > 0 ? (
         <Card className="overflow-hidden">

@@ -12,7 +12,7 @@ import {
 import { findProductsBySku, generateUniqueSku, productCodeSettings } from '../lib/skuIdentity'
 import { isGenericSku, migrationWarnings, planSkuMigration, type SkuReferences } from '../lib/skuMigration'
 import { applyInvoiceReturn, aggregateReturnedBySku, nextInvoiceStatus, summarizeReturnLines } from '../invoiceReturn'
-import { computeUserPermissions, isSuperAdminUser, requirePermission, roleGrantsAnyModule } from '../rbac'
+import { computeUserPermissions, isSuperAdminUser, requireAnyPermission, requirePermission, roleGrantsAnyModule } from '../rbac'
 import {
   validate,
   recoveryPasswordSchema,
@@ -24,6 +24,7 @@ import {
 import { clearRecoveryPassword, getRecoveryPasswordSource, isRecoveryRole, RECOVERY_PASSWORD_HASH_KEY, RECOVERY_PASSWORD_KEY, setRecoveryPassword } from '../recoveryPassword'
 import { actorFromRequest,  recordActivity } from '../activity'
 import { recordProductPrice } from '../lib/productPriceHistory'
+import { normalizeProductSetup } from '../lib/productSetup'
 import { encrypt, decrypt,  encryptSecret } from '../lib/crypto'
 import { isConfigured as isShopifyConfigured, config as shopifyConfig, normalizeShopDomain } from '../config'
 import { upsertEnvVar } from '../lib/envfile'
@@ -554,7 +555,7 @@ dbRouter.get('/products', async (req: Request, res: Response) => {
 // on save. `categoryId` (a Collections & Categories row) supplies the category's
 // own prefix, so the proposal and the saved code agree. Registered before
 // /products/:id to avoid param capture.
-dbRouter.get('/products/next-sku', requirePermission('inventory', 'create'), async (req, res) => {
+dbRouter.get('/products/next-sku', requireAnyPermission(['products', 'inventory'], 'create'), async (req, res) => {
   if (!requireDb(res)) return
   const requestedName = String(req.query.category ?? '').trim()
   const categoryId = String(req.query.categoryId ?? '').trim()
@@ -580,7 +581,7 @@ dbRouter.get('/products/next-sku', requirePermission('inventory', 'create'), asy
 })
 
 // QR Code labels (must be before /products/:id to avoid param capture)
-dbRouter.get('/products/labels/presets', requirePermission('inventory', 'view'), async (_req, res) => {
+dbRouter.get('/products/labels/presets', requireAnyPermission(['products', 'inventory'], 'view'), async (_req, res) => {
   const { LABEL_PRESET_LIST } = await import('../barcodeLabels')
   res.json(LABEL_PRESET_LIST)
 })
@@ -642,7 +643,7 @@ function unknownLabelPresetMessage(error: unknown): string | null {
     : null
 }
 
-dbRouter.get('/products/labels', requirePermission('inventory', 'view'), async (req, res) => {
+dbRouter.get('/products/labels', requireAnyPermission(['products', 'inventory'], 'view'), async (req, res) => {
   try {
     const { fetchAllProductLabels, fetchProductLabels, generateLabelsPDF } = await import('../barcodeLabels')
     // Optional `ids` query (comma-separated product IDs) → labels for selected products only
@@ -664,7 +665,7 @@ dbRouter.get('/products/labels', requirePermission('inventory', 'view'), async (
   }
 })
 
-dbRouter.post('/products/labels', requirePermission('inventory', 'view'), async (req, res) => {
+dbRouter.post('/products/labels', requireAnyPermission(['products', 'inventory'], 'view'), async (req, res) => {
   try {
     const { fetchProductLabels, generateLabelsPDF } = await import('../barcodeLabels')
     const ids: string[] = Array.isArray(req.body?.productIds) ? req.body.productIds : []
@@ -688,7 +689,7 @@ dbRouter.post('/products/labels', requirePermission('inventory', 'view'), async 
 
 // Raw ZPL output for a ZPL-capable label printer / print server. Returns text
 // only — it is never written to a raw socket from the server.
-dbRouter.post('/products/labels/zpl', requirePermission('inventory', 'view'), async (req, res) => {
+dbRouter.post('/products/labels/zpl', requireAnyPermission(['products', 'inventory'], 'view'), async (req, res) => {
   try {
     const { fetchProductLabels } = await import('../barcodeLabels')
     const { renderZpl, zplOptionsForPreset } = await import('../zpl')
@@ -801,7 +802,7 @@ async function collectSkuReferences(tx: any, skus: string[]): Promise<Map<string
 
 // Summary for the Products screen: how many products still carry a generic
 // SKU, so the migration action can surface only when it has work to do.
-dbRouter.get('/products/skus/summary', requirePermission('inventory', 'view'), async (_req, res) => {
+dbRouter.get('/products/skus/summary', requireAnyPermission(['products', 'inventory'], 'view'), async (_req, res) => {
   if (!requireDb(res)) return
   try {
     const rows = await db!.select({ sku: s.products.sku }).from(s.products)
@@ -815,7 +816,7 @@ dbRouter.get('/products/skus/summary', requirePermission('inventory', 'view'), a
 // Regenerate generic SKUs. Body: { apply?: boolean, ids?: string[] }.
 // Default (apply absent/false) is a dry run returning the full plan plus the
 // references found; with apply: true the plan is executed in one transaction.
-dbRouter.post('/products/skus/regenerate', requirePermission('inventory', 'edit'), async (req, res) => {
+dbRouter.post('/products/skus/regenerate', requireAnyPermission(['products', 'inventory'], 'edit'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const apply = req.body?.apply === true
@@ -936,7 +937,7 @@ dbRouter.post('/products/skus/regenerate', requirePermission('inventory', 'edit'
 // carry a QR code that encodes only the SKU (e.g. OL-RNG-001), so scanning one
 // resolves the product here. Input is normalised first so a keyboard-wedge
 // scan and a typed value resolve identically.
-dbRouter.get('/products/scan', requirePermission('inventory', 'view'), async (req, res) => {
+dbRouter.get('/products/scan', requireAnyPermission(['products', 'inventory'], 'view'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const formatError = scanCodeError(req.query.code)
@@ -1404,7 +1405,7 @@ dbRouter.post('/inventory/stock-count', requirePermission('inventory', 'edit'), 
 })
 
 // Product catalog PDF + duplicate SKU detection (before /products/:id to avoid param capture)
-dbRouter.get('/products/catalog-pdf', requirePermission('inventory', 'view'), async (_req, res) => {
+dbRouter.get('/products/catalog-pdf', requireAnyPermission(['products', 'inventory'], 'view'), async (_req, res) => {
   try {
     const { generateCatalogPDF } = await import('../catalogPdf')
     const pdf = await generateCatalogPDF()
@@ -1419,7 +1420,7 @@ dbRouter.get('/products/catalog-pdf', requirePermission('inventory', 'view'), as
 })
 
 // Duplicate SKU detection
-dbRouter.get('/products/duplicates', requirePermission('inventory', 'view'), async (_req, res) => {
+dbRouter.get('/products/duplicates', requireAnyPermission(['products', 'inventory'], 'view'), async (_req, res) => {
   if (!requireDb(res)) return
   try {
     const rows = await db!.execute<Record<string, unknown>>(sql`
@@ -1438,7 +1439,7 @@ dbRouter.get('/products/duplicates', requirePermission('inventory', 'view'), asy
 })
 
 /** Last selling price recorded before local midnight, one row per product. */
-dbRouter.get('/products/last-day-prices', requirePermission('inventory', 'view'), async (_req, res) => {
+dbRouter.get('/products/last-day-prices', requireAnyPermission(['products', 'inventory'], 'view'), async (_req, res) => {
   if (!requireDb(res)) return
   try {
     const start = new Date()
@@ -1561,6 +1562,136 @@ dbRouter.get('/customers', listOf(s.customers, s.customers.name))
 dbRouter.get('/customers/:id', oneOf(s.customers, s.customers.id))
 
 dbRouter.get('/suppliers', listOf(s.suppliers, s.suppliers.name))
+dbRouter.get('/suppliers/summary', requirePermission('purchase', 'view'), async (_req, res) => {
+  if (!requireDb(res)) return
+  try {
+    const { supplierPayablesFromRows, allocationPaidByInvoice, supplierName } = await import('../payables')
+    const [people, invoices, allocations, returns] = await Promise.all([
+      db!.select().from(s.suppliers).orderBy(s.suppliers.name),
+      db!.select({
+        id: s.purchaseInvoices.id,
+        number: s.purchaseInvoices.number,
+        supplier: s.purchaseInvoices.supplier,
+        status: s.purchaseInvoices.status,
+        date: s.purchaseInvoices.date,
+        total: s.purchaseInvoices.total,
+        tcsAmount: s.purchaseInvoices.tcsAmount,
+        paidAmount: s.purchaseInvoices.paidAmount,
+      }).from(s.purchaseInvoices),
+      db!.select({
+        invoiceId: s.supplierPaymentAllocations.invoiceId,
+        invoiceNumber: s.supplierPaymentAllocations.invoiceNumber,
+        amount: s.supplierPaymentAllocations.amount,
+      }).from(s.supplierPaymentAllocations),
+      db!.select({
+        id: s.purchaseReturns.id,
+        number: s.purchaseReturns.number,
+        supplier: s.purchaseReturns.supplier,
+        invoiceId: s.purchaseReturns.invoiceId,
+        status: s.purchaseReturns.status,
+        amount: s.purchaseReturns.amount,
+      }).from(s.purchaseReturns),
+    ])
+    const summary = supplierPayablesFromRows(invoices, allocationPaidByInvoice(allocations), returns)
+    const byName = new Map<string, { invoicedTotal: number; paid: number; credits: number; outstanding: number; invoiceCount: number }>()
+    for (const row of summary.suppliers) {
+      const key = supplierName(row.supplier).toLowerCase()
+      const current = byName.get(key) ?? { invoicedTotal: 0, paid: 0, credits: 0, outstanding: 0, invoiceCount: 0 }
+      current.invoicedTotal = Math.round((current.invoicedTotal + row.invoicedTotal) * 100) / 100
+      current.paid = Math.round((current.paid + row.paid) * 100) / 100
+      current.credits = Math.round((current.credits + row.credits) * 100) / 100
+      current.outstanding = Math.round((current.outstanding + row.outstanding) * 100) / 100
+      current.invoiceCount += row.invoiceCount
+      byName.set(key, current)
+    }
+    const blank = { invoicedTotal: 0, paid: 0, credits: 0, outstanding: 0, invoiceCount: 0 }
+    const rows = people.map((person) => {
+      const money = byName.get(supplierName(person.name).toLowerCase()) ?? blank
+      return {
+        id: person.id,
+        name: person.name,
+        contact: person.contact ?? '',
+        phone: person.phone ?? '',
+        alternatePhone: person.alternatePhone,
+        email: person.email,
+        gstin: person.gstin,
+        city: person.city ?? '',
+        address: person.address,
+        status: person.status === 'inactive' ? 'inactive' : 'active',
+        ...money,
+      }
+    })
+    const total = (key: 'invoicedTotal' | 'paid' | 'credits' | 'outstanding') =>
+      Math.round(rows.reduce((sum, row) => sum + row[key], 0) * 100) / 100
+    res.json({
+      supplierCount: rows.length,
+      activeCount: rows.filter((row) => row.status === 'active').length,
+      invoicedTotal: total('invoicedTotal'),
+      paid: total('paid'),
+      credits: total('credits'),
+      outstanding: total('outstanding'),
+      invoiceCount: rows.reduce((sum, row) => sum + row.invoiceCount, 0),
+      suppliers: rows,
+    })
+  } catch (err) {
+    logger.error({ err }, 'Supplier summary failed')
+    res.status(500).json({ error: 'Failed to load supplier summary' })
+  }
+})
+dbRouter.get('/suppliers/:id/ledger', requirePermission('purchase', 'view'), async (req, res) => {
+  if (!requireDb(res)) return
+  try {
+    const { buildSupplierLedger } = await import('../supplierLedger')
+    const id = routeParam(req.params.id)
+    const [supplier] = await db!.select().from(s.suppliers).where(eq(s.suppliers.id, id)).limit(1)
+    if (!supplier) return res.status(404).json({ error: 'Supplier not found' })
+    const [invoices, payments, allocations, returns] = await Promise.all([
+      db!.select({
+        id: s.purchaseInvoices.id,
+        number: s.purchaseInvoices.number,
+        supplier: s.purchaseInvoices.supplier,
+        status: s.purchaseInvoices.status,
+        date: s.purchaseInvoices.date,
+        total: s.purchaseInvoices.total,
+        tcsAmount: s.purchaseInvoices.tcsAmount,
+        paidAmount: s.purchaseInvoices.paidAmount,
+      }).from(s.purchaseInvoices),
+      db!.select({
+        id: s.supplierPayments.id,
+        ref: s.supplierPayments.ref,
+        supplier: s.supplierPayments.supplier,
+        amount: s.supplierPayments.amount,
+        method: s.supplierPayments.method,
+        date: s.supplierPayments.date,
+        note: s.supplierPayments.note,
+      }).from(s.supplierPayments),
+      db!.select({
+        paymentId: s.supplierPaymentAllocations.paymentId,
+        invoiceId: s.supplierPaymentAllocations.invoiceId,
+        invoiceNumber: s.supplierPaymentAllocations.invoiceNumber,
+        amount: s.supplierPaymentAllocations.amount,
+      }).from(s.supplierPaymentAllocations),
+      db!.select({
+        id: s.purchaseReturns.id,
+        number: s.purchaseReturns.number,
+        supplier: s.purchaseReturns.supplier,
+        invoiceId: s.purchaseReturns.invoiceId,
+        status: s.purchaseReturns.status,
+        amount: s.purchaseReturns.amount,
+        date: s.purchaseReturns.date,
+      }).from(s.purchaseReturns),
+    ])
+    const from = typeof req.query.from === 'string' ? req.query.from : null
+    const to = typeof req.query.to === 'string' ? req.query.to : null
+    res.json({
+      supplier: { id: supplier.id, name: supplier.name },
+      ...buildSupplierLedger({ supplier: supplier.name, invoices, payments, allocations, returns, from, to }),
+    })
+  } catch (err) {
+    logger.error({ err }, 'Supplier ledger failed')
+    res.status(500).json({ error: 'Failed to load supplier ledger' })
+  }
+})
 dbRouter.get('/suppliers/unmatched-products', requirePermission('purchase', 'view'), async (_req, res) => {
   if (!requireDb(res)) return
   try {
@@ -2686,7 +2817,7 @@ async function applyImportedStock(
   }
 }
 
-dbRouter.post('/products/bulk-import', requirePermission('inventory', 'edit'), async (req, res) => {
+dbRouter.post('/products/bulk-import', requireAnyPermission(['products', 'inventory'], 'edit'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const rawRows: unknown[] = Array.isArray(req.body?.rows) ? req.body.rows : []
@@ -2788,7 +2919,7 @@ dbRouter.post('/products/bulk-import', requirePermission('inventory', 'edit'), a
 // ─── Bulk image upload, auto-matched to products by SKU from filename ────────
 // Own body limit: batches of data-URL images dwarf the global 1mb json limit
 // (200-image cap × up to 8MB per image → allow up to 25mb like /uploads/image)
-dbRouter.post('/products/bulk-images', requirePermission('inventory', 'edit'), expressJson({ limit: '25mb' }), async (req, res) => {
+dbRouter.post('/products/bulk-images', requireAnyPermission(['products', 'inventory'], 'edit'), expressJson({ limit: '25mb' }), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const images: Array<{ filename?: unknown; dataUrl?: unknown }> = Array.isArray(req.body?.images) ? req.body.images : []
@@ -2826,7 +2957,7 @@ dbRouter.post('/products/bulk-images', requirePermission('inventory', 'edit'), e
 })
 
 // ─── Products CSV Import (server-side CSV parse + field mapping) ───────────
-dbRouter.post('/products/import-csv', requirePermission('inventory', 'edit'), async (req, res) => {
+dbRouter.post('/products/import-csv', requireAnyPermission(['products', 'inventory'], 'edit'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const csvText = typeof req.body?.csv === 'string' ? req.body.csv : ''
@@ -5495,7 +5626,7 @@ dbRouter.get('/inventory/locations/:id', oneOf(s.inventoryLocations, s.inventory
 // names are globally unique so products.category stays unambiguous; SKU
 // prefixes are globally unique so future category-based codes cannot collide.
 
-dbRouter.get('/inventory/collections', requirePermission('inventory', 'view'), async (_req, res) => {
+dbRouter.get('/inventory/collections', requireAnyPermission(['products', 'inventory'], 'view'), async (_req, res) => {
   if (!requireDb(res)) return
   try {
     const rows = await db!
@@ -5528,7 +5659,7 @@ dbRouter.get('/inventory/collections', requirePermission('inventory', 'view'), a
  * so categories, products and any future references keep pointing at the same
  * row. System collections (Silver Jewels) and the pricing type are immutable.
  */
-dbRouter.patch('/inventory/collections/:id', requirePermission('inventory', 'edit'), async (req, res) => {
+dbRouter.patch('/inventory/collections/:id', requireAnyPermission(['products', 'inventory'], 'edit'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const id = routeParam(req.params.id)
@@ -5581,7 +5712,7 @@ dbRouter.patch('/inventory/collections/:id', requirePermission('inventory', 'edi
   }
 })
 
-dbRouter.get('/inventory/categories', requirePermission('inventory', 'view'), async (req, res) => {
+dbRouter.get('/inventory/categories', requireAnyPermission(['products', 'inventory'], 'view'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const collectionId = String(req.query.collectionId ?? '').trim()
@@ -5607,7 +5738,7 @@ dbRouter.get('/inventory/categories', requirePermission('inventory', 'view'), as
   }
 })
 
-dbRouter.post('/inventory/categories', requirePermission('inventory', 'create'), async (req, res) => {
+dbRouter.post('/inventory/categories', requireAnyPermission(['products', 'inventory'], 'create'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const collectionId = String(req.body?.collectionId ?? '').trim()
@@ -5662,7 +5793,7 @@ dbRouter.post('/inventory/categories', requirePermission('inventory', 'create'),
  * is left pointing at a category that no longer exists. SKUs, prices and stock
  * are never touched.
  */
-dbRouter.patch('/inventory/categories/:id', requirePermission('inventory', 'edit'), async (req, res) => {
+dbRouter.patch('/inventory/categories/:id', requireAnyPermission(['products', 'inventory'], 'edit'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const id = routeParam(req.params.id)
@@ -6892,10 +7023,15 @@ dbRouter.get('/settings/db-status', requirePermission('system', 'view'), async (
 // the ledger stays the only writer: a direct write would be silently reverted
 // by the next movement of any kind, which reads to a user as "my edit didn't
 // save". Stock is changed by a stock count at a location, or by a transfer.
-dbRouter.patch('/products/:id', requirePermission('inventory', 'edit'), async (req, res) => {
+dbRouter.patch('/products/:id', requireAnyPermission(['products', 'inventory'], 'edit'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const body = sanitize(req.body ?? {}, s.products)
+    if (body.setup !== undefined) {
+      const setup = normalizeProductSetup(body.setup)
+      if (!setup.ok) return res.status(400).json({ error: setup.error })
+      body.setup = setup.setup
+    }
     delete body.id
     // Product identifiers are immutable through a general edit: an existing
     // SKU is never silently overwritten, and the barcode workflow is gone
@@ -7010,7 +7146,7 @@ dbRouter.patch('/products/:id', requirePermission('inventory', 'edit'), async (r
 // been through the ledger counts against products.stock instead of a missing
 // level row, which would double-count it. Each call posts a count_adjust
 // movement, so the ledger still explains the new balance.
-dbRouter.patch('/products/:id/stock', requirePermission('inventory', 'edit'), async (req, res) => {
+dbRouter.patch('/products/:id/stock', requireAnyPermission(['products', 'inventory'], 'edit'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const [product] = await db!
@@ -7125,10 +7261,18 @@ dbRouter.patch('/products/:id/stock', requirePermission('inventory', 'edit'), as
 // Creating a product may state an opening quantity, but it is posted through
 // the ledger as an `opening` movement so the new product has real history
 // rather than a balance that appears from nowhere.
-dbRouter.post('/products', requirePermission('inventory', 'create'), async (req, res) => {
+dbRouter.post('/products', requireAnyPermission(['products', 'inventory'], 'create'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const body = sanitize(req.body ?? {}, s.products)
+    // Product Setup form (local language, margins, unit conversions …) is one
+    // jsonb value. Reject a bad one with a message the user can act on instead
+    // of storing a half-typed form.
+    if (body.setup !== undefined) {
+      const setup = normalizeProductSetup(body.setup)
+      if (!setup.ok) return res.status(400).json({ error: setup.error })
+      body.setup = setup.setup
+    }
     const name = String(body.name ?? '').trim()
     const requestedSku = String(body.sku ?? '').trim()
     // The category is what the SKU prefix is derived from (Chains → OL-CHN): a
@@ -7259,7 +7403,7 @@ dbRouter.post('/products', requirePermission('inventory', 'create'), async (req,
 // stocks (via a count_adjust ledger movement, never a silent overwrite), so
 // every existing sale, report and ledger flow keeps working on the parent.
 
-dbRouter.get('/products/:id/variants', requirePermission('inventory', 'view'), async (req, res) => {
+dbRouter.get('/products/:id/variants', requireAnyPermission(['products', 'inventory'], 'view'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const [product] = await db!
@@ -7279,7 +7423,7 @@ dbRouter.get('/products/:id/variants', requirePermission('inventory', 'view'), a
 // Replace-all save (the dialog owns the whole option/variant set, exactly
 // like Shopify's editor): validate, then swap the variant rows in one
 // transaction and roll the stock difference into the parent ledger.
-dbRouter.put('/products/:id/variants', requirePermission('inventory', 'edit'), async (req, res) => {
+dbRouter.put('/products/:id/variants', requireAnyPermission(['products', 'inventory'], 'edit'), async (req, res) => {
   if (!requireDb(res)) return
   const parsed = saveProductVariantsSchema.safeParse(req.body)
   if (!parsed.success) {
@@ -7807,6 +7951,12 @@ for (const [name, table] of Object.entries(resources)) {
       }
       const [existing] = await db!.select().from(table).where(eq(table.id, routeParam(req.params.id))).limit(1)
       if (!existing) return res.status(404).json({ error: 'Not found' })
+      if (name === 'suppliers') {
+        const { countSupplierPurchases, supplierDeleteError } = await import('../supplierLedger')
+        const counts = await countSupplierPurchases(String(existing.id), String(existing.name ?? ''))
+        const message = supplierDeleteError(counts)
+        if (message) return res.status(400).json({ error: message })
+      }
       if (name === 'products') {
         await db!.delete(s.productVariants).where(eq(s.productVariants.productId, routeParam(req.params.id)))
       }

@@ -36,7 +36,9 @@ const configs: Record<ImportKind, {
 
 export default function ImportDataPage() {
   const { hasPermission } = useAuth()
-  const canImportProducts = hasPermission('inventory', 'edit')
+  // Product import lives with the catalogue; inventory edit is accepted too so a
+  // role saved before the split keeps its access.
+  const canImportProducts = hasPermission('products', 'edit') || hasPermission('inventory', 'edit')
   const canImportCustomers = hasPermission('system', 'edit')
 
   return (

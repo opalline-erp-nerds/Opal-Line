@@ -2241,6 +2241,10 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
       `ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS email text`,
       `ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS gstin text`,
       `ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS address text`,
+      // Product Setup form (Add Product): display/pricing preferences that do
+      // not deserve a column each, kept as one validated jsonb value. NULL on
+      // every existing row, which reads as the form's defaults.
+      `ALTER TABLE products ADD COLUMN IF NOT EXISTS setup jsonb`,
       // Linking products / purchase orders to a real supplier record.
       `ALTER TABLE products ADD COLUMN IF NOT EXISTS supplier_id text`,
       `CREATE INDEX IF NOT EXISTS products_supplier_id_idx ON products (supplier_id)`,

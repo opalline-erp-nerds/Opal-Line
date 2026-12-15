@@ -20,6 +20,7 @@ import {
   LayoutDashboard,
   ListOrdered,
   Package,
+  PackagePlus,
   Plug,
   PackageSearch,
   PackageX,
@@ -110,16 +111,39 @@ export const navSections: NavSection[] = [
     ],
   },
   {
+    label: 'Suppliers',
+    path: '/suppliers/entry',
+    icon: Building2,
+    items: [
+      { title: 'Supplier Entry', path: '/suppliers/entry', icon: FileText },
+      { title: 'Supplier List', path: '/suppliers/list', icon: ListOrdered },
+      { title: 'Supplier Ledger', path: '/suppliers/ledger', icon: BookOpen },
+      { title: 'Supplier Summary', path: '/suppliers/summary', icon: BarChart3 },
+    ],
+  },
+  {
+    // The catalogue is its own section (like Sales and Purchase): products,
+    // categories and labels are edited together and are not stock operations.
+    // Permissions still understand the old `/inventory/...` URLs, which
+    // redirect here, so every saved role keeps working.
+    label: 'Products',
+    path: '/products',
+    icon: Gem,
+    items: [
+      { title: 'Add product', path: '/products/new', icon: PackagePlus },
+      { title: 'Product list', path: '/products', icon: Gem },
+      { title: 'Collections & categories', path: '/products/collections', icon: Layers },
+      { title: 'QR labels', path: '/products/labels', icon: QrCode },
+    ],
+  },
+  {
     label: 'Inventory',
-    path: '/inventory/products',
+    path: '/inventory/stock',
     icon: Boxes,
     items: [
-      { title: 'Products', path: '/inventory/products', icon: Gem },
-      { title: 'Collections & Categories', path: '/inventory/collections', icon: Layers },
       { title: 'Stock Overview', path: '/inventory/stock', icon: Boxes },
       { title: 'Stock Transfer', path: '/inventory/transfers', icon: ArrowLeftRight },
       { title: 'Stock Locations', path: '/inventory/locations', icon: Warehouse },
-      { title: 'QR Labels', path: '/inventory/barcode', icon: QrCode },
       { title: 'Low Stock Alert', path: '/inventory/low-stock', icon: PackageX },
       { title: 'Scan Stock Count', path: '/inventory/stock-count', icon: ScanLine },
       { title: 'Stock Running', path: '/inventory/stock-running', icon: TrendingUp },

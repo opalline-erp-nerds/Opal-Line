@@ -9,7 +9,8 @@ export const MODULES: RbacModule[] = [
   { key: 'silver-rate', label: 'Silver Rate', description: 'View and update silver rate' },
   { key: 'sales', label: 'Sales', description: 'Invoices, orders, customers and returns' },
   { key: 'purchase', label: 'Purchase', description: 'Purchase orders, invoices, suppliers and returns' },
-  { key: 'inventory', label: 'Inventory', description: 'Products, stock, transfers, QR labels and low stock' },
+  { key: 'products', label: 'Products', description: 'Product catalogue, categories and QR labels' },
+  { key: 'inventory', label: 'Inventory', description: 'Stock levels, transfers, locations and stock counts' },
   { key: 'accounts', label: 'Accounts', description: 'Expenses, payments, bank accounts and ledger' },
   { key: 'reports', label: 'Reports', description: 'Business, GST, sales and inventory reports' },
   { key: 'shopify', label: 'Shopify', description: 'Shopify sync, price and inventory push' },
@@ -27,7 +28,10 @@ export const SECTION_PATHS: Record<string, readonly string[]> = {
   dashboard: ['/', '/owner-insights'],
   'silver-rate': ['/silver-rate'],
   sales: ['/sales/invoices', '/sales/quotations', '/sales/orders', '/sales/pipeline', '/sales/dispatch', '/sales/customers', '/sales/loyalty', '/sales/returns', '/sales/bookings'],
-  purchase: ['/purchase/entry', '/purchase/orders', '/purchase/return', '/purchase/invoices', '/purchase/report'],
+  purchase: ['/purchase/entry', '/purchase/orders', '/purchase/return', '/purchase/invoices', '/purchase/report', '/suppliers/entry', '/suppliers/list', '/suppliers/ledger', '/suppliers/summary'],
+  products: ['/products', '/products/new', '/products/collections', '/products/labels'],
+  // Kept so every role saved before the catalogue moved to its own module still
+  // sanitises its old page grants instead of losing them on the next save.
   inventory: ['/inventory/products', '/inventory/collections', '/inventory/stock', '/inventory/transfers', '/inventory/locations', '/inventory/barcode', '/inventory/low-stock', '/inventory/stock-count', '/inventory/stock-running'],
   accounts: ['/accounts/accounting', '/accounts/expenses', '/accounts/payments', '/accounts/bank', '/accounts/ledger', '/accounts/import'],
   reports: ['/reports/business', '/reports/day-book', '/reports/gst', '/reports/hsn', '/reports/sales', '/reports/inventory', '/reports/dues', '/reports/supplier-dues'],
@@ -214,7 +218,7 @@ export function sectionAllows(
 }
 
 /** Module grant plus, when a saved row exists for `pagePath`, that page's grant. */
-function permissionGuard(moduleKey: string, action: PermissionAction, pagePath?: string) {
+function permissionGuard(moduleKey: string | readonly string[], action: PermissionAction, pagePath?: string) {
   return async (req: Request, res: Response, next: NextFunction) => {
     const userId = req.userId
     if (!userId) {
@@ -240,9 +244,10 @@ function permissionGuard(moduleKey: string, action: PermissionAction, pagePath?:
       res.status(401).json({ error: 'User not found' })
       return
     }
+    const keys = typeof moduleKey === 'string' ? [moduleKey] : [...moduleKey]
     const granted = pagePath
-      ? sectionAllows(perms.effective, moduleKey, pagePath, action)
-      : Boolean(perms.effective[moduleKey]?.[action])
+      ? keys.some((key) => sectionAllows(perms.effective, key, pagePath, action))
+      : keys.some((key) => Boolean(perms.effective[key]?.[action]))
     if (!granted) {
       res.status(403).json({ error: 'Access denied' })
       return
@@ -253,6 +258,17 @@ function permissionGuard(moduleKey: string, action: PermissionAction, pagePath?:
 
 export function requirePermission(moduleKey: string, action: PermissionAction) {
   return permissionGuard(moduleKey, action)
+}
+
+/**
+ * Passes when the user holds `action` on ANY of the listed modules.
+ *
+ * The catalogue moved from Inventory to its own Products module; both grants
+ * are accepted on the product routes so a role saved before the split keeps
+ * creating and editing products, while a new catalogue-only role works too.
+ */
+export function requireAnyPermission(moduleKeys: readonly string[], action: PermissionAction) {
+  return permissionGuard(moduleKeys, action)
 }
 
 /** Same check as requirePermission, narrowed to one page of the module. */
