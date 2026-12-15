@@ -1,6 +1,6 @@
 import { confirmDialog, toast } from '@/components/ui/confirm'
-import { useEffect, useMemo, useState } from 'react'
-import { BellRing, IndianRupee, Mail, MessageCircle, RefreshCw, Wallet } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { AlertCircle, BellRing, IndianRupee, Mail, MessageCircle, RefreshCw, Wallet } from 'lucide-react'
 import { PageHeader } from '@/components/ui/page-header'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -10,8 +10,9 @@ import { Label } from '@/components/ui/label'
 import { DialogFooter } from '@/components/ui/dialog'
 import { AppDialog } from '@/components/ui/app-dialog'
 import { Select } from '@/components/ui/select'
+import { useAuth } from '@/auth/auth-context'
 import { dbApi } from '@/lib/api'
-import { formatCurrency } from '@/lib/format'
+import { ageInDays, formatCurrency } from '@/lib/format'
 
 interface CustomerDue {
   customer: string
@@ -27,13 +28,8 @@ interface DuesResponse {
   customerCount: number
 }
 
-function ageDays(dateStr: string | null): number {
-  if (!dateStr) return 0
-  return Math.floor((Date.now() - new Date(dateStr).getTime()) / 86_400_000)
-}
-
 function ageLabel(dateStr: string | null): string {
-  const d = ageDays(dateStr)
+  const d = ageInDays(dateStr)
   if (d <= 30) return '0–30d'
   if (d <= 60) return '31–60d'
   if (d <= 90) return '61–90d'
@@ -41,15 +37,18 @@ function ageLabel(dateStr: string | null): string {
 }
 
 function ageTone(dateStr: string | null): 'success' | 'warning' | 'danger' | 'muted' {
-  const d = ageDays(dateStr)
+  const d = ageInDays(dateStr)
   if (d <= 30) return 'warning'
   if (d <= 90) return 'danger'
   return 'danger'
 }
 
 export default function DuesPage() {
+  const { hasPagePermission } = useAuth()
+  const canEdit = hasPagePermission('/reports/dues', 'edit')
   const [data, setData] = useState<DuesResponse | null>(null)
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
   const [query, setQuery] = useState('')
   const [emailing, setEmailing] = useState(false)
   const [reminding, setReminding] = useState(false)
@@ -58,14 +57,20 @@ export default function DuesPage() {
   const [payAmount, setPayAmount] = useState('')
   const [payMethod, setPayMethod] = useState('cash')
   const [paySaving, setPaySaving] = useState(false)
+  const paymentInFlight = useRef(false)
 
-  const load = () => {
+  const load = async () => {
     setLoading(true)
-    dbApi.getDues()
-      .then(setData)
-      .catch(() => undefined)
-      .finally(() => setLoading(false))
-    dbApi.getCustomers().then(setCustomers).catch(() => undefined)
+    setLoadError('')
+    try {
+      const [dues, customerRows] = await Promise.all([dbApi.getDues(), dbApi.getCustomers()])
+      setData(dues)
+      setCustomers(customerRows)
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Could not load outstanding dues')
+    } finally {
+      setLoading(false)
+    }
   }
 
   useEffect(() => {
@@ -114,12 +119,13 @@ export default function DuesPage() {
   }
 
   const submitPayment = async () => {
-    if (!payFor) return
+    if (!payFor || paymentInFlight.current) return
     const amount = Number(payAmount)
     if (!Number.isFinite(amount) || amount <= 0) {
       toast.error('Enter a valid amount')
       return
     }
+    paymentInFlight.current = true
     setPaySaving(true)
     try {
       const res = await dbApi.recordPayment({ customer: payFor.customer, amount, method: payMethod })
@@ -130,6 +136,7 @@ export default function DuesPage() {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Payment failed')
     } finally {
+      paymentInFlight.current = false
       setPaySaving(false)
     }
   }
@@ -147,16 +154,26 @@ export default function DuesPage() {
             <Button variant="outline" size="sm" onClick={emailStatement} disabled={emailing || !data || data.dues.length === 0}>
               <Mail className="h-3.5 w-3.5" /> Email Statement
             </Button>
-            <Button variant="outline" size="sm" onClick={remindAll} disabled={reminding || !data || data.dues.length === 0}>
-              <BellRing className={`h-3.5 w-3.5 ${reminding ? 'animate-pulse' : ''}`} /> Remind All
-            </Button>
+            {canEdit && (
+              <Button variant="outline" size="sm" onClick={remindAll} disabled={reminding || !data || data.dues.length === 0}>
+                <BellRing className={`h-3.5 w-3.5 ${reminding ? 'animate-pulse' : ''}`} /> Remind All
+              </Button>
+            )}
           </>
         }
       />
 
+      {loadError ? (
+        <Card className="flex flex-wrap items-center gap-3 border-red-300 bg-red-50/60 p-3 text-sm text-red-700 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300">
+          <AlertCircle className="h-4 w-4" /> <span className="flex-1">{loadError}</span>
+          <Button variant="outline" size="sm" onClick={load} disabled={loading}>Retry</Button>
+        </Card>
+      ) : null}
       {loading && !data ? (
         <Card className="flex h-48 items-center justify-center text-sm text-muted-foreground">Loading dues...</Card>
-      ) : !data || data.dues.length === 0 ? (
+      ) : !data ? (
+        <Card className="p-8 text-center text-sm text-muted-foreground">Dues could not be loaded.</Card>
+      ) : !loadError && data.dues.length === 0 ? (
         <Card className="flex h-48 flex-col items-center justify-center gap-2 text-center">
           <Wallet className="h-8 w-8 text-muted-foreground" />
           <p className="text-sm font-medium text-foreground">Nothing outstanding</p>
@@ -176,7 +193,7 @@ export default function DuesPage() {
             <Card className="p-4">
               <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Oldest due</p>
               <p className="text-xl font-bold text-foreground">
-                {Math.max(...data.dues.map((d) => ageDays(d.oldestDate)))} days
+                {data.dues.reduce((oldest, d) => Math.max(oldest, ageInDays(d.oldestDate)), 0)} days
               </p>
             </Card>
           </div>
@@ -215,10 +232,13 @@ export default function DuesPage() {
                         <td className="px-4 py-3 text-right font-semibold tabular-nums text-red-600 dark:text-red-400">{formatCurrency(d.total)}</td>
                         <td className="px-4 py-3 text-right">
                           <div className="flex justify-end gap-1.5">
-                            <Button variant="outline" size="sm" onClick={() => openPayDialog(d)} title="Record a payment">
-                              <IndianRupee className="h-3.5 w-3.5" /> Pay
-                            </Button>
+                            {canEdit && (
+                              <Button variant="outline" size="sm" onClick={() => openPayDialog(d)} title="Record a payment">
+                                <IndianRupee className="h-3.5 w-3.5" /> Pay
+                              </Button>
+                            )}
                             {(() => {
+                              if (!canEdit) return null
                               const phone = customers.find((c) => c.name === d.customer)?.phone || ''
                               if (!phone) return <span className="text-xs text-muted-foreground">no phone</span>
                               return (

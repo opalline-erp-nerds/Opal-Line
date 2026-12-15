@@ -1262,8 +1262,8 @@ function PaymentStatusPanel({
 }
 
 function QuickActions() {
-  const { hasPermission } = useAuth()
-  const filtered = quickActions.filter((a) => !a.module || hasPermission(a.module, 'view'))
+  const { hasPagePermission } = useAuth()
+  const filtered = quickActions.filter((a) => a.path === '#' || hasPagePermission(a.path, 'view'))
   return (
     <div className="flex flex-wrap items-center gap-2">
       {filtered.map((a) => (

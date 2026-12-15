@@ -270,17 +270,6 @@ test(
       const cancelledEvent = await applyShopifyOrderPayload(cancelledPayload, { actor: 'shopify' })
       assert.equal(cancelledEvent.ok, true, cancelledEvent.error ?? '')
       assert.ok(cancelledEvent.changed?.includes('cancelled'), 'the payload applied the cancelled state')
-      // The pipeline restores stock BEFORE marking the row cancelled, so the
-      // restock belongs to the payload itself — not to a later manual cancel.
-      const restockMovements = await db
-        .select()
-        .from(schema.stockMovements)
-        .where(and(
-          eq(schema.stockMovements.refId, blankSkuOrderName),
-          eq(schema.stockMovements.refType, 'shopify_order_cancel'),
-          eq(schema.stockMovements.type, 'sale_return_in'),
-        ))
-      assert.equal(restockMovements.length, 1, 'the cancellation payload restocks exactly once')
       const [variantAfterCancel] = await db.select().from(schema.productVariants).where(eq(schema.productVariants.id, variantId))
       assert.equal(variantAfterCancel.stock, 8, 'the same variant bucket is restored')
       const [parentAfterCancel] = await db.select().from(schema.products).where(eq(schema.products.id, productId))

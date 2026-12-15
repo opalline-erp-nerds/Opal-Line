@@ -32,6 +32,8 @@ interface DataTableProps<TData extends RowData> {
   /** Controlled visibility (persisted per page). Overrides internal state when provided. */
   columnVisibility?: ColumnVisibilityState
   onColumnVisibilityChange?: (v: ColumnVisibilityState) => void
+  /** Keep the header visible while the body scrolls. Other tables are unchanged. */
+  stickyHeader?: boolean
   onRowClick?: (row: TData) => void
   /** Called when a row is double-clicked (falls back to onRowClick when not provided). */
   onRowDoubleClick?: (row: TData) => void
@@ -57,6 +59,7 @@ function DataTableInner<TData extends RowData>({
   initialVisibility,
   columnVisibility: controlledVisibility,
   onColumnVisibilityChange,
+  stickyHeader = false,
   onRowClick,
   onRowDoubleClick,
   onSelectionChange,
@@ -125,10 +128,10 @@ function DataTableInner<TData extends RowData>({
           </DropdownMenu>
         </div>
       )}
-      <Table>
-        <TableHeader>
+      <Table containerClassName={stickyHeader ? 'max-h-[420px]' : undefined}>
+        <TableHeader className={stickyHeader ? 'sticky top-0 z-10 [&_th]:sticky [&_th]:top-0 [&_th]:z-10 [&_th]:bg-muted' : undefined}>
           {table.getHeaderGroups().map((headerGroup) => (
-            <TableRow key={headerGroup.id} className="bg-muted/30 hover:bg-muted/30">
+            <TableRow key={headerGroup.id} className={cn('hover:bg-muted/30', stickyHeader ? 'bg-muted' : 'bg-muted/30')}>
               {onSelectionChange && (
                 <TableHead className="w-10">
                   <input

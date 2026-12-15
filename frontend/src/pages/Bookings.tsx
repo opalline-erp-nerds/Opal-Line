@@ -764,12 +764,12 @@ export default function Bookings() {
 
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
-  const { hasPermission } = useAuth()
+  const { hasPagePermission } = useAuth()
   // The API enforces these too (requirePermission on every booking route);
   // hiding what a role cannot run keeps the page honest instead of failing
   // with an "Access denied" toast after the click.
-  const canCreate = hasPermission('sales', 'create')
-  const canEdit = hasPermission('sales', 'edit')
+  const canCreate = hasPagePermission('/sales/bookings', 'create')
+  const canEdit = hasPagePermission('/sales/bookings', 'edit')
 
   const PAGE_SIZE = 20
   const load = async () => {

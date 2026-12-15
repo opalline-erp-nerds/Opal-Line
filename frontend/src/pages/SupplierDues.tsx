@@ -1,6 +1,6 @@
 import { confirmDialog, toast } from '@/components/ui/confirm'
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Building2, FileText, History, IndianRupee, Mail, RefreshCw, Wallet } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { AlertCircle, Building2, FileText, History, IndianRupee, Mail, RefreshCw, Wallet } from 'lucide-react'
 import { PageHeader } from '@/components/ui/page-header'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -10,14 +10,10 @@ import { DialogFooter } from '@/components/ui/dialog'
 import { AppDialog } from '@/components/ui/app-dialog'
 import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
+import { useAuth } from '@/auth/auth-context'
 import { dbApi } from '@/lib/api'
-import { formatCurrency, formatDate, formatDateTime } from '@/lib/format'
+import { ageInDays, formatCurrency, formatDate, formatDateTime } from '@/lib/format'
 import type { SupplierDue, SupplierDuesDetail, SupplierDuesResponse } from '@/types'
-
-function ageDays(dateStr: string | null): number {
-  if (!dateStr) return 0
-  return Math.max(0, Math.floor((Date.now() - new Date(dateStr).getTime()) / 86_400_000))
-}
 
 /** Worst bucket the supplier sits in — drives the badge. */
 function ageBucket(due: SupplierDue): { label: string; variant: 'success' | 'warning' | 'danger' } {
@@ -28,8 +24,11 @@ function ageBucket(due: SupplierDue): { label: string; variant: 'success' | 'war
 }
 
 export default function SupplierDuesPage() {
+  const { hasPagePermission } = useAuth()
+  const canEdit = hasPagePermission('/reports/supplier-dues', 'edit')
   const [data, setData] = useState<SupplierDuesResponse | null>(null)
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
   const [query, setQuery] = useState('')
   const [sending, setSending] = useState(false)
 
@@ -42,18 +41,25 @@ export default function SupplierDuesPage() {
   const [payMethod, setPayMethod] = useState('bank-transfer')
   const [payNote, setPayNote] = useState('')
   const [paySaving, setPaySaving] = useState(false)
+  const [detailError, setDetailError] = useState('')
+  const paymentInFlight = useRef(false)
 
   // Read-only supplier detail
   const [viewFor, setViewFor] = useState<SupplierDue | null>(null)
   const [viewDetail, setViewDetail] = useState<SupplierDuesDetail | null>(null)
   const [viewLoading, setViewLoading] = useState(false)
+  const [viewError, setViewError] = useState('')
 
-  const load = useCallback(() => {
+  const load = useCallback(async () => {
     setLoading(true)
-    dbApi.getSupplierDues()
-      .then(setData)
-      .catch(() => undefined)
-      .finally(() => setLoading(false))
+    setLoadError('')
+    try {
+      setData(await dbApi.getSupplierDues())
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Could not load supplier dues')
+    } finally {
+      setLoading(false)
+    }
   }, [])
 
   useEffect(() => {
@@ -71,15 +77,18 @@ export default function SupplierDuesPage() {
     if (!detail) return 0
     return detail.invoices
       .filter((i) => selected.includes(i.id))
-      .reduce((a, i) => a + i.balance, 0)
+      .reduce((total, i) => total + (Number.isFinite(i.balance) ? i.balance : 0), 0)
   }, [detail, selected])
 
   const loadDetail = useCallback(async (supplier: string) => {
     setDetailLoading(true)
+    setDetailError('')
     try {
       return await dbApi.getSupplierDuesDetail(supplier)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Could not load supplier invoices')
+      const message = err instanceof Error ? err.message : 'Could not load supplier invoices'
+      setDetailError(message)
+      toast.error(message)
       return null
     } finally {
       setDetailLoading(false)
@@ -92,6 +101,7 @@ export default function SupplierDuesPage() {
     setPayMethod('bank-transfer')
     setPayNote('')
     setSelected([])
+    setDetailError('')
     const res = await loadDetail(due.supplier)
     setDetail(res)
     // Default to settling the oldest invoices, oldest first.
@@ -103,7 +113,7 @@ export default function SupplierDuesPage() {
   }
 
   const submitPayment = async () => {
-    if (!payFor) return
+    if (!payFor || paymentInFlight.current) return
     const amount = Number(payAmount)
     if (!Number.isFinite(amount) || amount <= 0) {
       toast.error('Enter a valid amount')
@@ -117,6 +127,7 @@ export default function SupplierDuesPage() {
       toast.error(`Selected invoices only owe ${formatCurrency(selectedBalance, { decimals: true })}`)
       return
     }
+    paymentInFlight.current = true
     setPaySaving(true)
     try {
       const res = await dbApi.recordSupplierPayment({
@@ -134,6 +145,7 @@ export default function SupplierDuesPage() {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Payment failed')
     } finally {
+      paymentInFlight.current = false
       setPaySaving(false)
     }
   }
@@ -141,11 +153,14 @@ export default function SupplierDuesPage() {
   const openView = async (due: SupplierDue) => {
     setViewFor(due)
     setViewDetail(null)
+    setViewError('')
     setViewLoading(true)
     try {
       setViewDetail(await dbApi.getSupplierDuesDetail(due.supplier))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Could not load supplier invoices')
+      const message = err instanceof Error ? err.message : 'Could not load supplier invoices'
+      setViewError(message)
+      toast.error(message)
     } finally {
       setViewLoading(false)
     }
@@ -185,16 +200,26 @@ export default function SupplierDuesPage() {
             <Button variant="outline" size="sm" onClick={load} disabled={loading}>
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
             </Button>
-            <Button variant="outline" size="sm" onClick={sendSummary} disabled={sending || !data || data.dues.length === 0}>
-              <Mail className="h-3.5 w-3.5" /> Send Summary
-            </Button>
+            {canEdit && (
+              <Button variant="outline" size="sm" onClick={sendSummary} disabled={sending || !data || data.dues.length === 0}>
+                <Mail className="h-3.5 w-3.5" /> Send Summary
+              </Button>
+            )}
           </>
         }
       />
 
+      {loadError ? (
+        <Card className="flex flex-wrap items-center gap-3 border-red-300 bg-red-50/60 p-3 text-sm text-red-700 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300">
+          <AlertCircle className="h-4 w-4" /> <span className="flex-1">{loadError}</span>
+          <Button variant="outline" size="sm" onClick={load} disabled={loading}>Retry</Button>
+        </Card>
+      ) : null}
       {loading && !data ? (
         <Card className="flex h-48 items-center justify-center text-sm text-muted-foreground">Loading supplier dues...</Card>
-      ) : !data || data.dues.length === 0 ? (
+      ) : !data ? (
+        <Card className="p-8 text-center text-sm text-muted-foreground">Supplier dues could not be loaded.</Card>
+      ) : !loadError && data.dues.length === 0 ? (
         <Card className="flex h-48 flex-col items-center justify-center gap-2 text-center">
           <Wallet className="h-8 w-8 text-muted-foreground" />
           <p className="text-sm font-medium text-foreground">All clear</p>
@@ -220,7 +245,7 @@ export default function SupplierDuesPage() {
               <p className="text-[11px] uppercase tracking-wide text-muted-foreground">60+ days overdue</p>
               <p className="text-xl font-bold tabular-nums text-red-600 dark:text-red-400">{formatCurrency(aging?.d60plus ?? 0)}</p>
               <p className="text-[11px] text-muted-foreground">
-                Oldest {Math.max(0, ...data.dues.map((d) => ageDays(d.oldestDate)))} days
+                Oldest {data.dues.reduce((oldest, d) => Math.max(oldest, ageInDays(d.oldestDate)), 0)} days
               </p>
             </Card>
           </div>
@@ -270,9 +295,11 @@ export default function SupplierDuesPage() {
                               <Button variant="ghost" size="sm" onClick={() => openView(d)}>
                                 <History className="h-3.5 w-3.5" /> Ledger
                               </Button>
-                              <Button variant="outline" size="sm" onClick={() => openPayDialog(d)}>
-                                <IndianRupee className="h-3.5 w-3.5" /> Pay
-                              </Button>
+                              {canEdit && (
+                                <Button variant="outline" size="sm" onClick={() => openPayDialog(d)}>
+                                  <IndianRupee className="h-3.5 w-3.5" /> Pay
+                                </Button>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -294,14 +321,13 @@ export default function SupplierDuesPage() {
       {/* Record payment — pick which invoices this settles */}
       <AppDialog
         open={payFor !== null}
-        onOpenChange={(open) => { if (!open) { setPayFor(null); setDetail(null) } }}
+        onOpenChange={(open) => { if (!open) { setPayFor(null); setDetail(null); setDetailError('') } }}
         size="xl"
-        isDirty={payFor !== null && Boolean(payAmount || payNote || selected.length)}
         title={`Pay Supplier — ${payFor?.supplier ?? ''}`}
         description={`Outstanding ${formatCurrency(payFor?.balance ?? 0)} across ${payFor?.invoiceCount ?? 0} purchase invoice(s). Tick the invoices this payment settles.`}
         footer={
           <DialogFooter>
-            <Button variant="outline" onClick={() => { setPayFor(null); setDetail(null) }}>Cancel</Button>
+            <Button variant="outline" onClick={() => { setPayFor(null); setDetail(null); setDetailError('') }}>Cancel</Button>
             <Button onClick={submitPayment} disabled={paySaving || !payAmount || selected.length === 0}>
               {paySaving ? 'Saving…' : 'Record Payment'}
             </Button>
@@ -309,6 +335,17 @@ export default function SupplierDuesPage() {
         }
       >
           <div className="space-y-4">
+            {detailError ? (
+              <div className="flex items-center gap-2 rounded-md border border-red-300 bg-red-50/60 p-3 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300">
+                <AlertCircle className="h-3.5 w-3.5" /> {detailError}
+                <Button variant="outline" size="sm" className="ml-auto" onClick={async () => {
+                  if (!payFor) return
+                  const res = await loadDetail(payFor.supplier)
+                  setDetail(res)
+                  if (res) setSelected(res.invoices.map((invoice) => invoice.id))
+                }} disabled={detailLoading}>Retry</Button>
+              </div>
+            ) : null}
             <div className="max-h-56 overflow-y-auto rounded-md border border-border/60">
               <table className="w-full text-sm">
                 <thead>
@@ -335,7 +372,7 @@ export default function SupplierDuesPage() {
                       </td>
                       <td className="px-3 py-2 font-mono text-xs">{inv.number}</td>
                       <td className="px-3 py-2 text-muted-foreground">{formatDate(inv.date)}</td>
-                      <td className="px-3 py-2 tabular-nums text-muted-foreground">{inv.ageDays}d</td>
+                      <td className="px-3 py-2 tabular-nums text-muted-foreground">{ageInDays(inv.date)}d</td>
                       <td className="px-3 py-2 text-right tabular-nums text-muted-foreground">{formatCurrency(inv.paidAmount)}</td>
                       <td className="px-3 py-2 text-right font-medium tabular-nums">{formatCurrency(inv.balance)}</td>
                     </tr>
@@ -400,19 +437,25 @@ export default function SupplierDuesPage() {
       {/* Supplier ledger: open invoices + payment history */}
       <AppDialog
         open={viewFor !== null}
-        onOpenChange={(open) => { if (!open) { setViewFor(null); setViewDetail(null) } }}
+        onOpenChange={(open) => { if (!open) { setViewFor(null); setViewDetail(null); setViewError('') } }}
         size="xl"
         title={`Supplier Ledger — ${viewFor?.supplier ?? ''}`}
         description={viewDetail
           ? `Outstanding ${formatCurrency(viewDetail.outstanding)} · ${viewDetail.payments.length} payment(s) recorded`
-          : 'Loading payment history…'}
+          : viewError ? 'Supplier ledger could not be loaded.' : 'Loading payment history…'}
         footer={
           <DialogFooter>
-            <Button variant="outline" onClick={() => { setViewFor(null); setViewDetail(null) }}>Close</Button>
+            <Button variant="outline" onClick={() => { setViewFor(null); setViewDetail(null); setViewError('') }}>Close</Button>
           </DialogFooter>
         }
       >
           <div className="space-y-4">
+            {viewError ? (
+              <div className="flex items-center gap-2 rounded-md border border-red-300 bg-red-50/60 p-3 text-xs text-red-700 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300">
+                <AlertCircle className="h-3.5 w-3.5" /> {viewError}
+                <Button variant="outline" size="sm" className="ml-auto" onClick={() => { if (viewFor) void openView(viewFor) }} disabled={viewLoading}>Retry</Button>
+              </div>
+            ) : null}
             <div>
               <p className="mb-2 flex items-center gap-1.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
                 <FileText className="h-3.5 w-3.5" /> Open invoices

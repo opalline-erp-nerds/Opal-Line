@@ -584,29 +584,20 @@ export default function PurchaseOrdersPage() {
   return (
     <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
       <PageHeader
-        title="Purchase Orders"
-        subtitle="Orders raised with silver suppliers for raw material and finished pieces."
-        actions={
-          <>
-            <Button variant="outline" size="sm" onClick={() => exportTable('purchase-orders.csv', columns, filtered)}>
-              <Download className="h-3.5 w-3.5" /> Export
-            </Button>
-            <Button size="sm" onClick={() => openDialog()}>
-              <Plus className="h-4 w-4" /> New Purchase Order
-            </Button>
-          </>
-        }
+        title="Purchase"
+        subtitle="Supplier bills, orders, returns and reports for silver stock."
+        icon={<ShoppingCart className="h-6 w-6" />}
       />
 
-      <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <MiniCard icon={ShoppingCart} label="Total POs" value={String(orders.length)} sub="All purchase orders" tint="bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300" />
-        <MiniCard icon={ShoppingCart} label="Open" value={String(orders.filter((o) => o.status === 'open').length)} sub="Awaiting receipt" tint="bg-warning-50 text-warning-700" />
-        <MiniCard icon={Weight} label="Total Weight" value={formatWeight(totalWeight)} sub="Gross across POs" tint="bg-info-50 text-info-700" />
-        <MiniCard icon={Building2} label="Open Value" value={formatCurrency(totalValue)} sub="Committed to suppliers" tint="bg-success-50 text-success-700" />
-      </div>
-
       <Card>
-        <CardContent className="space-y-4 p-4">
+        <CardContent className="space-y-4 p-4 sm:p-5">
+          <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <MiniCard icon={ShoppingCart} label="Total POs" value={String(orders.length)} sub="All purchase orders" tint="bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300" />
+            <MiniCard icon={ShoppingCart} label="Open" value={String(orders.filter((o) => o.status === 'open').length)} sub="Awaiting receipt" tint="bg-warning-50 text-warning-700" />
+            <MiniCard icon={Weight} label="Total Weight" value={formatWeight(totalWeight)} sub="Gross across POs" tint="bg-info-50 text-info-700" />
+            <MiniCard icon={Building2} label="Open Value" value={formatCurrency(totalValue)} sub="Committed to suppliers" tint="bg-success-50 text-success-700" />
+          </div>
+
           <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
             <div className="relative min-w-[240px] flex-1">
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
@@ -630,8 +621,16 @@ export default function PurchaseOrdersPage() {
               onValueChange={setStatusFilter}
               className="w-[140px]"
             />
-            <div className="ml-auto text-xs text-muted-foreground">
-              <span className="font-semibold text-foreground">{filtered.length}</span> of {orders.length} POs
+            <div className="ml-auto flex flex-wrap items-center gap-2">
+              <span className="text-xs text-muted-foreground">
+                <span className="font-semibold text-foreground">{filtered.length}</span> of {orders.length} POs
+              </span>
+              <Button variant="outline" size="sm" onClick={() => exportTable('purchase-orders.csv', columns, filtered)}>
+                <Download className="h-3.5 w-3.5" /> Export
+              </Button>
+              <Button size="sm" onClick={() => openDialog()}>
+                <Plus className="h-4 w-4" /> New Purchase Order
+              </Button>
             </div>
           </div>
 

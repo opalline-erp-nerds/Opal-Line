@@ -61,6 +61,8 @@ export interface AppDialogProps {
   children?: ReactNode
   /** Extra node in the title row (icon, status chip…). */
   titleAdornment?: ReactNode
+  /** Buttons rendered on the right of the header (bulk actions, links…). */
+  headerActions?: ReactNode
   /** Hide the built-in × (e.g. when a destructive close needs confirming). */
   hideClose?: boolean
   /**
@@ -108,6 +110,7 @@ export function AppDialog({
   footer,
   children,
   titleAdornment,
+  headerActions,
   hideClose,
   isDirty,
   className,
@@ -146,11 +149,18 @@ export function AppDialog({
         )}
       >
         <DialogHeader className="shrink-0 border-b border-border/60 px-4 pb-3 pt-4 text-left sm:px-6 sm:pt-6">
-          <DialogTitle className="flex items-center gap-2 pr-8">
-            {titleAdornment}
-            {title}
-          </DialogTitle>
-          {description ? <DialogDescription>{description}</DialogDescription> : null}
+          <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+            <div className="min-w-0 flex-1">
+              <DialogTitle className="flex items-center gap-2 pr-8">
+                {titleAdornment}
+                {title}
+              </DialogTitle>
+              {description ? <DialogDescription>{description}</DialogDescription> : null}
+            </div>
+            {headerActions ? (
+              <div className="flex shrink-0 flex-wrap items-center gap-2 pr-6">{headerActions}</div>
+            ) : null}
+          </div>
         </DialogHeader>
 
         <div className={cn('min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6', bodyClassName)}>{children}</div>

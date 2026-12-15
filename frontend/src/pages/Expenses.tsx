@@ -1,7 +1,7 @@
 import { confirmDialog, toast } from '@/components/ui/confirm'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ColumnDef } from '@/lib/table'
-import { CheckCircle2, Loader2, Pencil, Plus, Receipt, Search, Trash2, User, Wallet, XCircle } from 'lucide-react'
+import { AlertCircle, CheckCircle2, Loader2, Pencil, Plus, Receipt, Search, Trash2, User, Wallet, XCircle } from 'lucide-react'
 import { PageHeader } from '@/components/ui/page-header'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -13,22 +13,15 @@ import { DataTable } from '@/components/ui/data-table'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { DialogFooter } from '@/components/ui/dialog'
 import { AppDialog } from '@/components/ui/app-dialog'
+import { useAuth } from '@/auth/auth-context'
 import { dbApi } from '@/lib/api'
 import type { Expense } from '@/types'
-import { formatCurrency, formatDateTime, todayIST } from '@/lib/format'
+import { formatCurrency, formatDateTime, monthKeyIST, monthLabel, nowLocal, todayIST } from '@/lib/format'
 
-const thisMonthKey = todayIST().slice(0, 7)
-const thisMonthLabel = new Date(`${thisMonthKey}-01T00:00:00`).toLocaleDateString('en-IN', { month: 'long', year: 'numeric' })
-
-/** A stored timestamp's IST calendar month, so a UTC date near midnight does
- * not move an expense into the wrong monthly card. */
-function istMonthKey(value: string): string {
-  const time = new Date(value).getTime()
-  if (!Number.isFinite(time)) return ''
-  return new Date(time + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 7)
+const amountOf = (expense: Expense) => {
+  const amount = Number(expense.amount)
+  return Number.isFinite(amount) ? amount : 0
 }
-
-const amountOf = (expense: Expense) => Number(expense.amount) || 0
 
 const statusBadge: Record<Expense['status'], { label: string; variant: 'success' | 'warning' | 'muted' }> = {
   approved: { label: 'Approved', variant: 'success' },
@@ -39,8 +32,13 @@ const statusBadge: Record<Expense['status'], { label: string; variant: 'success'
 const EXPENSE_CATEGORIES = ['Marketing', 'Packaging', 'Shipping', 'Software', 'Labour', 'Rent', 'Utilities', 'Office', 'Other']
 
 export default function ExpensesPage() {
+  const { hasPagePermission } = useAuth()
+  const canCreate = hasPagePermission('/accounts/expenses', 'create')
+  const canEdit = hasPagePermission('/accounts/expenses', 'edit')
+  const canDelete = hasPagePermission('/accounts/expenses', 'delete')
   const [expenses, setExpenses] = useState<Expense[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('')
@@ -50,19 +48,20 @@ export default function ExpensesPage() {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [form, setForm] = useState({ category: '', description: '', amount: '', paymentMethod: '' })
-  // Snapshot of the form as it opened, for the unsaved-changes close guard.
   const [baseline, setBaseline] = useState('')
+  const formInFlight = useRef(false)
+  const actionInFlight = useRef(false)
 
-  const load = useCallback(() => {
+  const load = useCallback(async () => {
     setLoading(true)
-    setError('')
-    dbApi.getExpenses().then((d) => {
-      setExpenses(d)
+    setLoadError('')
+    try {
+      setExpenses(await dbApi.getExpenses())
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Could not load expenses')
+    } finally {
       setLoading(false)
-    }).catch((e) => {
-      setLoading(false)
-      setError(e instanceof Error ? e.message : 'Could not load expenses')
-    })
+    }
   }, [])
 
   useEffect(() => {
@@ -94,11 +93,13 @@ export default function ExpensesPage() {
   }, [])
 
   const submit = async () => {
+    if (formInFlight.current) return
     const amount = parseFloat(form.amount)
-    if (!form.category || !form.description.trim() || isNaN(amount) || amount <= 0) {
+    if (!form.category || !form.description.trim() || !Number.isFinite(amount) || amount <= 0) {
       setError('Fill in category, description and a valid amount')
       return
     }
+    formInFlight.current = true
     setSaving(true)
     setError('')
     try {
@@ -115,7 +116,7 @@ export default function ExpensesPage() {
           description: form.description.trim(),
           amount,
           paymentMethod: form.paymentMethod,
-          date: new Date().toISOString(),
+          date: nowLocal(),
           status: 'pending',
         })
       }
@@ -125,17 +126,22 @@ export default function ExpensesPage() {
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to add expense')
     } finally {
+      formInFlight.current = false
       setSaving(false)
     }
   }
 
   const decide = useCallback(async (expense: Expense, status: 'approved' | 'rejected') => {
+    if (actionInFlight.current) return
+    actionInFlight.current = true
     try {
       await dbApi.update('expenses', expense.id, { status })
       toast.success(`Expense ${status}`)
       load()
     } catch (e) {
       toast.error(e instanceof Error ? e.message : `Failed to ${status === 'approved' ? 'approve' : 'reject'} expense`)
+    } finally {
+      actionInFlight.current = false
     }
   }, [load])
 
@@ -143,7 +149,9 @@ export default function ExpensesPage() {
   const reject = useCallback((expense: Expense) => decide(expense, 'rejected'), [decide])
 
   const remove = useCallback(async (expense: Expense) => {
+    if (actionInFlight.current) return
     if (!(await confirmDialog({ title: `Delete this expense (${expense.category}, ${formatCurrency(expense.amount)})?`, danger: true, confirmLabel: 'Delete' }))) return
+    actionInFlight.current = true
     try {
       await dbApi.remove('expenses', expense.id)
       load()
@@ -159,6 +167,8 @@ export default function ExpensesPage() {
       })
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Failed to delete expense')
+    } finally {
+      actionInFlight.current = false
     }
   }, [load])
 
@@ -185,7 +195,9 @@ export default function ExpensesPage() {
   const totalAmount = expenses.reduce((a, e) => a + amountOf(e), 0)
   const approvedAmount = expenses.filter((e) => e.status === 'approved').reduce((a, e) => a + amountOf(e), 0)
   const pendingAmount = expenses.filter((e) => e.status === 'pending').reduce((a, e) => a + amountOf(e), 0)
-  const thisMonthAmount = expenses.filter((e) => istMonthKey(e.date) === thisMonthKey).reduce((a, e) => a + amountOf(e), 0)
+  const thisMonthKey = monthKeyIST(todayIST())
+  const thisMonthLabel = monthLabel(thisMonthKey)
+  const thisMonthAmount = expenses.filter((e) => monthKeyIST(e.date) === thisMonthKey).reduce((a, e) => a + amountOf(e), 0)
 
   const columns = useMemo<ColumnDef<Expense>[]>(
     () => [
@@ -245,49 +257,57 @@ export default function ExpensesPage() {
         meta: { align: 'right' as const, headerClassName: 'w-10' },
         cell: ({ row }) => (
           <div className="flex items-center justify-end gap-0.5">
-            <TooltipProvider delayDuration={200}>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button variant="ghost" size="icon-sm" onClick={() => startEdit(row.original)}>
-                    <Pencil className="h-3.5 w-3.5" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>Edit expense</TooltipContent>
-              </Tooltip>
-              {row.original.status !== 'approved' && (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button variant="ghost" size="icon-sm" onClick={() => approve(row.original)}>
-                      <CheckCircle2 className="h-3.5 w-3.5 text-success-600" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>Approve expense</TooltipContent>
-                </Tooltip>
-              )}
-              {row.original.status !== 'rejected' && (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button variant="ghost" size="icon-sm" onClick={() => reject(row.original)}>
-                      <XCircle className="h-3.5 w-3.5 text-warning-600" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent>Reject expense</TooltipContent>
-                </Tooltip>
-              )}
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button variant="ghost" size="icon-sm" onClick={() => remove(row.original)}>
-                    <Trash2 className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent>Delete expense</TooltipContent>
-              </Tooltip>
-            </TooltipProvider>
+            {(canEdit || canDelete) && (
+              <TooltipProvider delayDuration={200}>
+                {canEdit && (
+                  <>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <Button variant="ghost" size="icon-sm" onClick={() => startEdit(row.original)}>
+                          <Pencil className="h-3.5 w-3.5" />
+                        </Button>
+                      </TooltipTrigger>
+                      <TooltipContent>Edit expense</TooltipContent>
+                    </Tooltip>
+                    {row.original.status !== 'approved' && (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button variant="ghost" size="icon-sm" onClick={() => approve(row.original)}>
+                            <CheckCircle2 className="h-3.5 w-3.5 text-success-600" />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent>Approve expense</TooltipContent>
+                      </Tooltip>
+                    )}
+                    {row.original.status !== 'rejected' && (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button variant="ghost" size="icon-sm" onClick={() => reject(row.original)}>
+                            <XCircle className="h-3.5 w-3.5 text-warning-600" />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent>Reject expense</TooltipContent>
+                      </Tooltip>
+                    )}
+                  </>
+                )}
+                {canDelete && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button variant="ghost" size="icon-sm" onClick={() => remove(row.original)}>
+                        <Trash2 className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>Delete expense</TooltipContent>
+                  </Tooltip>
+                )}
+              </TooltipProvider>
+            )}
           </div>
         ),
       },
     ],
-    [approve, reject, remove, startEdit],
+    [approve, reject, remove, startEdit, canEdit, canDelete],
   )
 
   return (
@@ -297,12 +317,19 @@ export default function ExpensesPage() {
         subtitle="Operating expenses across marketing, packaging, shipping, labour and more."
         icon={<Receipt className="h-5 w-5 sm:h-6 sm:w-6" aria-hidden="true" />}
         iconTileClassName="bg-primary text-primary-foreground ring-primary dark:bg-primary dark:text-primary-foreground dark:ring-primary"
-        actions={
+        actions={canCreate ? (
           <Button size="sm" onClick={openDialog}>
             <Plus className="h-4 w-4" /> Add Expense
           </Button>
-        }
+        ) : null}
       />
+
+      {loadError ? (
+        <Card className="flex flex-wrap items-center gap-3 border-red-300 bg-red-50/60 p-3 text-sm text-red-700 dark:border-red-500/40 dark:bg-red-500/10 dark:text-red-300">
+          <AlertCircle className="h-4 w-4" /> <span className="flex-1">{loadError}</span>
+          <Button variant="outline" size="sm" onClick={load} disabled={loading}>Retry</Button>
+        </Card>
+      ) : null}
 
       <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <MiniCard icon={Receipt} label="Total Expenses" value={formatCurrency(totalAmount)} sub="All time" tint="bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300" />
@@ -357,13 +384,11 @@ export default function ExpensesPage() {
             </div>
           </div>
 
-          {error && !dialogOpen ? <p className="text-sm text-red-600 dark:text-red-400">{error}</p> : null}
-
           <DataTable
             columns={columns}
             data={filtered}
             loading={loading}
-            emptyMessage="No expenses found"
+            emptyMessage={loadError ? 'Expenses could not be loaded' : 'No expenses found'}
           />
         </CardContent>
       </Card>

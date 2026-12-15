@@ -3,6 +3,7 @@ import { db } from './db/client'
 import * as s from './db/schema'
 import { logger } from './logger'
 import { createScheduler } from './lib/scheduler'
+import { isInvoiceActiveForAccounting } from './accounting/postings'
 
 /**
  * Post-commit side effects for a raised sales invoice — and their DURABLE
@@ -38,7 +39,7 @@ import { createScheduler } from './lib/scheduler'
  * `OPAL_DISABLE_SHOPIFY_PUSH`).
  */
 
-export type SideEffectName = 'journal' | 'loyalty' | 'einvoice' | 'advance-journal'
+export type SideEffectName = 'journal' | 'cogs-journal' | 'loyalty' | 'einvoice' | 'advance-journal'
 export type SideEffectOutcome = 'done' | 'failed' | 'skipped'
 
 /** How far back the recovery sweep looks for invoices to repair. */
@@ -98,13 +99,13 @@ export async function ensureInvoiceSideEffects(
   const [inv] = await db.select().from(s.salesInvoices).where(eq(s.salesInvoices.id, invoiceId)).limit(1)
   if (!inv) return { ran, failed }
 
-  const status = String(inv.status ?? '').toLowerCase()
-  const active = status !== 'cancelled' && status !== 'refunded' && status !== 'draft'
+  const active = isInvoiceActiveForAccounting(inv)
+  const invoiceValue = Number(inv.grandTotal ?? 0) + Number(inv.tdsAmount ?? 0)
   const actor = opts.actor ?? null
 
   // 1. Sales-invoice journal (only active, non-trivial invoices have one —
   //    the posting function itself removes a journal for voided/zero rows).
-  if (active && Number(inv.grandTotal ?? 0) > 0 && !(await hasJournal('invoice', invoiceId))) {
+  if (active && invoiceValue > 0 && !(await hasJournal('invoice', invoiceId))) {
     ran.push('journal')
     const out = await attempt('journal', async () => {
       const { postSalesInvoiceJournal } = await import('./accounting/postings')
@@ -113,8 +114,24 @@ export async function ensureInvoiceSideEffects(
     if (out === 'failed') failed.push('journal')
   }
 
+  if (active && !(await hasJournal('invoice-cogs', invoiceId))) {
+    const [item] = await db
+      .select({ id: s.salesInvoiceItems.id })
+      .from(s.salesInvoiceItems)
+      .where(eq(s.salesInvoiceItems.invoiceId, invoiceId))
+      .limit(1)
+    if (item) {
+      ran.push('cogs-journal')
+      const out = await attempt('cogs-journal', async () => {
+      const { postSalesCogsJournal } = await import('./accounting/postings')
+      await postSalesCogsJournal(invoiceId, actor)
+    })
+    if (out === 'failed') failed.push('cogs-journal')
+    }
+  }
+
   // 2. Loyalty award (idempotent per invoice via its external_ref).
-  if (active && Number(inv.grandTotal ?? 0) > 0) {
+  if (active && invoiceValue > 0) {
     const [earned] = await db
       .select({ id: s.loyaltyTransactions.id })
       .from(s.loyaltyTransactions)
@@ -218,10 +235,26 @@ export async function runSideEffectRecovery(): Promise<{ scanned: number; repair
     if (result.failed.length > 0) failed += 1
     else if (result.ran.length > 0) repaired += 1
   }
-  if (repaired > 0 || failed > 0) {
-    logger.info({ scanned: rows.length, repaired, failed }, 'invoice side-effect recovery run')
+  let journalScanned = 0
+  let journalChanged = 0
+  let journalFailed = 0
+  try {
+    const { reconcileAccountingJournals } = await import('./accounting/recovery')
+    const accounting = await reconcileAccountingJournals()
+    journalScanned = accounting.scanned
+    journalChanged = accounting.changed
+    journalFailed = accounting.failed
+  } catch (err) {
+    logger.error({ err }, 'journal recovery sweep failed')
+    journalFailed += 1
   }
-  return { scanned: rows.length, repaired, failed }
+  if (repaired > 0 || failed > 0 || journalChanged > 0 || journalFailed > 0) {
+    logger.info(
+      { scanned: rows.length, repaired, failed, journalScanned, journalChanged, journalFailed },
+      'accounting recovery run',
+    )
+  }
+  return { scanned: rows.length + journalScanned, repaired: repaired + journalChanged, failed: failed + journalFailed }
 }
 
 const scheduler = createScheduler({
