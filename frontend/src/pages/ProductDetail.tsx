@@ -146,7 +146,7 @@ export default function ProductDetailPage() {
   return (
     <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
       <div className="flex items-center gap-2 text-xs text-muted-foreground">
-        <Link to="/inventory/products" className="hover:text-primary-700">Products</Link>
+        <Link to="/products" className="hover:text-primary-700">Products</Link>
         <ChevronRight className="h-3 w-3" />
         <span className="font-medium text-foreground">{product.name}</span>
       </div>

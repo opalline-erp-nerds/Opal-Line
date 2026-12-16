@@ -80,6 +80,7 @@ const demandBadge: Record<StockRunningProduct['demandLevel'], { label: string; v
 export default function StockRunningPage() {
   const [data, setData] = useState<StockRunningResponse | null>(null)
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
   const [query, setQuery] = useState('')
   const [demandFilter, setDemandFilter] = useState<DemandFilter>('all')
   // The product table is the cross-location rollup, which cannot answer
@@ -90,11 +91,12 @@ export default function StockRunningPage() {
   useEffect(() => {
     const fetch = async () => {
       setLoading(true)
+      setError('')
       try {
         const d = await dbApi.getStockRunning()
         setData(d)
       } catch (e) {
-        console.error('Failed to fetch stock running data:', e)
+        setError(e instanceof Error ? e.message : 'Could not load stock running data')
       } finally {
         setLoading(false)
       }
@@ -247,6 +249,12 @@ export default function StockRunningPage() {
           </>
         }
       />
+
+      {error ? (
+        <p role="alert" className="rounded-lg border border-red-200 bg-red-50/60 px-4 py-3 text-sm text-red-700 dark:border-red-500/30">
+          {error}
+        </p>
+      ) : null}
 
       <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-3 lg:grid-cols-5">
         <Card>

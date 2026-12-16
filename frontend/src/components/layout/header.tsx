@@ -281,8 +281,8 @@ export function Header({ onToggleSidebar, onOpenSearch }: HeaderProps) {
                 <FileText className="h-3.5 w-3.5" /> Booking
               </DropdownMenuItem>
             )}
-            {hasPagePermission('/inventory/products', 'create') && (
-              <DropdownMenuItem onClick={() => navigate('/inventory/products?new=1')}>
+            {hasPagePermission('/products/new', 'create') && (
+              <DropdownMenuItem onClick={() => navigate('/products/new')}>
                 <Gem className="h-3.5 w-3.5" /> Product
               </DropdownMenuItem>
             )}

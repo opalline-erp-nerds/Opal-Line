@@ -37,6 +37,13 @@ function SectionPillsRow({ className }: SectionPillsProps) {
   )
   if (items.length === 0) return null
 
+  // One pill is active: the LONGEST item path that owns the URL. Prefix
+  // matching alone lit up both "Product list" (/products) and "Add product"
+  // (/products/new) on the add page.
+  const activePath = items
+    .filter((item) => isNavItemActive(pathname, item.path))
+    .reduce<string | null>((best, item) => (!best || item.path.length > best.length ? item.path : best), null)
+
   return (
     <nav
       aria-label={`${section.label} pages`}
@@ -48,7 +55,7 @@ function SectionPillsRow({ className }: SectionPillsProps) {
       )}
     >
       {items.map((item) => {
-        const active = isNavItemActive(pathname, item.path)
+        const active = item.path === activePath
         const Icon = item.icon
         return (
           <Link
