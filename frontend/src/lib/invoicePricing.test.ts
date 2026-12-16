@@ -92,29 +92,40 @@ test('totals put 3% GST back on a Piece Rate subtotal exactly once', () => {
 })
 
 // ── Variant "Add to price (₹)" ────────────────────────────────────────────────
-// The add-on is GST-INCLUSIVE. It reduces the taxable line amount by
-// addOn × qty ÷ 1.03; the header's 3% GST puts exactly the add-on back.
+// The add-on is EX-GST. It enters the taxable line amount as addOn × qty and
+// the header's GST is charged on top of the sum.
 
-test('a weight-based add-on is backed out of GST and returned by the total', () => {
+test('a weight-based add-on enters the taxable subtotal and gets GST on top', () => {
   const t = invoiceTotalsPreview(
     [{ weight: 10, silverRatePerGram: 92.5, makingChargePerGram: 150, qty: 1, priceAdjustment: 200 }],
     3,
     0,
   )
-  assert.equal(t.subtotal, 2619.17) // 2425 + 200 ÷ 1.03
-  assert.equal(t.gstAmount, 78.58)
-  assert.equal(t.grandTotal, 2697.75) // base + ₹200, once
+  assert.equal(t.subtotal, 2625) // 2425 + 200
+  assert.equal(t.gstAmount, 78.75)
+  assert.equal(t.grandTotal, 2703.75)
 })
 
-test('a piece-rate add-on folds into the fixed price before backing out GST', () => {
+test('a piece-rate add-on is added on top of the backed-out fixed price', () => {
   const t = invoiceTotalsPreview(
     [{ weight: 0, silverRatePerGram: 0, makingChargePerGram: 0, pieceRate: 2000, qty: 1, priceAdjustment: 200 }],
     3,
     0,
   )
-  assert.equal(t.subtotal, 2135.92) // 2200 ÷ 1.03
-  assert.equal(t.gstAmount, 64.08)
-  assert.equal(t.grandTotal, 2200)
+  assert.equal(t.subtotal, 2141.75) // 2000 ÷ 1.03 + 200
+  assert.equal(t.gstAmount, 64.25)
+  assert.equal(t.grandTotal, 2206)
+})
+
+test('the verification example: 5g × ₹306 + 5g × ₹20 + ₹200 add-on @ 3%', () => {
+  const t = invoiceTotalsPreview(
+    [{ weight: 5, silverRatePerGram: 306, makingChargePerGram: 20, qty: 1, priceAdjustment: 200 }],
+    3,
+    0,
+  )
+  assert.equal(t.subtotal, 1830)
+  assert.equal(t.gstAmount, 54.9)
+  assert.equal(t.grandTotal, 1884.9)
 })
 
 test('a zero add-on never zeroes a line', () => {

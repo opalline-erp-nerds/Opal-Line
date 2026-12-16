@@ -81,7 +81,7 @@ async function createVariantToy(apiClient: ApiClient, stamp: number): Promise<To
   const variants = await apiClient.put(`/api/v1/db/products/${product.id}/variants`, {
     options: [{ name: 'color', values: ['red', 'white'] }],
     variants: [
-      { title: 'red', optionValues: ['red'], sku: `${sku}-RED`, sellingPrice: 2200, priceAdjustment: 200, stock: 4 },
+      { title: 'red', optionValues: ['red'], sku: `${sku}-RED`, sellingPrice: 2206, priceAdjustment: 200, stock: 4 },
       { title: 'white', optionValues: ['white'], sku: `${sku}-WHI`, sellingPrice: 2000, priceAdjustment: 0, stock: 2 },
     ],
   })
@@ -144,20 +144,20 @@ test.describe('sellable variants on invoices and manual orders', () => {
 
       // ── 2. Pricing mode: Piece Rate, so no weight/rate maths. ─────────────
       await expect(dialog.getByText('₹2000 / pc')).toBeVisible()
-      await expect(dialog.getByText('+₹200 add-on')).toBeVisible()
+      await expect(dialog.getByText('+₹200 ex-GST add-on')).toBeVisible()
       await expect(dialog.getByLabel('Net weight per piece for line 1 (g)')).toBeDisabled()
       await expect(dialog.getByLabel('Making charge for line 1 (₹/g)')).toBeDisabled()
-      // The add-on is GST-inclusive: taxable = (₹2,000 + ₹200) ÷ 1.03 =
-      // ₹2,135.92, and the header's 3% puts the ₹200 back exactly once, so
-      // the customer pays ₹2,200 (not ₹2,406). formatCurrency drops decimals
-      // for whole amounts, hence "₹2,200" and not "₹2,200.00".
-      await expect(dialog.locator('td[title*="fixed piece rate"]')).toHaveText('₹2,135.92')
+      // The add-on is EX-GST: taxable = ₹2,000 ÷ 1.03 + ₹200 = ₹2,141.75,
+      // and the header's 3% GST is charged on top, so the customer pays
+      // ₹2,206. formatCurrency drops decimals for whole amounts, hence
+      // "₹2,206" and not "₹2,206.00".
+      await expect(dialog.locator('td[title*="fixed piece rate"]')).toHaveText('₹2,141.75')
       await expect(dialog.locator('td[title*="fixed piece rate"]')).toHaveAttribute(
         'title',
-        '1 × (₹2000 + ₹200 add-on) ÷ 1.03 (fixed piece rate)',
+        '1 × (₹2000 ÷ 1.03 + ₹200 add-on) (fixed piece rate)',
       )
-      await expect(dialog.getByText('₹64.08'), '3% of the ₹2,135.92 taxable amount').toBeVisible()
-      await expect(dialog.getByText('₹2,200')).toBeVisible()
+      await expect(dialog.getByText('₹64.25'), '3% of the ₹2,141.75 taxable amount').toBeVisible()
+      await expect(dialog.getByText('₹2,206')).toBeVisible()
 
       // ── 3. Save. ──────────────────────────────────────────────────────────
       await dialog.getByRole('button', { name: /Create invoice/ }).click()
@@ -175,15 +175,15 @@ test.describe('sellable variants on invoices and manual orders', () => {
       }
       const saved = list.data.find((r) => r.customer === customer)
       expect(saved, 'the invoice must exist in the API').toBeTruthy()
-      expect(Number(saved!.gstAmount)).toBe(64.08, '3% of the ₹2,135.92 taxable amount')
-      expect(saved!.grandTotal).toBe(2200, '(₹2,000 + ₹200 add-on) once, with 3% GST')
+      expect(Number(saved!.gstAmount)).toBe(64.25, '3% of the ₹2,141.75 taxable amount')
+      expect(saved!.grandTotal).toBe(2206, '₹2,000 ÷ 1.03 + ₹200 ex-GST add-on, with 3% GST')
       const line = saved!.items?.[0] as {
         sku?: string; variantId?: string; amount?: number; priceAdjustment?: number; product?: string
       }
       expect(line.sku).toBe(toy.redSku, 'the line carries the VARIANT sku')
       expect(line.variantId, 'sales_invoice_items.variant_id must be persisted').toBeTruthy()
       expect(Number(line.priceAdjustment)).toBe(200, 'the durable add-on is snapshotted on the line')
-      expect(Number(line.amount)).toBe(2135.92, '(₹2,000 + ₹200) ÷ 1.03, not weight × (rate + making)')
+      expect(Number(line.amount)).toBe(2141.75, '₹2,000 ÷ 1.03 + ₹200 ex-GST, not weight × (rate + making)')
       expect(String(line.product)).toContain('red', 'the variant name reaches the stored line')
 
       // ── 5. Stock moved from the VARIANT, not the parent total. ────────────
@@ -251,9 +251,9 @@ test.describe('sellable variants on invoices and manual orders', () => {
       // ── 1. The Product dropdown resolves the variant code. ────────────────
       await pickOption(dialog, page, 'Select product', toy.redSku)
       // Inventory lines store the PER-UNIT GST-INCLUSIVE price: the fixed
-      // ₹2,000 plus the variant's ₹200 add-on. The add-on is never added again
-      // when the order's value is derived.
-      await expect(dialog.getByLabel('Unit price for line 1 (₹)')).toHaveValue('2200', 'fixed ₹2,000 + ₹200 add-on, not 200 g × (rate + making)')
+      // ₹2,000 plus the variant's ex-GST ₹200 add-on with its 3% GST. The
+      // add-on is never added again when the order's value is derived.
+      await expect(dialog.getByLabel('Unit price for line 1 (₹)')).toHaveValue('2206', 'fixed ₹2,000 + ₹200 × 1.03 add-on, not 200 g × (rate + making)')
 
       // ── 2. The scanner resolves the OTHER variant by its code. ────────────
       const scan = dialog.getByPlaceholder('Scan a label QR or type a SKU, then press Enter')
@@ -296,10 +296,10 @@ test.describe('sellable variants on invoices and manual orders', () => {
       expect(saved!.lineItems?.[0]?.variantId, 'the line carries variant_id').toBeTruthy()
       expect(saved!.lineItems?.[0]?.productId, 'the line carries product_id').toBeTruthy()
       expect(Number(saved!.lineItems?.[0]?.priceAdjustment)).toBe(200, 'the red add-on is snapshotted on the line')
-      expect(Number(saved!.lineItems?.[0]?.price)).toBe(2200, 'per-unit price already includes the add-on')
+      expect(Number(saved!.lineItems?.[0]?.price)).toBe(2206, 'per-unit price already includes the add-on with GST')
       expect(saved!.lineItems?.[1]?.sku).toBe(toy.whiteSku, 'the scanned variant landed as its own line')
       expect(Number(saved!.lineItems?.[1]?.price)).toBe(2000, 'white has no add-on')
-      expect(Math.abs(Number(saved!.value) - 4200)).toBeLessThanOrEqual(0.02, '₹2,200 + ₹2,000, add-on counted once')
+      expect(Math.abs(Number(saved!.value) - 4206)).toBeLessThanOrEqual(0.02, '₹2,206 + ₹2,000, add-on counted once')
 
       // ── 6. Both variants were deducted. ───────────────────────────────────
       const stocks = await variantStocks(apiClient, toy.id)

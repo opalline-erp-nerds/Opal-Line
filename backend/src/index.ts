@@ -1019,11 +1019,12 @@ app.post('/api/v1/shopify/products/:id/pull', requirePermission('shopify', 'edit
 
     const price = Number(shop.price)
     await dbh.update(dbMod.schema.products).set({
-      // Shopify's `price` is the FINAL first-variant price — ERP base + the
-      // variant's "Add to price" delta. It must never overwrite the ERP BASE:
-      // doing so compounded the add-on on every pull (618+200 → base 818 →
-      // display 1018 → …). Piece-rate products were already protected; this
-      // protects every variant product the same way. The base is ERP-owned.
+      // Shopify's `price` is the FINAL first-variant price — ERP GST-inclusive
+      // base + the variant's ex-GST "Add to price" delta with 3% GST on top.
+      // It must never overwrite the ERP BASE: doing so compounded the add-on on
+      // every pull (618 + 200 × 1.03 → base 824 → display 1030 → …).
+      // Piece-rate products were already protected; this protects every
+      // variant product the same way. The base is ERP-owned.
       // Stock is deliberately NOT written here: only the difference to what
       // the ledger already holds is posted below, so per-location and
       // per-variant balances stay intact instead of being overwritten by one

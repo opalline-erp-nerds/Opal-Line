@@ -711,7 +711,7 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
     // soon as the category's proposal lands (see applyProposal).
     const parentSku = form.sku.trim()
     // A variant row stores the ADDITIONAL amount over the product's selling
-    // price (base 618 + add-on 200 → Shopify 818), so a freshly minted
+    // price (base 618 + add-on 200 × 1.03 → Shopify 824), so a freshly minted
     // combination starts at 0 — the base price, no add-on.
     const defaultPrice = '0'
     const next: VariantDraft[] = combos.map((combo) => {
@@ -964,9 +964,10 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
         const res = await dbApi.saveProductVariants(saved.id, {
           options: options.map((o) => ({ name: o.name.trim(), values: o.values.map((v) => v.trim()).filter(Boolean) })),
           variants: variants.map((v) => {
-            // The input is the ADD-ON, not the final price. Persist both the
-            // durable delta and the effective price so every consumer (detail,
-            // Shopify, sales) reads one unambiguous number.
+            // The input is the EX-GST ADD-ON, not the final price. Persist both
+            // the durable delta and the effective GST-inclusive price
+            // (base + addOn × 1.03) so every consumer (detail, Shopify, sales)
+            // reads one unambiguous number.
             const addOn = Math.max(0, Math.round((parseFloat(v.price) || 0) * 100) / 100)
             return {
               id: v.id,
@@ -974,7 +975,7 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
               optionValues: v.optionValues,
               sku: v.sku.trim(),
               priceAdjustment: addOn,
-              sellingPrice: Math.round((sellingPrice + addOn) * 100) / 100,
+              sellingPrice: Math.round((sellingPrice + addOn * 1.03) * 100) / 100,
               compareAtPrice: parseFloat(v.compareAtPrice) || undefined,
               stock: Math.max(0, Math.floor(parseInt(v.stock, 10) || 0)),
             }

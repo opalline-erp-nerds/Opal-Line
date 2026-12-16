@@ -90,7 +90,7 @@ test('the booked line items list with quantities and line totals', () => {
   assert.ok(html.includes('RING-925'), 'the SKU is listed')
   assert.ok(html.includes('×'), 'the quantity × price line is listed')
   assert.ok(html.includes('5,000'), 'the per-unit price is listed')
-  assert.ok(html.includes('+₹200 add-on'), 'the durable variant add-on is shown next to the line')
+  assert.ok(html.includes('+₹200 ex-GST add-on'), 'the durable variant add-on is shown next to the line')
   assert.ok(html.includes('10,000'), 'the line total (qty × price) is listed')
   assert.ok(html.includes('product(s)'), 'the line count is summarised')
 })

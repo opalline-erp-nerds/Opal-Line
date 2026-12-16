@@ -190,15 +190,17 @@ export const productVariants = pgTable('product_variants', {
   barcode: text('barcode'),
   shopifyVariantId: text('shopify_variant_id'),
   /**
-   * The variant's EFFECTIVE price (base selling price + priceAdjustment), kept
-   * in sync by the variant save and every silver-rate reprice. A Default-Title
-   * mirror row keeps its legacy absolute value here.
+   * The variant's EFFECTIVE GST-inclusive price (base selling price +
+   * priceAdjustment × 1.03), kept in sync by the variant save and every
+   * silver-rate reprice. A Default-Title mirror row keeps its legacy absolute
+   * value here.
    */
   sellingPrice: numericNumber('selling_price'),
   /**
    * The Shopify-style "Add to price (₹)" amount: 0 = the product's base price,
-   * 200 = base + ₹200. Stored separately from `sellingPrice` so a rate change
-   * can rebuild the effective price without ever losing the delta.
+   * 200 = base + ₹200 ex-GST (the storefront price adds 3% GST on top).
+   * Stored separately from `sellingPrice` so a rate change can rebuild the
+   * effective price without ever losing the delta.
    */
   priceAdjustment: numericNumber('price_adjustment'),
   compareAtPrice: numericNumber('compare_at_price'),

@@ -157,17 +157,19 @@ test.describe('product codes & variants', () => {
     await expect(variantsTable.getByRole('cell', { name: 'M', exact: true })).toBeVisible()
     // Parent stock is the sum of the variant stocks (3 + 5).
     await expect(page.getByText('8 pcs', { exact: true }).first()).toBeVisible()
-    // The detail table shows each variant's EFFECTIVE price (base + add-on):
-    // ₹1,390.50 + ₹200 = ₹1,590.50 for S, + ₹400 = ₹1,790.50 for M.
+    // The detail table shows each variant's EFFECTIVE GST-inclusive price
+    // (base + add-on × 1.03): ₹1,390.50 + ₹200 × 1.03 = ₹1,596.50 for S,
+    // + ₹400 × 1.03 = ₹1,802.50 for M.
     // Filter by the row's SKU text: a nested `has:` locator rooted at the table
     // does not compose into a row-relative locator and matches no cells.
     const sRow = variantsTable.getByRole('row').filter({ hasText: `${parentSku}-S` })
     const mRow = variantsTable.getByRole('row').filter({ hasText: `${parentSku}-M` })
-    await expect(sRow.getByRole('cell').nth(2)).toHaveText('₹1,590.5')
-    await expect(mRow.getByRole('cell').nth(2)).toHaveText('₹1,790.5')
+    await expect(sRow.getByRole('cell').nth(2)).toHaveText('₹1,596.5')
+    await expect(mRow.getByRole('cell').nth(2)).toHaveText('₹1,802.5')
 
-    // Stored shape: the durable delta is on `priceAdjustment`, `sellingPrice`
-    // is the effective mirror, and the PARENT's base price absorbed neither.
+    // Stored shape: the durable EX-GST delta is on `priceAdjustment`,
+    // `sellingPrice` is the effective GST-inclusive mirror, and the PARENT's
+    // base price absorbed neither.
     const savedList = (await (await page.request.get('/api/v1/db/products?limit=200')).json()) as {
       data?: Array<{ id: string; name: string; sellingPrice: number }>
     }
@@ -181,8 +183,8 @@ test.describe('product codes & variants', () => {
     const storedM = (storedVariants.variants ?? []).find((v) => v.title === 'M')
     expect(Number(storedS?.priceAdjustment)).toBe(200)
     expect(Number(storedM?.priceAdjustment)).toBe(400)
-    expect(Number(storedS?.sellingPrice)).toBe(1590.5)
-    expect(Number(storedM?.sellingPrice)).toBe(1790.5)
+    expect(Number(storedS?.sellingPrice)).toBe(1596.5)
+    expect(Number(storedM?.sellingPrice)).toBe(1802.5)
 
     // ── 5. Edit round-trip keeps options, values and variant codes ───────
     await page.getByRole('button', { name: /Edit Product/i }).click()

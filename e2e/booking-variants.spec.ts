@@ -64,7 +64,7 @@ test('a variant SKU is searchable, priced by its mode and saved with its variant
         variants: [
           // Red's selling_price is the EFFECTIVE ₹2,200; the add-on itself
           // lives in priceAdjustment. White has no add-on.
-          { title: 'red', optionValues: ['red'], sku: redSku, sellingPrice: 2200, priceAdjustment: 200, stock: 0 },
+          { title: 'red', optionValues: ['red'], sku: redSku, sellingPrice: 2206, priceAdjustment: 200, stock: 0 },
           { title: 'white', optionValues: ['white'], sku: `${sku}-WHI`, sellingPrice: 2000, priceAdjustment: 0, stock: 0 },
         ],
       },
@@ -94,10 +94,10 @@ test('a variant SKU is searchable, priced by its mode and saved with its variant
 
     // ── 2. The line carries the variant identity and its pricing mode: a
     //    Piece Rate product opens at the fixed ₹/pc PLUS the variant's
-    //    GST-inclusive add-on (₹2,000 + ₹200 = ₹2,200), never at
+    //    GST-inclusive add-on (₹2,000 + ₹200 × 1.03 = ₹2,206), never at
     //    200 g × (silver rate + making). Inventory prices are per-unit and
     //    already include the add-on — the server must not add it again. ────
-    await expect(dialog.getByLabel('Price per unit for line 1 (incl. GST)')).toHaveValue('2200')
+    await expect(dialog.getByLabel('Price per unit for line 1 (incl. GST)')).toHaveValue('2206')
     await expect(dialog.locator('span.font-mono', { hasText: redSku })).toBeVisible()
 
     // ── 3. Stock for THIS variant, per store (bookings never deduct). ───────
@@ -128,7 +128,7 @@ test('a variant SKU is searchable, priced by its mode and saved with its variant
     expect(line.variantId, 'the stored line must carry variant_id').toBeTruthy()
     expect(line.productId).toBeTruthy()
     expect(Number(line.priceAdjustment)).toBe(200, 'the durable add-on is snapshotted on the booking line')
-    expect(Number(line.price)).toBe(2200, 'per-unit price already includes the add-on')
+    expect(Number(line.price)).toBe(2206, 'per-unit price already includes the add-on with GST')
   } finally {
     // Bookings first (they name the product), then the fixture itself.
     const list = await (await request.get('/api/v1/db/sales-orders?limit=200')).json()

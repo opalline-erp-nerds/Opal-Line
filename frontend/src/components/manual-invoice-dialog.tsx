@@ -32,11 +32,12 @@ interface DraftLine {
   makingCharge: string
   /**
    * Fixed GST-inclusive ₹/pc when the picked row is a Piece Rate product,
-   * else ''. A line carrying it bills `(fixed + addOn) × qty ÷ 1.03` and never
-   * touches the silver maths — `applyPieceRateItems` applies this server-side.
+   * else ''. A line carrying it bills `fixed × qty ÷ 1.03 + addOn × qty` and
+   * never touches the silver maths — `applyPieceRateItems` applies this
+   * server-side.
    */
   pieceRate: string
-  /** GST-inclusive variant "Add to price (₹)" snapshotted from the picked row. */
+  /** EX-GST variant "Add to price (₹)" snapshotted from the picked row. */
   priceAdjustment: string
 }
 
@@ -218,9 +219,9 @@ export function ManualInvoiceDialog({
 
   /**
    * Picking a row prefills its identity and the numbers that drive the price,
-   * including the variant's GST-inclusive add-on. A Piece Rate row switches the
-   * line onto its fixed ₹/pc — no weight, no making charge — so the taxable
-   * amount is `(fixed + addOn) × qty ÷ 1.03`, exactly as the server stores it.
+   * including the variant's EX-GST add-on. A Piece Rate row switches the line
+   * onto its fixed ₹/pc — no weight, no making charge — so the taxable amount
+   * is `fixed × qty ÷ 1.03 + addOn × qty`, exactly as the server stores it.
    */
   const pickProduct = (index: number, value: string) => {
     if (value === CUSTOM_SKU) {
@@ -262,7 +263,7 @@ export function ManualInvoiceDialog({
         weight: lineTotalWeight(l),
         silverRatePerGram: ratePerGram,
         makingChargePerGram: Number(l.makingCharge) || 0,
-        // A Piece Rate line bills (fixed + addOn) × qty ÷ 1.03; weight and
+        // A Piece Rate line bills fixed × qty ÷ 1.03 + addOn × qty; weight and
         // rates are ignored there (the server applies the same rule).
         pieceRate: isPieceRateLine(l) ? Number(l.pieceRate) : undefined,
         qty: Math.max(1, Math.floor(Number(l.qty) || 1)),
@@ -313,9 +314,10 @@ export function ManualInvoiceDialog({
             // column that survives; productId is dropped server-side).
             productId: l.productId || undefined,
             variantId: l.variantId || undefined,
-            // Durable GST-inclusive delta from the picked variant. The server
-            // snapshots it on the invoice line and backs it out of the taxable
-            // amount once — never add it to the picked effective price again.
+            // Durable EX-GST delta from the picked variant. The server
+            // snapshots it on the invoice line and adds it directly to the
+            // taxable amount once — never add it to the picked effective price
+            // again.
             priceAdjustment: Number(l.priceAdjustment) || 0,
             qty,
             weight,
@@ -486,7 +488,7 @@ export function ManualInvoiceDialog({
                           ? <span className="text-emerald-700">₹{Number(line.pieceRate)} / pc</span>
                           : ratePerGram > 0 ? ratePerGram.toFixed(2) : '—'}
                         {addOn > 0 ? (
-                          <span className="mt-0.5 block text-[10px] font-semibold text-violet-700">+₹{addOn} add-on</span>
+                          <span className="mt-0.5 block text-[10px] font-semibold text-violet-700">+₹{addOn} ex-GST add-on</span>
                         ) : null}
                       </td>
                       <td className="px-2 py-1.5">
@@ -496,9 +498,9 @@ export function ManualInvoiceDialog({
                         className="px-2 py-1.5 text-right tabular-nums text-xs"
                         title={
                           piece
-                            ? `${qty} × (₹${Number(line.pieceRate)}${addOn > 0 ? ` + ₹${addOn} add-on` : ''}) ÷ 1.03 (fixed piece rate)`
+                            ? `${qty} × (₹${Number(line.pieceRate)} ÷ 1.03${addOn > 0 ? ` + ₹${addOn} add-on` : ''}) (fixed piece rate)`
                             : weight > 0
-                              ? `${weight.toFixed(3)} gm × (₹${ratePerGram.toFixed(2)} + making)${addOn > 0 ? ` + ${qty} × ₹${addOn} ÷ 1.03 add-on` : ''}`
+                              ? `${weight.toFixed(3)} gm × (₹${ratePerGram.toFixed(2)} + making)${addOn > 0 ? ` + ${qty} × ₹${addOn} ex-GST add-on` : ''}`
                               : undefined
                         }
                       >
@@ -517,9 +519,9 @@ export function ManualInvoiceDialog({
           </div>
           <p className="mt-1.5 text-[11px] text-muted-foreground">
             Rate / gm is locked to the managed silver rate; a Piece Rate product bills its fixed ₹/pc instead (weight
-            and making are not part of that calculation). A picked variant's "Add to price (₹)" is GST-INCLUSIVE: the
-            taxable amount includes add-on × qty ÷ 1.03 (or fixed + add-on for Piece Rate), and the 3% GST puts
-            exactly the add-on back once.
+            and making are not part of that calculation). A picked variant's "Add to price (₹)" is EX-GST: the
+            taxable amount includes add-on × qty directly (or fixed × qty ÷ 1.03 + add-on × qty for Piece Rate), and
+            the header GST is charged on top of that subtotal.
           </p>
         </div>
 
@@ -563,7 +565,7 @@ export function ManualInvoiceDialog({
             {totals.discount > 0 ? (
               <div className="flex justify-between"><span className="text-muted-foreground">Discount</span><span className="tabular-nums">− {formatCurrency(totals.discount)}</span></div>
             ) : null}
-            <div className="flex justify-between border-t border-border/60 pt-1 font-semibold"><span>Grand total</span><span className="tabular-nums">{formatCurrency(totals.grandTotal)}</span></div>
+            <div className="flex justify-between border-t border-border/60 pt-1 font-semibold"><span>Grand total</span><span className="tabular-nums">{formatCurrency(totals.grandTotal, { decimals: true })}</span></div>
           </div>
         </div>
       </div>

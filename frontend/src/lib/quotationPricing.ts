@@ -4,18 +4,19 @@ import { round2 } from '@/lib/utils'
  * Canonical quotation money math — mirrors the backend one-for-one:
  *
  *   - `normalizeQuotationItems` (routes/quotations.ts):
- *       amount = weight × (rate + making) + addOn × qty ÷ 1.03
+ *       amount = weight × (rate + making) + addOn × qty
  *   - `applyPieceRateInvoiceItems`: piece-rate lines bill
- *       (fixed + addOn) × qty ÷ 1.03 and zero the rate components
+ *       fixed × qty ÷ 1.03 + addOn × qty and zero the rate components
  *   - `computeTotals`: GST on the subtotal; discount comes off the grand total
  *
- * The variant "Add to price (₹)" is GST-INCLUSIVE. It is backed out of the
- * taxable line amount here and put back exactly once by the header's 3% GST,
- * so the customer pays the base plus the add-on — never the add-on twice.
+ * The variant "Add to price (₹)" is EX-GST. It is added directly to the
+ * taxable line amount here and the header's GST is charged on top of it, so
+ * the customer pays the GST-inclusive base plus GST on the add-on — never the
+ * add-on twice and never without its GST.
  */
 
-/** Standard GST rate for silver jewellery. */
-const GST_RATE_DIVISOR = 1.03
+/** The fixed ₹/pc of a Piece Rate product is stored 3%-inclusive. */
+const PIECE_RATE_DIVISOR = 1.03
 
 /** One editable quotation line, numeric fields already parsed. */
 export interface QuotationLineInput {
@@ -28,7 +29,7 @@ export interface QuotationLineInput {
   makingChargePerGram: number
   /** Fixed GST-inclusive price per piece for Piece Rate Products; 0 = weight line. */
   fixedPieceRate: number
-  /** GST-inclusive variant "Add to price (₹)" snapshotted on the line. */
+  /** EX-GST variant "Add to price (₹)" snapshotted on the line. */
   priceAdjustment?: number
 }
 
@@ -49,12 +50,31 @@ export function quotationLineAmount(line: QuotationLineInput): number {
   const qty = Math.max(0, line.qty)
   const addOn = round2(line.priceAdjustment ?? 0)
   if (isPieceRateLine(line)) {
-    return round2(((line.fixedPieceRate + addOn) * qty) / GST_RATE_DIVISOR)
+    return round2((line.fixedPieceRate * qty) / PIECE_RATE_DIVISOR + addOn * qty)
   }
   return round2(
     quotationLineWeight(line) * (line.silverRatePerGram + line.makingChargePerGram) +
-    round2((addOn * qty) / GST_RATE_DIVISOR),
+    addOn * qty,
   )
+}
+
+/**
+ * Exact inverse of `quotationLineAmount` for a Piece Rate line:
+ *
+ *   amount = fixed × qty ÷ PIECE_RATE_DIVISOR + addOn × qty
+ *   ⇒ fixed = (amount − addOn × qty) × PIECE_RATE_DIVISOR ÷ qty
+ *
+ * The fixed ₹/pc is ALWAYS 3%-inclusive, whatever GST rate the document
+ * carries, so the inverse must never use the document's rate — recovering with
+ * `× (1 + gst/100)` on a 12% quotation inflated the fixed rate by ~8.7% the
+ * next time the line was saved. Used only as the fallback for a delisted SKU:
+ * a live catalogue row always wins via `fixedPieceRate`.
+ */
+export function quotationFixedRateFromAmount(amount: number, qty: number, addOn = 0): number {
+  const count = Math.max(1, Math.floor(Number.isFinite(qty) ? qty : 1))
+  const perPieceAddOn = Math.max(0, Number.isFinite(addOn) ? addOn : 0)
+  const gross = Number.isFinite(amount) ? amount : 0
+  return round2(Math.max(0, ((gross - perPieceAddOn * count) * PIECE_RATE_DIVISOR) / count))
 }
 
 export interface QuotationTotals {
@@ -97,7 +117,7 @@ export function parseQuotationQty(raw: string): number | null {
  * What stops a line being priced/persisted. Returns [] for a valid line.
  * Rules (mirroring the server's expectations, no server round-trip needed):
  *   - piece-rate lines need no weight/rates — the fixed rate prices the line
- *   - every other line needs weight > 0 and a rate or making charge to price
+ *   - every other line needs weight > 0 and a rate or making charge to price it
  *   - NaN/blank numerics that should be numbers are reported, not coerced
  */
 export function quotationLineIssues(line: QuotationLineInput): string[] {
