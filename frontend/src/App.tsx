@@ -1,5 +1,5 @@
 import { lazy, Suspense } from 'react'
-import { BrowserRouter, Route, Routes } from 'react-router-dom'
+import { BrowserRouter, Navigate, Route, Routes, useParams } from 'react-router-dom'
 import { AuthProvider } from '@/auth/auth-provider'
 import { SilverRateProvider } from '@/lib/silver-rate-provider'
 import { AppShell } from '@/components/layout/app-shell'
@@ -33,6 +33,7 @@ const PurchaseReturnsPage = lazy(() => import('@/pages/PurchaseReturns'))
 const ProductsPage = lazy(() => import('@/pages/Products'))
 const InventoryCollectionsPage = lazy(() => import('@/pages/InventoryCollections'))
 const ProductDetailPage = lazy(() => import('@/pages/ProductDetail'))
+const ProductFormPage = lazy(() => import('@/pages/ProductForm'))
 const StockOverviewPage = lazy(() => import('@/pages/StockOverview'))
 const StockTransfersPage = lazy(() => import('@/pages/StockTransfers'))
 const StockLocationsPage = lazy(() => import('@/pages/StockLocations'))
@@ -88,6 +89,16 @@ function NotFound() {
   )
 }
 
+/** Legacy `/inventory/...` catalogue URLs → their new Products homes. */
+function LegacyProductRedirect({ to = '/products' }: { to?: string }) {
+  return <Navigate to={to} replace />
+}
+
+function LegacyProductDetailRedirect() {
+  const { id } = useParams()
+  return <Navigate to={id ? `/products/${id}` : '/products'} replace />
+}
+
 function guarded(module: string, element: React.ReactNode) {
   return (
     <RequireModule module={module}>
@@ -135,16 +146,31 @@ function App() {
             <Route path="/purchase/return" element={guarded('purchase', <PurchaseEntryPage />)} />
             <Route path="/purchase/invoices" element={guarded('purchase', <PurchaseInvoicesPage />)} />
             <Route path="/purchase/report" element={guarded('purchase', <PurchaseEntryPage />)} />
-            <Route path="/purchase/suppliers" element={guarded('purchase', <SuppliersPage />)} />
+            <Route path="/purchase/suppliers" element={<Navigate to="/suppliers/list" replace />} />
+            <Route path="/suppliers/entry" element={guarded('purchase', <SuppliersPage />)} />
+            <Route path="/suppliers/entry/:id" element={guarded('purchase', <SuppliersPage />)} />
+            <Route path="/suppliers/list" element={guarded('purchase', <SuppliersPage />)} />
+            <Route path="/suppliers/ledger" element={guarded('purchase', <SuppliersPage />)} />
+            <Route path="/suppliers/summary" element={guarded('purchase', <SuppliersPage />)} />
             <Route path="/purchase/returns" element={guarded('purchase', <PurchaseReturnsPage />)} />
 
-            <Route path="/inventory/products" element={guarded('inventory', <ProductsPage />)} />
-            <Route path="/inventory/collections" element={guarded('inventory', <InventoryCollectionsPage />)} />
-            <Route path="/inventory/products/:id" element={guarded('inventory', <ProductDetailPage />)} />
+            <Route path="/products" element={guarded('products', <ProductsPage />)} />
+            <Route path="/products/new" element={guarded('products', <ProductFormPage />)} />
+            <Route path="/products/collections" element={guarded('products', <InventoryCollectionsPage />)} />
+            <Route path="/products/labels" element={guarded('products', <BarcodeLabelsPage />)} />
+            <Route path="/products/:id/edit" element={guarded('products', <ProductFormPage />)} />
+            <Route path="/products/:id" element={guarded('products', <ProductDetailPage />)} />
+
+            {/* The catalogue moved out of Inventory. These keep every old link,
+                bookmark and saved permission path working. */}
+            <Route path="/inventory/products" element={<LegacyProductRedirect />} />
+            <Route path="/inventory/products/:id" element={<LegacyProductDetailRedirect />} />
+            <Route path="/inventory/collections" element={<LegacyProductRedirect to="/products/collections" />} />
+            <Route path="/inventory/barcode" element={<LegacyProductRedirect to="/products/labels" />} />
+
             <Route path="/inventory/stock" element={guarded('inventory', <StockOverviewPage />)} />
             <Route path="/inventory/transfers" element={guarded('inventory', <StockTransfersPage />)} />
             <Route path="/inventory/locations" element={guarded('inventory', <StockLocationsPage />)} />
-            <Route path="/inventory/barcode" element={guarded('inventory', <BarcodeLabelsPage />)} />
             <Route path="/inventory/low-stock" element={guarded('inventory', <LowStockAlertPage />)} />
             <Route path="/inventory/stock-count" element={guarded('inventory', <StockCountPage />)} />
             <Route path="/inventory/stock-running" element={guarded('inventory', <StockRunningPage />)} />

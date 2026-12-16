@@ -1,5 +1,4 @@
 import { confirmDialog, toast } from '@/components/ui/confirm'
-import { ProductDialog } from '@/components/product-dialog'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import type { ColumnDef } from '@/lib/table'
@@ -230,8 +229,6 @@ export default function SalesOrdersPage() {
   const [orders, setOrders] = useState<SalesOrder[]>([])
   const [customers, setCustomers] = useState<Customer[]>([])
   const [products, setProducts] = useState<Product[]>([])
-  // Line key whose "New product…" row opened the product dialog (null = closed).
-  const [newProductLineKey, setNewProductLineKey] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState('')
@@ -364,7 +361,7 @@ export default function SalesOrdersPage() {
   // filters, sort and pagination are untouched, and every dialog suspends the
   // refresh so an order being typed or viewed is never reset underneath.
   const autoRefreshPaused =
-    dialogOpen || custEditOpen || viewOrder !== null || viewDialogOpen || newProductLineKey !== null
+    dialogOpen || custEditOpen || viewOrder !== null || viewDialogOpen
   useOrderAutoRefresh({
     paused: autoRefreshPaused,
     fetchOrders: useCallback(() => dbApi.getSalesOrders(), []),
@@ -1888,10 +1885,11 @@ export default function SalesOrdersPage() {
                                 : ''
                             }
                             onValueChange={(v) => {
-                              // Manual-entry escape hatch: open the product
-                              // dialog instead of selecting a line.
+                              // Manual-entry escape hatch: open the shared
+                              // Add Product page in a new tab so the order
+                              // being written here is never lost.
                               if (v === NEW_PRODUCT) {
-                                setNewProductLineKey(li.key)
+                                window.open('/products/new', '_blank', 'noopener')
                                 return
                               }
                               selectProduct(li.key, v)
@@ -2459,45 +2457,6 @@ export default function SalesOrdersPage() {
         />
       </AppDialog>
 
-      <ProductDialog
-        open={newProductLineKey !== null}
-        onOpenChange={(open) => { if (!open) setNewProductLineKey(null) }}
-        mode="add"
-        onSaved={(product) => {
-          const key = newProductLineKey
-          setNewProductLineKey(null)
-          if (!key) return
-          // Wire the new product straight into the line that opened the
-          // dialog (fields taken from the saved product itself, so no
-          // re-fetch has to land first), then refresh the picker list.
-          setLineItems((prev) =>
-            prev.map((li) =>
-              li.key === key
-                ? {
-                    ...li,
-                    productId: product.id,
-                    title: product.name,
-                    sku: product.sku ?? li.sku,
-                    // Same wiring as picking from the list: rate-based price
-                    // (selling price as the fallback) plus the product's own
-                    // weight per piece and making charge.
-                    price:
-                      perUnitLinePrice({
-                        silverRate,
-                        netWeight: product.netWeight,
-                        makingCharge: product.makingCharge,
-                        fallback: product.sellingPrice,
-                      }) ?? li.price,
-                    netWeight: product.netWeight,
-                    makingCharge: product.makingCharge,
-                    totalWeight: derivedTotalWeight(li.qty, product.netWeight),
-                  }
-                : li,
-            ),
-          )
-          dbApi.getProducts().then(setProducts).catch(() => {})
-        }}
-      />
     </div>
   )
 }

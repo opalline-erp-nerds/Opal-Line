@@ -73,6 +73,46 @@ interface ProductForm {
   trackInventory: boolean
   chargeOnTax: boolean
   pushToShopify: boolean
+  hsn: string
+  grossWeight: string
+  costPrice: string
+  recordStatus: 'active' | 'inactive'
+  localLanguage: string
+  shortName: string
+  modelNo: string
+  cess: string
+  adlCs: string
+  purchaseBy: 'mrp' | 'cost'
+  mrpMargin: string
+  salesMargin: string
+  whMargin: string
+  whRate: string
+  rateValidation: boolean
+  multiPrice: boolean
+  fixedMargin: boolean
+  batchExpiry: boolean
+  looseItem: boolean
+  pDepend: string
+  weighScale: boolean
+  unitType: 'small' | 'big' | 'middle'
+  bigUnit: string
+  middleUnit: string
+  smallUnit: string
+  conversion: string
+  floor: string
+  bin: string
+  shelf: string
+  height: string
+  width: string
+  length: string
+  billType: string
+  outOfStock: boolean
+  topDeals: boolean
+  agentCom: string
+  decimalReq: string
+  tagNumber: boolean
+  points: string
+  ptsReq: boolean
 }
 
 /**
@@ -124,6 +164,46 @@ const EMPTY_FORM: ProductForm = {
   trackInventory: true,
   chargeOnTax: true,
   pushToShopify: true,
+  hsn: '71131130',
+  grossWeight: '',
+  costPrice: '',
+  recordStatus: 'active',
+  localLanguage: '',
+  shortName: '',
+  modelNo: '',
+  cess: '',
+  adlCs: '',
+  purchaseBy: 'mrp',
+  mrpMargin: '',
+  salesMargin: '',
+  whMargin: '',
+  whRate: '',
+  rateValidation: true,
+  multiPrice: false,
+  fixedMargin: false,
+  batchExpiry: false,
+  looseItem: false,
+  pDepend: 'STANDARD',
+  weighScale: false,
+  unitType: 'small',
+  bigUnit: '',
+  middleUnit: '',
+  smallUnit: 'PCS',
+  conversion: '',
+  floor: '',
+  bin: '',
+  shelf: '',
+  height: '',
+  width: '',
+  length: '',
+  billType: 'P',
+  outOfStock: false,
+  topDeals: false,
+  agentCom: '',
+  decimalReq: '3',
+  tagNumber: false,
+  points: '',
+  ptsReq: false,
 }
 
 function fromProduct(p: Product): ProductForm {
@@ -158,6 +238,46 @@ function fromProduct(p: Product): ProductForm {
     trackInventory: p.trackInventory ?? true,
     chargeOnTax: p.chargeOnTax ?? true,
     pushToShopify: false,
+    hsn: p.hsn ?? '71131130',
+    grossWeight: p.grossWeight != null ? String(p.grossWeight) : '',
+    costPrice: p.costPrice != null ? String(p.costPrice) : '',
+    recordStatus: p.status === 'inactive' ? 'inactive' : 'active',
+    localLanguage: '',
+    shortName: '',
+    modelNo: '',
+    cess: '',
+    adlCs: '',
+    purchaseBy: 'mrp',
+    mrpMargin: '',
+    salesMargin: '',
+    whMargin: '',
+    whRate: '',
+    rateValidation: true,
+    multiPrice: false,
+    fixedMargin: false,
+    batchExpiry: false,
+    looseItem: false,
+    pDepend: 'STANDARD',
+    weighScale: false,
+    unitType: 'small',
+    bigUnit: '',
+    middleUnit: '',
+    smallUnit: 'PCS',
+    conversion: '',
+    floor: '',
+    bin: '',
+    shelf: '',
+    height: '',
+    width: '',
+    length: '',
+    billType: 'P',
+    outOfStock: false,
+    topDeals: false,
+    agentCom: '',
+    decimalReq: '3',
+    tagNumber: false,
+    points: '',
+    ptsReq: false,
   }
 }
 
@@ -211,6 +331,10 @@ function buildBody(
     tags: form.tags.trim() || null,
     trackInventory: form.trackInventory,
     chargeOnTax: form.chargeOnTax,
+    hsn: form.hsn.trim() || null,
+    grossWeight: parseFloat(form.grossWeight) || null,
+    costPrice: parseFloat(form.costPrice) || null,
+    status: form.recordStatus,
   }
 }
 
@@ -347,6 +471,8 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
   // were derived from it are re-derived when the category changes.
   const autoParent = useRef('')
   const [skuLoading, setSkuLoading] = useState(false)
+  const [pane, setPane] = useState<'general' | 'repack' | 'reorder' | 'others' | 'price'>('general')
+  const [detailTab, setDetailTab] = useState<'details' | 'more'>('details')
 
   const set = <K extends keyof ProductForm>(key: K, value: ProductForm[K]) => setForm((f) => ({ ...f, [key]: value }))
 
@@ -949,9 +1075,9 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
         } else {
         saved = await dbApi.create<Product>('products', {
           ...body,
-          hsn: '71131130',
+          hsn: body.hsn || '71131130',
           shopifyStatus: 'not-listed',
-          status: 'active',
+          status: body.status || 'active',
           // Full timestamp, not just the date: the products list is ordered
           // newest-first and same-day creations must not tie.
           createdAt: new Date().toISOString(),
@@ -1099,7 +1225,7 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
     <AppDialog
       open={open}
       onOpenChange={onOpenChange}
-      size="lg"
+      size="xl"
       isDirty={JSON.stringify(form) !== baseline}
       title={mode === 'edit' ? 'Edit Product' : duplicateOf ? 'Duplicate Product' : 'Add Product'}
       description={
@@ -1111,19 +1237,14 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
         <div className="flex flex-col gap-2">
           {duplicatePanel}
           {errorPanel}
-          <div className="flex flex-row justify-end gap-2">
+          <div className="flex flex-row items-center justify-end gap-2">
+            <p className="mr-auto text-sm font-semibold text-red-600">BarcodeNo : {form.sku || '—'}</p>
             <Button variant="outline" size="sm" onClick={() => onOpenChange(false)} disabled={saving}>
               Cancel
             </Button>
             <Button size="sm" onClick={submit} disabled={saving}>
               {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
-              {saving
-                ? 'Saving...'
-                : mode === 'edit'
-                  ? 'Save Changes'
-                  : form.pushToShopify
-                    ? 'Create & Push to Shopify'
-                    : 'Create Product'}
+              {saving ? 'Saving...' : 'Save'}
             </Button>
           </div>
         </div>
@@ -1132,22 +1253,62 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
 
         <div className="space-y-5">
           <div className="space-y-3">
-            <SectionTitle title="Basic details" />
-            <div className="grid grid-cols-2 gap-3">
-              <Field label="Title *" className="col-span-2">
+            <div className="flex flex-wrap gap-1">
+              {([
+                ['general', 'General'],
+                ['repack', 'Re-Pack'],
+                ['reorder', 'Reorder'],
+                ['others', 'Others'],
+                ['price', 'Price'],
+              ] as const).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => {
+                    setPane(key)
+                    if (key === 'others') setDetailTab('more')
+                    if (key === 'general') setDetailTab('details')
+                    const target = key === 'price' || key === 'repack' || key === 'reorder' ? 'product-inventory' : 'product-setup'
+                    document.getElementById(target)?.scrollIntoView({ block: 'nearest' })
+                  }}
+                  className={cn(
+                    'rounded-full border px-3 py-1 text-[12px] font-medium',
+                    pane === key ? 'border-primary bg-primary text-primary-foreground' : 'border-border bg-card text-muted-foreground hover:bg-primary-50',
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div id="product-setup">
+              <SectionTitle title="Product setup" />
+            </div>
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-[1fr_220px]">
+              <div className="grid grid-cols-2 gap-3">
+              <Field label="Copy product from existing" className="col-span-2">
+                <Select
+                  value=""
+                  placeholder="Select a product to copy"
+                  onValueChange={(id) => {
+                    const source = (products ?? []).find((item) => item.id === id)
+                    if (!source) return
+                    const next = fromProduct(source)
+                    next.sku = mode === 'edit' ? form.sku : ''
+                    next.pushToShopify = form.pushToShopify
+                    setForm(next)
+                    setSupplierId(source.supplierId ?? '')
+                    if (mode === 'add' && next.collection.trim()) void proposeSku(next.category, next.categoryId)
+                  }}
+                  options={(products ?? []).map((item) => ({ value: item.id, label: item.name }))}
+                />
+              </Field>
+              <Field label="Product name *">
                 <Input aria-label="Product title" value={form.name} onChange={(e) => set('name', e.target.value)} placeholder="e.g. Silver Classic Ring" />
               </Field>
-              <Field label="Description" className="col-span-2">
-                <textarea
-                  className="min-h-[90px] w-full resize-y rounded-md border bg-transparent p-2 text-sm outline-none focus:ring-1 focus:ring-primary-400"
-                  value={form.description}
-                  onChange={(e) => set('description', e.target.value)}
-                  placeholder="Product description shown on the Shopify listing — features, dimensions, care instructions…"
-                  rows={4}
-                />
-                <p className="text-[11px] text-muted-foreground">Synced to Shopify body_html when the product is pushed.</p>
+              <Field label="Local language">
+                <Input value={form.localLanguage} onChange={(e) => set('localLanguage', e.target.value)} placeholder="Shown on this form only" />
               </Field>
-              <Field label="SKU *">
+              <Field label="Barcode no">
                 {mode === 'edit' ? (
                   <Input aria-label="Product SKU" value={form.sku} readOnly className="font-mono" />
                 ) : (
@@ -1164,29 +1325,25 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
                     ) : null}
                   </div>
                 )}
-                <p className="text-[11px] text-muted-foreground">
-                  {mode === 'edit'
-                    ? 'SKU is fixed once saved — use the SKU regeneration workflow to change an existing code.'
-                    : 'Generated from the category (e.g. Rings → OL-RNG-001). The printed label’s QR code encodes this SKU.'}
-                </p>
               </Field>
-              <Field label="HUID (Hallmark)">
-                <Input value={form.huid} onChange={(e) => set('huid', e.target.value)} placeholder="e.g. HUIA07" />
+              <Field label="Short name">
+                <Input value={form.shortName} onChange={(e) => set('shortName', e.target.value)} placeholder="Shown on this form only" />
               </Field>
-              <Field label="Category">
+              <div className="col-span-2 flex gap-2">
+                <button type="button" onClick={() => setDetailTab('details')} className={cn('rounded-md px-3 py-1 text-xs font-medium', detailTab === 'details' ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground')}>Product details</button>
+                <button type="button" onClick={() => setDetailTab('more')} className={cn('rounded-md px-3 py-1 text-xs font-medium', detailTab === 'more' ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground')}>Product details II</button>
+              </div>
+              {detailTab === 'details' ? (
+                <>
+              <Field label="Section">
                 <Select
                   aria-label="Category"
                   options={CATEGORY_SELECT_OPTIONS}
                   value={topLevelCategory}
                   onValueChange={commitCategory}
                 />
-                <p className="text-[11px] text-muted-foreground">
-                  {isFixed
-                    ? 'Other Product is fixed-price — choose one of its collections below and enter the selling price.'
-                    : 'Silver Jewels is priced from the silver rate — choose the product grouping below.'}
-                </p>
               </Field>
-              <Field label="Collection">
+              <Field label="Category">
                 <CreatableSelect
                   options={collectionSelectOptions}
                   value={form.collection}
@@ -1194,16 +1351,26 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
                   placeholder="Select a collection…"
                   createLabel="Add collection"
                 />
-                <p className="text-[11px] text-muted-foreground">
-                  {isFixed
-                    ? 'Only Other Product’s own collections are listed — manage them in Inventory → Collections & Categories.'
-                    : 'The product groupings (Rings, Chains, Earrings, …) — the chosen one sets the SKU prefix.'}
-                </p>
               </Field>
-              <Field label="Purity %">
-                <Input type="number" step="0.1" value={form.purity} onChange={(e) => set('purity', e.target.value)} />
+              <Field label="Sub category">
+                <Select
+                  value={form.categoryId}
+                  placeholder="Same as category"
+                  onValueChange={(id) => {
+                    const row = categories.find((item) => item.id === id)
+                    if (!row) return
+                    set('categoryId', row.id)
+                  }}
+                  options={categories.filter((item) => item.collectionId === pricingCollectionId).map((item) => ({ value: item.id, label: item.name }))}
+                />
               </Field>
-                <Field label="Supplier">
+              <Field label="Brand name">
+                <Input value={form.vendor} onChange={(e) => set('vendor', e.target.value)} placeholder="e.g. Opal Line" />
+              </Field>
+              <Field label="Model no">
+                <Input value={form.modelNo} onChange={(e) => set('modelNo', e.target.value)} placeholder="Shown on this form only" />
+              </Field>
+              <Field label="Vendor name">
                   <SupplierPicker
                     suppliers={suppliers}
                     value={supplierId}
@@ -1214,7 +1381,92 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
                     emptyText="No supplier found"
                     className="w-full"
                   />
-                </Field>
+              </Field>
+              <Field label="Tax %">
+                <Input type="number" step="0.1" value={form.gst} onChange={(e) => setPricing('gst', e.target.value)} />
+              </Field>
+              <Field label="Cess">
+                <Input value={form.cess} onChange={(e) => set('cess', e.target.value)} placeholder="Shown on this form only" />
+              </Field>
+              <Field label="Adl.Cs.Amt">
+                <Input value={form.adlCs} onChange={(e) => set('adlCs', e.target.value)} placeholder="Shown on this form only" />
+              </Field>
+              <Field label="HSN/SAC code">
+                <Input value={form.hsn} onChange={(e) => set('hsn', e.target.value)} />
+              </Field>
+                </>
+              ) : (
+                <>
+              <Field label="Description" className="col-span-2">
+                <textarea
+                  className="min-h-[90px] w-full resize-y rounded-md border bg-transparent p-2 text-sm outline-none focus:ring-1 focus:ring-primary-400"
+                  value={form.description}
+                  onChange={(e) => set('description', e.target.value)}
+                  placeholder="Product description shown on the Shopify listing — features, dimensions, care instructions…"
+                  rows={4}
+                />
+              </Field>
+              <Field label="HUID (Hallmark)">
+                <Input value={form.huid} onChange={(e) => set('huid', e.target.value)} placeholder="e.g. HUIA07" />
+              </Field>
+              <Field label="Purity %">
+                <Input type="number" step="0.1" value={form.purity} onChange={(e) => set('purity', e.target.value)} />
+              </Field>
+              <Field label="Product type">
+                <Input value={form.productType} onChange={(e) => set('productType', e.target.value)} placeholder="e.g. Jewelry" />
+              </Field>
+              <Field label="Tags" className="col-span-2">
+                <Input value={form.tags} onChange={(e) => set('tags', e.target.value)} placeholder="Comma separated, e.g. silver, handmade, gift" />
+              </Field>
+                </>
+              )}
+              </div>
+              <div className="space-y-2 rounded-lg border border-dashed p-3 text-center">
+                <p className="text-[11px] text-muted-foreground">Click Insert to select images. JPG and PNG only.</p>
+                <div className="flex justify-center gap-2">
+                  <Button type="button" variant="outline" size="sm" onClick={() => fileInputRef.current?.click()} disabled={uploading || form.images.length >= 20}>
+                    {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <ImagePlus className="h-4 w-4" />}
+                    Insert
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={form.images.length === 0}
+                    onClick={() => {
+                      const last = form.images[form.images.length - 1]
+                      if (last) removeImage(last)
+                    }}
+                  >
+                    <Trash2 className="h-4 w-4" />
+                    Remove
+                  </Button>
+                </div>
+                <div className="flex flex-wrap justify-center gap-2">
+                  {form.images.map((path, idx) => {
+                    const preview = safeImageUrl(path) ?? (path.startsWith('/uploads/') ? `${API_ORIGIN}${path}` : undefined)
+                    return (
+                      <div
+                        key={path}
+                        draggable
+                        onDragStart={() => { dragIndex.current = idx }}
+                        onDragOver={(e) => e.preventDefault()}
+                        onDrop={() => { if (dragIndex.current !== null && dragIndex.current !== idx) reorderImage(dragIndex.current, idx); dragIndex.current = null }}
+                        className={cn('relative h-14 w-14 overflow-hidden rounded-md border', idx === 0 && 'border-primary')}
+                        title={idx === 0 ? 'Cover image — drag to reorder' : 'Drag to reorder'}
+                      >
+                        {preview ? <img src={preview} alt="" className="h-full w-full object-cover" /> : null}
+                        {idx !== 0 ? (
+                          <button type="button" onClick={() => setPrimaryImage(path)} className="absolute left-0 top-0 bg-primary px-1 text-[9px] text-primary-foreground" title="Set as cover">
+                            ★
+                          </button>
+                        ) : null}
+                      </div>
+                    )
+                  })}
+                </div>
+                <input ref={fileInputRef} type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/avif" multiple className="hidden" onChange={(e) => void handleFiles(e.target.files)} />
+              </div>
             </div>
           </div>
 
@@ -1470,82 +1722,141 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
             )}
           </div>
 
-          <div className="space-y-3">
-            <SectionTitle title="Shopify listing" hint={mode === 'edit' ? 'Pushing creates a new Shopify listing only for products not yet listed.' : 'Used when pushing the product to Shopify.'} />
-            <div className="grid grid-cols-2 gap-3">
-              <Field label="Vendor">
-                <Input value={form.vendor} onChange={(e) => set('vendor', e.target.value)} placeholder="e.g. Opal Line" />
-              </Field>
-              <Field label="Product type">
-                <Input value={form.productType} onChange={(e) => set('productType', e.target.value)} placeholder="e.g. Jewelry" />
-              </Field>
-              <Field label="Tags" className="col-span-2">
-                <Input value={form.tags} onChange={(e) => set('tags', e.target.value)} placeholder="Comma separated, e.g. silver, handmade, gift" />
-              </Field>
-              <Field label="Product images" className="col-span-2">
-                <div className="space-y-2">
-                  <div className="flex flex-wrap gap-2">
-                    {form.images.map((path, idx) => {
-                      const preview = safeImageUrl(path) ?? (path.startsWith('/uploads/') ? `${API_ORIGIN}${path}` : undefined)
-                      const isPrimary = idx === 0
-                      return (
-                        <div
-                          key={path}
-                          draggable
-                          onDragStart={() => { dragIndex.current = idx }}
-                          onDragOver={(e) => e.preventDefault()}
-                          onDrop={() => { if (dragIndex.current !== null && dragIndex.current !== idx) reorderImage(dragIndex.current, idx); dragIndex.current = null }}
-                          className={cn('group relative h-16 w-16 cursor-grab overflow-hidden rounded-md border bg-muted active:cursor-grabbing', isPrimary && 'border-primary-500 ring-1 ring-primary-500')}
-                          title={isPrimary ? 'Primary image — drag to reorder' : 'Drag to reorder'}
-                        >
-                          {preview ? <img src={preview} alt="product" className="h-full w-full object-cover" /> : null}
-                          {isPrimary && (
-                            <span className="absolute left-0 top-0 rounded-br bg-primary-600 px-1 text-[8px] font-semibold text-white">COVER</span>
-                          )}
-                          <div className="absolute inset-x-0 bottom-0 hidden justify-center gap-0.5 bg-black/50 p-0.5 group-hover:flex">
-                            {!isPrimary && (
-                              <button type="button" onClick={() => setPrimaryImage(path)} className="rounded px-1 text-[9px] text-white hover:bg-white/20" title="Set as primary">★</button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => removeImage(path)}
-                              className="rounded px-1 text-[9px] text-white hover:bg-white/20"
-                              title="Remove image"
-                            >
-                              <Trash2 className="h-3 w-3" />
-                            </button>
-                          </div>
-                        </div>
-                      )
-                    })}
-                    <button
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                      disabled={uploading || form.images.length >= 20}
-                      className="flex h-16 w-16 flex-col items-center justify-center gap-1 rounded-md border border-dashed text-muted-foreground transition-colors hover:border-foreground/40 hover:text-foreground disabled:opacity-50"
-                      title="Upload images (jpg, png, webp)"
-                    >
-                      {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <ImagePlus className="h-4 w-4" />}
-                      <span className="text-[10px]">Add</span>
-                    </button>
-                  </div>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="image/jpeg,image/png,image/webp,image/gif,image/avif"
-                    multiple
-                    className="hidden"
-                    onChange={(e) => void handleFiles(e.target.files)}
+          <div id="product-inventory" className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <div className="space-y-3 rounded-lg border p-3">
+              <SectionTitle title="Inventory pricing" />
+              <div className="flex flex-wrap gap-4 text-sm">
+                <label className="flex items-center gap-2">
+                  <input type="radio" name="purchase-by" checked={form.purchaseBy === 'mrp'} onChange={() => set('purchaseBy', 'mrp')} />
+                  Purchase by MRP
+                </label>
+                <label className="flex items-center gap-2">
+                  <input type="radio" name="purchase-by" checked={form.purchaseBy === 'cost'} onChange={() => set('purchaseBy', 'cost')} />
+                  Purchase by cost
+                </label>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Pur base cost / excl. tax">
+                  <Input type="number" step="0.01" value={form.costPrice} onChange={(e) => set('costPrice', e.target.value)} />
+                </Field>
+                <Field label="Avg pur cost / incl. tax">
+                  <Input
+                    value={form.costPrice && form.gst ? String(Math.round(parseFloat(form.costPrice) * (1 + (parseFloat(form.gst) || 0) / 100) * 100) / 100) : ''}
+                    readOnly
+                    placeholder="Cost plus tax"
                   />
-                  <p className="text-[11px] text-muted-foreground">
-                    Up to 20 images. The first one is the main photo. All images are pushed to Shopify when the product is pushed.
-                  </p>
-                </div>
-              </Field>
-              <Field label="Or paste an image URL" className="col-span-2">
+                </Field>
+                <Field label="M.R.P margin (min %)">
+                  <Input value={form.mrpMargin} onChange={(e) => set('mrpMargin', e.target.value)} />
+                </Field>
+                <Field label="M.R.P">
+                  <Input type="number" step="0.01" value={form.compareAtPrice} onChange={(e) => set('compareAtPrice', e.target.value)} />
+                </Field>
+                <Field label="Sales margin (min %)">
+                  <Input value={form.salesMargin} onChange={(e) => set('salesMargin', e.target.value)} />
+                </Field>
+                <Field label="Wh.sale margin (in %)">
+                  <Input value={form.whMargin} onChange={(e) => set('whMargin', e.target.value)} />
+                </Field>
+                <Field label="Wh sales rate">
+                  <Input value={form.whRate} onChange={(e) => set('whRate', e.target.value)} />
+                </Field>
+                <Field label="Reorder level">
+                  <Input type="number" step="1" value={form.reorderLevel} onChange={(e) => set('reorderLevel', e.target.value)} />
+                </Field>
+              </div>
+              <div className="flex flex-wrap gap-x-4 gap-y-2 text-sm">
+                <label className="flex items-center gap-2"><input type="checkbox" checked={form.rateValidation} onChange={(e) => set('rateValidation', e.target.checked)} /> Rate validation</label>
+                <label className="flex items-center gap-2"><input type="checkbox" checked={form.multiPrice} onChange={(e) => set('multiPrice', e.target.checked)} /> Multi price</label>
+                <label className="flex items-center gap-2"><input type="checkbox" checked={form.fixedMargin} onChange={(e) => set('fixedMargin', e.target.checked)} /> Fixed margin</label>
+                <label className="flex items-center gap-2"><input type="checkbox" checked={form.batchExpiry} onChange={(e) => set('batchExpiry', e.target.checked)} /> Batch / expiry</label>
+                <label className="flex items-center gap-2"><input type="checkbox" checked={form.looseItem} onChange={(e) => set('looseItem', e.target.checked)} /> Loose item</label>
+              </div>
+            </div>
+            <div className="space-y-3 rounded-lg border p-3">
+              <SectionTitle title="Inventory option" />
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="P.Depend type">
+                  <Input value={form.pDepend} onChange={(e) => set('pDepend', e.target.value)} />
+                </Field>
+                <Field label="Bill type">
+                  <Input value={form.billType} onChange={(e) => set('billType', e.target.value)} />
+                </Field>
+                <Field label="Weigh. scale">
+                  <Select value={form.weighScale ? 'yes' : 'no'} onValueChange={(v) => set('weighScale', v === 'yes')} options={[{ value: 'no', label: 'No' }, { value: 'yes', label: 'Yes' }]} />
+                </Field>
+                <Field label="Unit type">
+                  <Select
+                    value={form.unitType}
+                    onValueChange={(v) => set('unitType', v === 'big' || v === 'middle' ? v : 'small')}
+                    options={[{ value: 'small', label: 'Small' }, { value: 'middle', label: 'Middle' }, { value: 'big', label: 'Big' }]}
+                  />
+                </Field>
+                <Field label="Big unit">
+                  <Input value={form.bigUnit} onChange={(e) => set('bigUnit', e.target.value)} />
+                </Field>
+                <Field label="Middle unit">
+                  <Input value={form.middleUnit} onChange={(e) => set('middleUnit', e.target.value)} />
+                </Field>
+                <Field label="Small unit">
+                  <Input value={form.smallUnit} onChange={(e) => set('smallUnit', e.target.value)} />
+                </Field>
+                <Field label="Conversion factor">
+                  <Input value={form.conversion} onChange={(e) => set('conversion', e.target.value)} />
+                </Field>
+                <Field label="Floor">
+                  <Input value={form.floor} onChange={(e) => set('floor', e.target.value)} />
+                </Field>
+                <Field label="Bin">
+                  <Input value={form.bin} onChange={(e) => set('bin', e.target.value)} />
+                </Field>
+                <Field label="Shelf">
+                  <Input value={form.shelf} onChange={(e) => set('shelf', e.target.value)} />
+                </Field>
+                <Field label="Weight (g)">
+                  <Input type="number" step="0.01" value={form.grossWeight} onChange={(e) => set('grossWeight', e.target.value)} />
+                </Field>
+                <Field label="Height">
+                  <Input value={form.height} onChange={(e) => set('height', e.target.value)} />
+                </Field>
+                <Field label="Width">
+                  <Input value={form.width} onChange={(e) => set('width', e.target.value)} />
+                </Field>
+                <Field label="Length">
+                  <Input value={form.length} onChange={(e) => set('length', e.target.value)} />
+                </Field>
+                <Field label="Status">
+                  <Select
+                    value={form.recordStatus}
+                    onValueChange={(v) => set('recordStatus', v === 'inactive' ? 'inactive' : 'active')}
+                    options={[{ value: 'active', label: 'REGULAR' }, { value: 'inactive', label: 'INACTIVE' }]}
+                  />
+                </Field>
+                <Field label="Decimal req">
+                  <Input value={form.decimalReq} onChange={(e) => set('decimalReq', e.target.value)} />
+                </Field>
+                <Field label="Agent com">
+                  <Input value={form.agentCom} onChange={(e) => set('agentCom', e.target.value)} />
+                </Field>
+                <Field label="Points">
+                  <Input value={form.points} onChange={(e) => set('points', e.target.value)} />
+                </Field>
+                <Field label="Tag number">
+                  <Select value={form.tagNumber ? 'yes' : 'no'} onValueChange={(v) => set('tagNumber', v === 'yes')} options={[{ value: 'no', label: 'No' }, { value: 'yes', label: 'Yes' }]} />
+                </Field>
+              </div>
+              <div className="flex flex-wrap gap-x-4 gap-y-2 text-sm">
+                <label className="flex items-center gap-2"><input type="checkbox" checked={form.outOfStock} onChange={(e) => set('outOfStock', e.target.checked)} /> Out of stock</label>
+                <label className="flex items-center gap-2"><input type="checkbox" checked={form.topDeals} onChange={(e) => set('topDeals', e.target.checked)} /> Top deals</label>
+                <label className="flex items-center gap-2"><input type="checkbox" checked={form.ptsReq} onChange={(e) => set('ptsReq', e.target.checked)} /> Pts req</label>
+              </div>
+              <Field label="Or paste an image URL">
                 <Input value={form.image} onChange={(e) => set('image', e.target.value)} placeholder="https://... (Shopify fetches the photo)" />
               </Field>
             </div>
+          </div>
+          <div className="space-y-3">
+            <SectionTitle title="Shopify listing" hint={mode === 'edit' ? 'Pushing creates a new Shopify listing only for products not yet listed.' : 'Used when pushing the product to Shopify.'} />
             <div className="flex flex-col gap-2.5">
               <div className="flex items-center justify-between rounded-md border px-3 py-2">
                 <div>

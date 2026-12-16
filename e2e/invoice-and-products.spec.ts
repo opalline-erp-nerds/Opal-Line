@@ -236,9 +236,7 @@ test.describe('invoice mutations round-trip', () => {
           .locator('input')
       await field('Net weight (g)').fill('5')
       await field('Silver rate (₹/g) *').fill('90')
-      // Add mode defaults "Push to Shopify" ON, so the label is either
-      // "Create & Push to Shopify" or "Create Product" depending on the toggle.
-      await dialog.getByRole('button', { name: /Create (Product|& Push to Shopify)/ }).click()
+      await dialog.getByRole('button', { name: 'Save' }).click()
 
       // The new product must land in the table (dialog closes on save).
       const row = page.locator('table tbody tr', { hasText: sku })

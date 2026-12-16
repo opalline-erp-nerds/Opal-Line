@@ -98,6 +98,13 @@ export const products = pgTable('products', {
    * (single-variant) product, exactly as before.
    */
   options: jsonb('options'),
+  /**
+   * Product Setup form preferences (local language, short name, margins, unit
+   * conversions, store location hints …) kept as one jsonb value: they are read
+   * only by the Add Product form, and ~40 columns would not earn their keep.
+   * Validated by src/lib/productSetup.ts; NULL means the form's defaults.
+   */
+  setup: jsonb('setup'),
   branchId: text('branch_id'),
   // Timestamp (not date): the products list is ordered newest-first and
   // same-day creations must not tie. Existing date values upgrade to midnight

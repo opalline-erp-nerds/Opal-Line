@@ -16,6 +16,7 @@ test('every module in the permission grid has the pages from its tab bar', () =>
   assert.equal(pagesForModule('dashboard').map((page) => page.path).join(','), '/,/owner-insights')
   assert.equal(pagesForModule('silver-rate').map((page) => page.path).join(','), '/silver-rate')
   assert.ok(pagesForModule('purchase').some((page) => page.path === '/purchase/entry'))
+  assert.ok(pagesForModule('purchase').some((page) => page.path === '/suppliers/ledger'))
   assert.equal(PAGE_SECTIONS.length > 50, true)
 })
 

@@ -84,7 +84,7 @@ export default function StockOverviewPage() {
         header: 'Product',
         meta: { headerClassName: 'min-w-[220px]' },
         cell: ({ row }) => (
-          <Link to={`/inventory/products/${row.original.id}`} className="group flex items-center gap-2.5">
+          <Link to={`/products/${row.original.id}`} className="group flex items-center gap-2.5">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300">
               <Gem className="h-4 w-4" />
             </div>
@@ -350,7 +350,7 @@ function AgingUnsoldStockCard() {
         header: 'Product',
         meta: { headerClassName: 'min-w-[200px]' },
         cell: ({ row }) => (
-          <Link to={`/inventory/products/${row.original.id}`} className="group flex items-center gap-2.5">
+          <Link to={`/products/${row.original.id}`} className="group flex items-center gap-2.5">
             <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300">
               <Gem className="h-4 w-4" />
             </div>
