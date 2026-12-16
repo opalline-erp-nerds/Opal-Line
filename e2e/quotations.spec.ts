@@ -205,8 +205,8 @@ test.describe('quotation workflow', () => {
     let productId = ''
 
     // A Piece Rate product (₹2,000/pc) whose red variant carries a durable
-    // ₹200 add-on. NEW fixtures send `priceAdjustment`, with `sellingPrice`
-    // kept as the EFFECTIVE ₹2,200.
+    // ₹200 ex-GST add-on. NEW fixtures send `priceAdjustment`, with
+    // `sellingPrice` kept as the EFFECTIVE ₹2,206.
     const created = await request.post('/api/v1/db/products', {
       headers,
       data: {
@@ -238,7 +238,7 @@ test.describe('quotation workflow', () => {
       data: {
         options: [{ name: 'color', values: ['red', 'white'] }],
         variants: [
-          { title: 'red', optionValues: ['red'], sku: redSku, sellingPrice: 2200, priceAdjustment: 200, stock: 2 },
+          { title: 'red', optionValues: ['red'], sku: redSku, sellingPrice: 2206, priceAdjustment: 200, stock: 2 },
           { title: 'white', optionValues: ['white'], sku: `${sku}-WHI`, sellingPrice: 2000, priceAdjustment: 0, stock: 2 },
         ],
       },
@@ -262,15 +262,16 @@ test.describe('quotation workflow', () => {
       })
       await expect(hit, 'the variant must be its own selectable row').toBeVisible({ timeout: 10000 })
       await hit.click()
-      await expect(dialog.getByText('+₹200 variant add-on (GST inclusive)')).toBeVisible()
+      await expect(dialog.getByText('+₹200 variant add-on (ex-GST)')).toBeVisible()
 
-      const taxable = round2((2000 + 200) / 1.03) // ₹2,135.92
+      const taxable = round2(2000 / 1.03 + 200) // ₹2,141.75
       const lineText = dialog.getByText(/^Line \(/).first()
-      await expect(lineText).toContainText('(₹2000 + ₹200) × 1 ÷ 1.03')
+      await expect(lineText).toContainText('(₹2000 ÷ 1.03 + ₹200) × 1')
       await expect(lineText).toContainText(currency.format(taxable))
-      // Default header GST is 3%: the add-on comes back exactly once, so the
-      // customer pays ₹2,200 — not ₹2,000 (dropped) nor ₹2,266 (counted twice).
-      await expect(dialog.getByText('Grand total').locator('..')).toContainText(currency.format(2200))
+      // Default header GST is 3% is charged on the whole subtotal, so the
+      // customer pays ₹2,206 — not ₹2,000 (add-on dropped) nor ₹2,406
+      // (add-on counted twice with GST on the fixed price too).
+      await expect(dialog.getByText('Grand total').locator('..')).toContainText(currency.format(2206))
 
       await dialog.getByRole('button', { name: 'Create Quotation' }).click()
       await expect(dialog).toHaveCount(0, { timeout: 10000 })
@@ -285,8 +286,8 @@ test.describe('quotation workflow', () => {
       const item = (stored?.items ?? []).find((it) => it.sku === redSku)
       expect(item, 'the picked variant must be the stored line').toBeTruthy()
       expect(Number(item?.priceAdjustment)).toBe(200, 'quotation_items.price_adjustment snapshots the add-on')
-      expect(Number(item?.amount)).toBe(taxable, 'the taxable amount includes addOn ÷ 1.03 once')
-      expect(Number(stored?.grandTotal)).toBe(2200, 'the customer pays ₹2,000 + ₹200 once')
+      expect(Number(item?.amount)).toBe(taxable, 'the taxable amount includes the ex-GST add-on once')
+      expect(Number(stored?.grandTotal)).toBe(2206, 'the customer pays fixed + add-on + GST once')
     } finally {
       if (productId) await request.delete(`/api/v1/db/products/${productId}`, { headers })
     }

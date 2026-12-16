@@ -108,15 +108,28 @@ describe('normalizeInvoiceItems (invoice line pricing)', () => {
     assert.equal(zeroManaged[0].silverRate, 92.5)
   })
 
-  test('the GST-inclusive variant add-on enters the taxable amount once', () => {
+  test('the ex-GST variant add-on enters the taxable amount once', () => {
     const [row] = dbRoutes.normalizeInvoiceItems([
       { product: 'Ring', sku: 'R-ADD', qty: 2, weight: 10, silverRate: 100, makingCharge: 0, priceAdjustment: 200 },
     ])
     assert.equal(row.priceAdjustment, 200)
-    // 10 g × ₹100 + (2 × ₹200 ÷ 1.03) = 1000 + 388.35.
-    assert.equal(row.amount, 1388.35)
-    // 3% GST puts exactly the ₹400 add-on back on top of the base.
-    assert.equal(quotations.computeTotals([row], 3, 0).grandTotal, 1430)
+    // 10 g × ₹100 + (2 × ₹200) = 1000 + 400.
+    assert.equal(row.amount, 1400)
+    // 3% GST is charged on the whole taxable subtotal, add-on included.
+    assert.equal(quotations.computeTotals([row], 3, 0).grandTotal, 1442)
+  })
+
+  test('the verification example: 5g × ₹306 + 5g × ₹20 + ₹200 add-on @ 3%', () => {
+    const [row] = dbRoutes.normalizeInvoiceItems(
+      [{ product: 'Verify Ring', sku: 'INV-VERIFY', qty: 1, weight: 5, silverRate: 306, makingCharge: 20, priceAdjustment: 200 }],
+      306,
+    )
+    assert.equal(row.amount, 1830)
+    assert.equal(row.tax, 54.9)
+    const totals = quotations.computeTotals([row], 3, 0)
+    assert.equal(totals.subtotal, 1830)
+    assert.equal(totals.gstAmount, 54.9)
+    assert.equal(totals.grandTotal, 1884.9)
   })
 
   test('line tax is recomputed server-side and a tampered client tax is ignored', () => {
@@ -129,36 +142,36 @@ describe('normalizeInvoiceItems (invoice line pricing)', () => {
     assert.equal(rows[0].tax, 18, 'tax = round2(amount × header GST rate), never the client value')
   })
 
-  test('a non-3% invoice backs its add-on out at its own rate and taxes the line the same way', () => {
+  test('a non-3% invoice adds the ex-GST add-on directly and taxes the line the same way', () => {
     const [row] = dbRoutes.normalizeInvoiceItems(
       [{ product: 'Ring', sku: 'R-ADD5', qty: 2, weight: 10, silverRate: 100, makingCharge: 0, priceAdjustment: 315, tax: 9999 }],
       100,
       5,
     )
-    // ₹315 incl. 5% GST = ₹300 taxable per add-on unit; 2 units = ₹600.
-    assert.equal(row.amount, 1600)
-    assert.equal(row.tax, 80)
+    // ₹315 ex-GST per add-on unit; 2 units = ₹630, on top of the ₹1000 base.
+    assert.equal(row.amount, 1630)
+    assert.equal(row.tax, 81.5)
   })
 
-  test('a piece-rate line backs out its fixed rate at 3% and only its add-on at the invoice rate', () => {
+  test('a piece-rate line backs out its fixed rate at 3% and adds the ex-GST add-on', () => {
     const rows = dbRoutes.applyPieceRateItems(
       [{ product: 'Bangle', sku: 'BLG-12', qty: 2, amount: 0, tax: 9999 }],
       new Map([['blg-12', { fixed: 450, addOn: 224 }]]),
       12,
     )
-    // ₹450 × 2 ÷ 1.03 = ₹873.79 of catalogue value; ₹224 × 2 incl. 12% GST
-    // = ₹400 of add-on. The client-supplied tax is always recomputed.
-    assert.equal(rows[0].amount, 1273.79)
-    assert.equal(rows[0].tax, 152.85)
+    // ₹450 × 2 ÷ 1.03 = ₹873.79 of catalogue value; ₹224 × 2 ex-GST = ₹448.
+    // The client-supplied tax is always recomputed at the invoice rate.
+    assert.equal(rows[0].amount, 1321.79)
+    assert.equal(rows[0].tax, 158.61)
   })
 
-  test('a non-3% quotation backs its add-on out at the quotation rate', () => {
+  test('a non-3% quotation adds the ex-GST add-on directly to the taxable amount', () => {
     const [row] = quotations.normalizeQuotationItems([
       { product: 'Ring', sku: 'Q-ADD12', qty: 1, weight: 10, silverRate: 100, makingCharge: 0, priceAdjustment: 336 },
-    ], 12)
-    // ₹336 incl. 12% GST = ₹300 taxable, so the ₹1200 base + ₹300 = ₹1500.
-    assert.equal(row.amount, 1300)
-    assert.equal(quotations.computeTotals([row], 12, 0).grandTotal, 1456)
+    ])
+    // ₹336 ex-GST, so the ₹1000 base + ₹336 = ₹1336 taxable.
+    assert.equal(row.amount, 1336)
+    assert.equal(quotations.computeTotals([row], 12, 0).grandTotal, 1496.32)
   })
 })
 
@@ -181,14 +194,14 @@ describe('applyPieceRateItems (piece-rate invoice lines)', () => {
     assert.equal(rows[0].amount, 323.63)
   })
 
-  test('folds the GST-inclusive add-on into the fixed price before backing out GST', () => {
+  test('adds the ex-GST add-on on top of the backed-out fixed price', () => {
     const rows = dbRoutes.applyPieceRateItems(
       [{ product: 'Bangle', sku: 'BLG-002', qty: 3, weight: 12, silverRate: 92.5, makingCharge: 200, amount: 1310 }],
       new Map([['blg-002', { fixed: 450, addOn: 100 }]]),
     )
     assert.equal(rows[0].priceAdjustment, 100)
-    assert.equal(rows[0].amount, 1601.94) // (450 + 100) × 3 ÷ 1.03
-    assert.equal(quotations.computeTotals(rows, 3, 0).grandTotal, 1650)
+    assert.equal(rows[0].amount, 1610.68) // 450 × 3 ÷ 1.03 + 100 × 3
+    assert.equal(quotations.computeTotals(rows, 3, 0).grandTotal, 1659)
   })
 
   test('leaves non piece-rate lines untouched', () => {
@@ -265,7 +278,7 @@ describe('pieceRateMapFor (variant SKU resolution)', () => {
       ],
       rates,
     )
-    assert.equal(row.amount, 4271.84, '(₹2,000 + ₹200) × 2 ÷ 1.03 — never 400 g × (105 + 20)')
+    assert.equal(row.amount, 4283.5, '₹2,000 × 2 ÷ 1.03 + ₹200 × 2 — never 400 g × (105 + 20)')
     assert.equal(row.priceAdjustment, 200)
     assert.equal(row.silverRate, 0)
     assert.equal(row.makingCharge, 0)
@@ -284,13 +297,24 @@ describe('quotation normalization and totals', () => {
     assert.equal(rows[0].makingCharge, 150)
   })
 
-  test('preserves the GST-inclusive add-on on weight lines', () => {
+  test('adds the ex-GST add-on on quotation weight lines', () => {
     const [row] = quotations.normalizeQuotationItems([
       { product: 'Ring', sku: 'R-ADD', qty: 1, weight: 10.5, silverRate: 92.5, makingCharge: 150, priceAdjustment: 200 },
     ])
     assert.equal(row.priceAdjustment, 200)
-    assert.equal(row.amount, 2740.42, '2546.25 + 200 ÷ 1.03')
-    assert.equal(quotations.computeTotals([row], 3, 0).grandTotal, 2822.63)
+    assert.equal(row.amount, 2746.25, '2546.25 + 200')
+    assert.equal(quotations.computeTotals([row], 3, 0).grandTotal, 2828.64)
+  })
+
+  test('the verification example: 5g × ₹306 + 5g × ₹20 + ₹200 add-on @ 3%', () => {
+    const [row] = quotations.normalizeQuotationItems([
+      { product: 'Verify Ring', sku: 'Q-VERIFY', qty: 1, weight: 5, silverRate: 306, makingCharge: 20, priceAdjustment: 200 },
+    ])
+    assert.equal(row.amount, 1830)
+    const totals = quotations.computeTotals([row], 3, 0)
+    assert.equal(totals.subtotal, 1830)
+    assert.equal(totals.gstAmount, 54.9)
+    assert.equal(totals.grandTotal, 1884.9)
   })
 
   test('rounds once at the end for both paths with the new formula', () => {

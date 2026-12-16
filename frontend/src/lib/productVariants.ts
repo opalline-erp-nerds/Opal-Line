@@ -120,26 +120,27 @@ export function variantAddOn(v: VariantPriceFields): number {
 }
 
 /**
- * Price to show/charge for a variant: base + add-on. Never reads `sellingPrice`
- * when an explicit add-on exists — the stored effective price must not be
- * added a second time on re-open/re-save.
+ * Price to show/charge for a variant: the GST-inclusive base plus the EX-GST
+ * add-on put back with 3% GST (`base + addOn × 1.03`). Never reads
+ * `sellingPrice` when an explicit add-on exists — the stored effective price
+ * must not be added a second time on re-open/re-save.
  */
 export function variantEffectivePrice(
   basePrice: number | null | undefined,
   variant: VariantPriceFields,
 ): number {
   const base = Number.isFinite(Number(basePrice)) ? Number(basePrice) : 0
-  return Math.round((base + variantAddOn(variant)) * 100) / 100
+  return Math.round((base + variantAddOn(variant) * 1.03) * 100) / 100
 }
 
 /**
  * Final price of a variant, mirroring the backend push rule
  * (backend/src/shopify.ts → variantPushPrice): a real option row is the ERP
- * selling price (base) plus the row's additional amount (base 618 + add-on
- * 200 → 818), while a "Default Title" mirror row prices from the base alone —
- * adding its stored value would double the product. The stored numbers are
- * never rewritten here, so re-reading after an edit or sync always re-derives
- * the same final price.
+ * GST-inclusive base plus the row's EX-GST additional amount put back with 3%
+ * GST (base 618 + add-on 200 → 824), while a "Default Title" mirror row prices
+ * from the base alone — adding its stored value would double the product. The
+ * stored numbers are never rewritten here, so re-reading after an edit or sync
+ * always re-derives the same final price.
  */
 export function variantFinalPrice(
   basePrice: number | null | undefined,
@@ -149,7 +150,7 @@ export function variantFinalPrice(
   const base = Number.isFinite(Number(basePrice)) ? Number(basePrice) : 0
   if (isDefaultVariantName(variantName)) return Math.round(base * 100) / 100
   const additional = Number.isFinite(Number(additionalPrice)) ? Number(additionalPrice) : 0
-  return Math.round((base + additional) * 100) / 100
+  return Math.round((base + additional * 1.03) * 100) / 100
 }
 
 /**

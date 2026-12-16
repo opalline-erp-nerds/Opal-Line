@@ -478,10 +478,11 @@ test(
       assert.deepEqual(
         payload.variants.map((v: any) => [v.option1, v.sku, v.price]),
         [
-          // Variant rows store ADDITIONAL amounts over the base selling price
-          // (1000): the push sends base + add-on, never the add-on alone.
-          ['S', 'MOCK-SYNC-001-S', '1950.00'],
-          ['M', 'MOCK-SYNC-001-M', '2050.00'],
+          // Variant rows store EX-GST ADDITIONAL amounts over the base selling
+          // price (1000): the push sends base + add-on × 1.03, never the
+          // add-on alone and never without its GST.
+          ['S', 'MOCK-SYNC-001-S', '1978.50'],
+          ['M', 'MOCK-SYNC-001-M', '2081.50'],
         ],
         'one variant per option value, with per-variant SKU and base + additional price',
       )
@@ -540,7 +541,7 @@ test(
         .update(s.products)
         .set({ collection: 'Chains', stock: 9, options: [{ name: 'Size', values: ['S', 'M', 'L'] }] })
         .where(eq(s.products.id, p1))
-      await db.update(s.productVariants).set({ sellingPrice: 1100 }).where(eq(s.productVariants.id, pulledM.id))
+      await db.update(s.productVariants).set({ sellingPrice: 2133, priceAdjustment: 1100 }).where(eq(s.productVariants.id, pulledM.id))
       const vL = randomUUID()
       await db.insert(s.productVariants).values({
         id: vL,
@@ -548,7 +549,8 @@ test(
         title: 'L',
         optionValues: ['L'],
         sku: 'MOCK-SYNC-001-L',
-        sellingPrice: 1150,
+        sellingPrice: 2184.5,
+        priceAdjustment: 1150,
         stock: 4,
         status: 'active',
       })
@@ -567,9 +569,9 @@ test(
       const putBySku = new Map<string, any>(variantPut.variants.map((v: any): [string, any] => [String(v.sku), v]))
       assert.equal(putBySku.get('MOCK-SYNC-001-S')?.id, idS, 'existing variant matched back by SKU')
       assert.equal(putBySku.get('MOCK-SYNC-001-M')?.id, idM)
-      assert.equal(putBySku.get('MOCK-SYNC-001-M')?.price, '2100.00', 'edited variant additional pushed as base 1000 + 1100')
+      assert.equal(putBySku.get('MOCK-SYNC-001-M')?.price, '2133.00', 'edited variant additional pushed as base 1000 + 1100 × 1.03')
       assert.equal(putBySku.get('MOCK-SYNC-001-L')?.id, undefined, 'new combination arrives without an id')
-      assert.equal(mock.variantBySku('MOCK-SYNC-001-L').price, '2150.00', 'mock listing grew the L variant (1000 + 1150)')
+      assert.equal(mock.variantBySku('MOCK-SYNC-001-L').price, '2184.50', 'mock listing grew the L variant (1000 + 1150 × 1.03)')
 
       const chainsId = mock.collectionIdByTitle('Chains')
       assert.deepEqual(
@@ -594,14 +596,14 @@ test(
       )
 
       // ── Phase 5: PRICE push ────────────────────────────────────────────
-      await db.update(s.productVariants).set({ sellingPrice: 1200 }).where(eq(s.productVariants.id, pulledM.id))
+      await db.update(s.productVariants).set({ sellingPrice: 2236, priceAdjustment: 1200 }).where(eq(s.productVariants.id, pulledM.id))
       const priceRes = await shopify.pushProductPriceToShopify(p1)
       assert.equal(priceRes.ok, true, `price push failed: ${priceRes.errors.join('; ')}`)
       assert.equal(priceRes.updated, 2, 'both variants matched by SKU on the listing')
       const mPut = mock.calls.find((c) => c.method === 'PUT' && c.path === `variants/${idM}`)
       assert.ok(mPut, 'PUT /variants/:id sent for the M variant')
-      assert.equal(mPut.body.variant.price, '2200.00')
-      assert.equal(mock.variantBySku('MOCK-SYNC-001-M').price, '2200.00', 'listing carries the new price (base 1000 + 1200)')
+      assert.equal(mPut.body.variant.price, '2236.00')
+      assert.equal(mock.variantBySku('MOCK-SYNC-001-M').price, '2236.00', 'listing carries the new price (base 1000 + 1200 × 1.03)')
 
       // ── Phase 6: INVENTORY push ────────────────────────────────────────
       await db.update(s.productVariants).set({ stock: 7 }).where(eq(s.productVariants.id, pulledM.id))
@@ -627,7 +629,7 @@ test(
       const finalBySku = new Map(finalVariants.map((v: any) => [v.sku, v]))
       assert.equal(finalVariants.length, 2)
       assert.equal(finalBySku.get('MOCK-SYNC-001-M')?.stock, 7)
-      assert.equal(finalBySku.get('MOCK-SYNC-001-M')?.sellingPrice, 1200)
+      assert.equal(finalBySku.get('MOCK-SYNC-001-M')?.sellingPrice, 2236)
       assert.equal(finalBySku.get('MOCK-SYNC-001-S')?.stock, 2)
       assert.equal(finalBySku.get('MOCK-SYNC-001-S')?.sellingPrice, 950)
       assert.equal(finalBySku.get('MOCK-SYNC-001-M')?.id, pulledM.id, 'merge pull keeps variant row ids when Shopify variant ids match')

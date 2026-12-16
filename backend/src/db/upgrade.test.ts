@@ -326,9 +326,11 @@ test('upgrade restores the full purchase schema on a pre-purchase database', asy
       )
       assert.equal(legacyVariant?.title, 'Red')
       assert.deepEqual(legacyVariant?.option_values, ['Red'])
-      // A pre-add-on row's legacy price becomes the dedicated add-on column,
-      // and selling_price is rebuilt as the EFFECTIVE price above its parent.
-      assert.equal(Number(legacyVariant?.price_adjustment), 100)
+      // A pre-add-on row's legacy GST-INCLUSIVE price (100) is converted to the
+      // EX-GST unit the dedicated column now stores (100 ÷ 1.03 = 97.09), and
+      // selling_price is rebuilt as the EFFECTIVE price above its parent — the
+      // customer-facing price stays exactly where the legacy row left it (1100).
+      assert.equal(Number(legacyVariant?.price_adjustment), 97.09)
       assert.equal(Number(legacyVariant?.selling_price), 1100)
 
       // The backfill is guarded by `price_adjustment IS NULL`, so running the
@@ -339,8 +341,8 @@ test('upgrade restores the full purchase schema on a pre-purchase database', asy
       const [afterSecondBoot] = await sql.unsafe(
         `select selling_price, price_adjustment from product_variants where id = 'VAR-LEGACY'`,
       )
-      assert.equal(Number(afterSecondBoot?.price_adjustment), 100, 're-bootstrap must not add the add-on again')
-      assert.equal(Number(afterSecondBoot?.selling_price), 1100, 'the effective price must stay base + add-on')
+      assert.equal(Number(afterSecondBoot?.price_adjustment), 97.09, 're-bootstrap must not re-convert the add-on')
+      assert.equal(Number(afterSecondBoot?.selling_price), 1100, 'the effective price must stay base + add-on × 1.03')
 
       // …and products.created_at must be widened back to a full timestamp:
       // day granularity tied every same-day product, so "newest first" was

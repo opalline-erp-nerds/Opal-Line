@@ -15,6 +15,7 @@
  * that total by the quantity again (the qty-3 → 9x double count).
  */
 import { invoiceTotals, roundMoney } from './invoiceTotals'
+import { pieceRateTaxableAmount, taxableAddOn } from './variantPricing'
 
 /** Standard GST rate for silver jewellery. */
 export const ORDER_GST_RATE = 3
@@ -27,7 +28,7 @@ export interface OrderItemInput {
   price?: number
   /** The exact variant the line sold, when the product has variants. */
   variantId?: string | null
-  /** The variant's GST-inclusive "Add to price (₹)" delta. */
+  /** The variant's EX-GST "Add to price (₹)" delta. */
   priceAdjustment?: number | string | null
   /** Weight per piece (g) entered on the order form; only fills a product with no configured weight. */
   netWeight?: number | null
@@ -50,7 +51,7 @@ export interface ValidatedOrderItem extends OrderItemInput {
 export interface PricedOrderItem {
   /** PER-UNIT, GST-inclusive — see the module comment. */
   price: number
-  /** The GST-inclusive variant add-on carried by this line. */
+  /** The ex-GST variant add-on carried by this line. */
   priceAdjustment: number
   quantity: number
   netWeight: number
@@ -123,7 +124,7 @@ export function buildPricedOrder<T extends OrderItemInput>(
 
   // Canonical formula (same as invoices):
   //   weight      = netWeight × qty
-  //   silverValue = weight × silverRate
+  //   silverValue = weight × silverRate + addOn × qty   (add-on is ex-GST)
   //   makingValue = weight × makingChargePerGram
   //   amount      = silverValue + makingValue (line total, ex-GST)
   //   grandTotal  = Σ amount + 3% GST
@@ -158,21 +159,21 @@ export function buildPricedOrder<T extends OrderItemInput>(
         ? Math.round(netWeight * qty * 1000) / 1000
         : 0
 
-    // ── Piece Rate: the fixed ₹/pc IS the per-unit price. The silver-weight
+    // ── Piece Rate: the fixed ₹/pc IS the catalogue base. The silver-weight
     //    arithmetic below never runs for such a line — a ₹2,000/pc toy with a
-    //    200 g net weight used to arrive as 200 × (rate + making). The stored
-    //    `price` stays the catalogue's fixed figure (which is what the dialog
-    //    shows and what Σ price × qty re-derives the order value from), and the
-    //    taxable amount is that GST-inclusive price backed out — with the whole
-    //    amount in silverValue and makingValue 0, the same shape
-    //    `buildManualInvoiceLines` bills price-only lines from, so the header
-    //    sums and the invoice raised from this order stay consistent.
+    //    200 g net weight used to arrive as 200 × (rate + making). The fixed
+    //    rate stays GST-inclusive and is backed out at 3%; the ex-GST add-on is
+    //    added to that taxable base, with the whole amount in silverValue and
+    //    makingValue 0, the same shape `buildManualInvoiceLines` bills
+    //    price-only lines from, so the header sums and the invoice raised from
+    //    this order stay consistent.
     const pieceRate = product.pieceRate
     if (pieceRate != null) {
-      // Fixed ₹/pc is GST-inclusive, so is the add-on: the whole unit price is
-      // backed out to a taxable amount before the 3% is added back by totals.
-      const unitPrice = roundMoney(pieceRate + addOn)
-      const amount = qty > 0 ? roundMoney((unitPrice * qty) / (1 + ORDER_GST_RATE / 100)) : 0
+      // Fixed ₹/pc is GST-inclusive; the add-on is ex-GST and gets GST charged
+      // on top of it. The stored per-unit `price` is the GST-inclusive figure
+      // the dialog shows and Σ price × qty re-derives the order value from.
+      const unitPrice = roundMoney(pieceRate + addOn * (1 + ORDER_GST_RATE / 100))
+      const amount = qty > 0 ? pieceRateTaxableAmount(pieceRate, addOn, qty) : 0
       return {
         ...li,
         price: unitPrice,
@@ -190,11 +191,11 @@ export function buildPricedOrder<T extends OrderItemInput>(
 
     const itemSilverRate = weight > 0 ? silverRate : 0
     const itemMakingCharge = weight > 0 ? makingChargePerGram : 0
-    // The add-on is an amount ON TOP of a GST-inclusive selling price. Back it
-    // out of the taxable value exactly like the base: addOn × qty ÷ 1.03. It
-    // is carried in silverValue so subtotal = Σ silverValue + makingValue.
-    const taxableAddOn = qty > 0 ? roundMoney((addOn * qty) / (1 + ORDER_GST_RATE / 100)) : 0
-    const silverValue = roundMoney((weight > 0 ? weight * itemSilverRate : 0) + taxableAddOn)
+    // The add-on is EX-GST: addOn × qty enters the taxable value directly and
+    // GST is charged on top. It is carried in silverValue so
+    // subtotal = Σ silverValue + makingValue.
+    const addOnTaxable = qty > 0 ? taxableAddOn(addOn, qty) : 0
+    const silverValue = roundMoney((weight > 0 ? weight * itemSilverRate : 0) + addOnTaxable)
     const makingValue = weight > 0 ? roundMoney(weight * itemMakingCharge) : 0
     const amount = roundMoney(silverValue + makingValue)
     // Same GST-inclusive line price the Shopify draft order receives, split

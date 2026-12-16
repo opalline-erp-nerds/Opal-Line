@@ -1,20 +1,19 @@
 /**
  * Shared "Add to price (₹)" tax math for every sales document.
  *
- * The add-on is a GST-INCLUSIVE amount on top of the GST-inclusive selling
- * price. It must therefore be backed out of the taxable value exactly once:
+ * The add-on is EX-GST: it is added directly to the taxable subtotal and the
+ * document's GST is charged on top of it. It must never be divided back out:
  *
- *   weight-rated line: taxable = weight × (silver + making) + addOn × qty ÷ (1 + rate/100)
- *   piece-rate line:   fixed × qty ÷ 1.03 + addOn × qty ÷ (1 + rate/100)
+ *   weight-rated line: taxable = weight × (silver + making) + addOn × qty
+ *   piece-rate line:   taxable = fixed × qty ÷ 1.03 + addOn × qty
  *
- * The document's rate applies ONLY to the add-on: it is a customer-chosen
- * GST-inclusive top-up and a 5/12/18% invoice must put back exactly what it
- * removed. The fixed ₹/pc of a Piece Rate Product is stored 3%-inclusive and
- * is always backed out at 3% — repricing it at the header rate silently
- * inflates the catalogue price. 3% is also the fallback for legacy callers
- * with no document rate. Header totals then put GST back with `invoiceTotals`
- * (discount off the grand total). Never add the add-on to a stored per-unit
- * `price` a second time: that price already contains it.
+ * The fixed ₹/pc of a Piece Rate Product is stored 3%-inclusive and is always
+ * backed out at 3% — repricing it at the header rate silently inflates the
+ * catalogue price. 3% is also the fallback for legacy callers with no document
+ * rate. Header totals then put GST back with `invoiceTotals` (discount off the
+ * grand total). Never add the add-on to a stored per-unit `price` a second
+ * time: that price already contains the GST-inclusive base plus the GST-inclusive
+ * add-on.
  */
 import { roundMoney } from './invoiceTotals'
 
@@ -27,60 +26,54 @@ function number(value: unknown): number {
 }
 
 /** The add-on's share of a LINE's taxable (ex-GST) value. */
-export function taxableAddOn(addOn: unknown, qty: unknown, gstRate: number = SALES_GST_RATE): number {
+export function taxableAddOn(addOn: unknown, qty: unknown): number {
   const count = Math.max(0, Math.floor(number(qty)))
   if (count === 0) return 0
-  return roundMoney((roundMoney(number(addOn)) * count) / (1 + gstRate / 100))
+  return roundMoney(roundMoney(number(addOn)) * count)
 }
 
-/** Taxable total for a weight-rated line, including its GST-inclusive add-on. */
+/** Taxable total for a weight-rated line, including its ex-GST add-on. */
 export function weightTaxableAmount(
   weight: unknown,
   silverRatePerGram: unknown,
   makingChargePerGram: unknown,
   addOn: unknown,
   qty: unknown,
-  gstRate: number = SALES_GST_RATE,
 ): number {
   const grams = Math.max(0, number(weight))
   return roundMoney(
     grams * number(silverRatePerGram) +
     grams * number(makingChargePerGram) +
-    taxableAddOn(addOn, qty, gstRate),
+    taxableAddOn(addOn, qty),
   )
 }
 
 /**
  * Taxable total for a Piece Rate line. The catalogue's fixed ₹/pc is always
- * 3%-inclusive; only the customer-chosen add-on follows the document's rate.
+ * 3%-inclusive; the variant add-on is ex-GST and rides on top of that backed-out
+ * base.
  */
 export function pieceRateTaxableAmount(
   fixedRate: unknown,
   addOn: unknown,
   qty: unknown,
-  gstRate: number = SALES_GST_RATE,
 ): number {
   const count = Math.max(0, Math.floor(number(qty)))
   const fixed = roundMoney((number(fixedRate) * count) / 1.03)
-  const addOnTaxable = taxableAddOn(addOn, count, gstRate)
-  // Keep the historical single-rounding result when the rates agree (the
-  // common 3% case), so existing documents stay byte-for-byte identical.
-  return gstRate === SALES_GST_RATE
-    ? roundMoney((number(fixedRate) + roundMoney(number(addOn))) * count / 1.03)
-    : roundMoney(fixed + addOnTaxable)
+  return roundMoney(fixed + taxableAddOn(addOn, count))
 }
 
 /**
  * Split already-computed line amounts into the invoice header's silver/making
- * components so `silverValue + makingCharge === subtotal` still holds once a
- * GST-inclusive add-on (or a fixed piece rate) is on the line.
+ * components so `silverValue + makingCharge === subtotal` still holds once an
+ * ex-GST add-on (or a fixed piece rate) is on the line.
  *
  * A weight line whose amount reconciles with `weight × (rate + making) + the
  * taxable add-on` keeps its natural split; everything else (piece-rate and
  * hand-typed fallback lines) is reported wholly as silver value, matching the
  * zero-weight convention in orderPricing.ts.
  */
-export function invoiceComponentTotals(items: Array<Record<string, unknown>>, gstRate: number = SALES_GST_RATE) {
+export function invoiceComponentTotals(items: Array<Record<string, unknown>>) {
   let silverValue = 0
   let makingCharge = 0
   for (const item of items) {
@@ -90,7 +83,7 @@ export function invoiceComponentTotals(items: Array<Record<string, unknown>>, gs
     const makingPerGram = number(item.makingCharge)
     const addOn = roundMoney(number(item.priceAdjustment))
     const amount = roundMoney(number(item.amount))
-    const taxableAddOnValue = taxableAddOn(addOn, qty, gstRate)
+    const taxableAddOnValue = taxableAddOn(addOn, qty)
     const naturalAmount = roundMoney(weight * rate + weight * makingPerGram + taxableAddOnValue)
     if (Math.abs(amount - naturalAmount) <= 0.02 && (weight > 0 || rate > 0 || makingPerGram > 0)) {
       silverValue = roundMoney(silverValue + weight * rate + taxableAddOnValue)

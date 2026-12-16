@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   parseQuotationQty,
+  quotationFixedRateFromAmount,
   quotationLineAmount,
   quotationLineIssues,
   quotationLineWeight,
@@ -38,6 +39,34 @@ test('piece-rate lines bill the GST-inclusive fixed rate × qty backed out of ta
     quotationLineAmount({ qty: 3, netWeight: 12, silverRatePerGram: 92.5, makingChargePerGram: 200, fixedPieceRate: 450 }),
     1310.68,
   )
+})
+
+test('quotationFixedRateFromAmount inverts the piece-rate line at ANY document GST rate', () => {
+  // Storage: amount = round(fixed × qty ÷ 1.03) + addOn × qty. The document
+  // GST rate never enters that formula, so the inverse must not either — the
+  // old `× (1 + gst/100)` recovery returned 489.32 instead of 450 on a 12% quote.
+  const cases = [
+    { fixed: 450, qty: 3, addOn: 0 },
+    { fixed: 450, qty: 3, addOn: 200 },
+    { fixed: 2000, qty: 1, addOn: 200 },
+    { fixed: 99.99, qty: 7, addOn: 12.5 },
+  ]
+  for (const c of cases) {
+    const amount = quotationLineAmount({
+      qty: c.qty, netWeight: 0, silverRatePerGram: 0, makingChargePerGram: 0,
+      fixedPieceRate: c.fixed, priceAdjustment: c.addOn,
+    })
+    assert.equal(
+      quotationFixedRateFromAmount(amount, c.qty, c.addOn),
+      round2Of(c.fixed),
+      `round-trips fixed ${c.fixed} × qty ${c.qty} + add-on ${c.addOn}`,
+    )
+  }
+  // The document rate is not even a parameter: a 12% quotation recovers the
+  // same fixed rate a 3% one does (the old formula multiplied by 1.12 here).
+  assert.equal(quotationFixedRateFromAmount(1310.68, 3, 0), 450)
+  // A corrupt amount below the add-on total clamps to 0, never negative.
+  assert.equal(quotationFixedRateFromAmount(100, 3, 200), 0)
 })
 
 test('rounds to the paisa like round2 does (single rounding, at the end)', () => {
@@ -80,26 +109,38 @@ test('totals with piece-rate and silver-rate lines mixed', () => {
   assert.equal(totals.grandTotal, 3522.64) // 3420.04 × 1.03 = 3522.6412 → .64
 })
 
-test('a variant add-on is GST-inclusive on a weight line', () => {
+test('a variant add-on is ex-GST on a weight line', () => {
   const amount = quotationLineAmount({
     qty: 1, netWeight: 10.5, silverRatePerGram: 92.5,
     makingChargePerGram: 150, fixedPieceRate: 0, priceAdjustment: 200,
   })
-  assert.equal(amount, 2740.42) // 2546.25 + 200 ÷ 1.03
+  assert.equal(amount, 2746.25) // 2546.25 + 200
   assert.equal(quotationTotals([{
     qty: 1, netWeight: 10.5, silverRatePerGram: 92.5,
     makingChargePerGram: 150, fixedPieceRate: 0, priceAdjustment: 200,
-  }], 3, 0).grandTotal, 2822.63)
+  }], 3, 0).grandTotal, 2828.64)
 })
 
-test('a piece-rate add-on folds into the fixed rate before backing out GST', () => {
+test('a piece-rate add-on is added on top of the backed-out fixed rate', () => {
   assert.equal(
     quotationLineAmount({
       qty: 3, netWeight: 12, silverRatePerGram: 92.5,
       makingChargePerGram: 200, fixedPieceRate: 450, priceAdjustment: 200,
     }),
-    1893.20, // (450 + 200) × 3 ÷ 1.03
+    1910.68, // 450 × 3 ÷ 1.03 + 200 × 3
   )
+})
+
+test('the verification example: 5g × ₹306 + 5g × ₹20 + ₹200 add-on @ 3%', () => {
+  const line = {
+    qty: 1, netWeight: 5, silverRatePerGram: 306,
+    makingChargePerGram: 20, fixedPieceRate: 0, priceAdjustment: 200,
+  }
+  assert.equal(quotationLineAmount(line), 1830)
+  const totals = quotationTotals([line], 3, 0)
+  assert.equal(totals.subtotal, 1830)
+  assert.equal(totals.gstAmount, 54.9)
+  assert.equal(totals.grandTotal, 1884.9)
 })
 
 test('an add-on alone still cannot price a weight line', () => {

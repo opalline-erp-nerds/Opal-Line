@@ -23,6 +23,7 @@ import { recordAudit } from './activity'
 import { listLocationMappings, resolveErpLocationForShopify } from './shopifyLocations'
 import { importedErpStatus } from './shopifyOrderPipeline'
 import { applyStockMovement, resolveMovementLocation, setStockTotalTo } from './stock'
+import { SALES_GST_RATE } from './variantPricing'
 function escapeHtml(str: string): string {
   return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 }
@@ -1345,7 +1346,7 @@ export async function mergeProductVariantsFromShopify(
             ? prior.sellingPrice
             : adopted == null
               ? Number(v.price) || prior.sellingPrice
-              : round2(Number(basePrice || 0) + adopted)
+              : round2(Number(basePrice || 0) + adopted * (1 + SALES_GST_RATE / 100))
         const stock =
           preserve.stock && prior.stock != null
             ? prior.stock
@@ -1383,7 +1384,7 @@ export async function mergeProductVariantsFromShopify(
           barcode,
           shopifyVariantId,
           priceAdjustment: additional,
-          sellingPrice: additional == null ? null : round2(Number(basePrice || 0) + additional),
+          sellingPrice: additional == null ? null : round2(Number(basePrice || 0) + additional * (1 + SALES_GST_RATE / 100)),
           compareAtPrice: v.compareAtPrice != null && Number(v.compareAtPrice) > 0 ? Number(v.compareAtPrice) : null,
           costPrice: null,
           grossWeight: null,
@@ -1591,7 +1592,7 @@ export async function syncProductsToDb(options: SyncProductsToDbOptions = {}): P
                   sku,
                   barcode,
                   priceAdjustment: additional,
-                  sellingPrice: additional == null ? null : round2(Number(basePrice || 0) + additional),
+                  sellingPrice: additional == null ? null : round2(Number(basePrice || 0) + additional * (1 + SALES_GST_RATE / 100)),
                   compareAtPrice: v.compareAtPrice != null && Number(v.compareAtPrice) > 0 ? Number(v.compareAtPrice) : null,
                   costPrice: null,
                   grossWeight: null,
@@ -1997,36 +1998,38 @@ export function exceedsShopifyPriceCap(value: unknown): boolean {
 /**
  * Final price pushed for a variant of a priced product.
  *
- * The ERP-calculated selling price is the BASE for every variant. The durable
- * delta lives in `product_variants.price_adjustment`, and `selling_price` is
- * now the EFFECTIVE price (base + delta). Rows saved before the dedicated
- * column still have the delta in `selling_price`, so that legacy shape is
- * accepted here too (base 618 + additional 200 → 818). The final price is
- * derived, never written back into the base, so repeated edits/syncs cannot
- * compound the add-on. Invalid inputs degrade to whatever is valid (both
- * invalid → 0), matching the "skip a price we cannot read" guards at each
- * call site.
+ * The ERP-calculated selling price is the GST-inclusive BASE for every
+ * variant. The durable delta lives in `product_variants.price_adjustment` and
+ * is EX-GST, so the customer-facing price adds 3% GST on top of it:
+ * base 618 + add-on 200 → 824. Rows saved before the dedicated column still
+ * have a delta in `selling_price`, so that legacy shape is accepted here too.
+ * The final price is derived, never written back into the base, so repeated
+ * edits/syncs cannot compound the add-on. Invalid inputs degrade to whatever
+ * is valid (both invalid → 0), matching the "skip a price we cannot read"
+ * guards at each call site.
  */
 export function finalVariantPrice(basePrice: unknown, additionalPrice: unknown): number {
   const base = Number(basePrice)
   const additional = Number(additionalPrice)
   const b = Number.isFinite(base) ? base : 0
   const a = Number.isFinite(additional) ? additional : 0
-  return Math.round((b + a) * 100) / 100
+  return Math.round((b + a * (1 + SALES_GST_RATE / 100)) * 100) / 100
 }
 
 /**
  * A listing adopted into the ERP for the FIRST time stores each variant price
  * as the additional amount over the parent's price (the parent takes the
  * listing's first-variant price), so the next push re-derives the store's own
- * numbers instead of adding them on top of themselves.
+ * numbers instead of adding them on top of themselves. The listing price is
+ * GST-inclusive, so the stored `priceAdjustment` is the EX-GST share of the
+ * delta: (listing − base) ÷ 1.03.
  */
 function adoptVariantAdditional(basePrice: unknown, listingPrice: unknown): number | null {
   const listing = Number(listingPrice)
   if (!Number.isFinite(listing) || listing <= 0) return null
   const base = Number(basePrice)
-  if (!Number.isFinite(base) || base <= 0) return listing
-  return Math.round((listing - base) * 100) / 100
+  if (!Number.isFinite(base) || base <= 0) return Math.round((listing / (1 + SALES_GST_RATE / 100)) * 100) / 100
+  return Math.round(((listing - base) / (1 + SALES_GST_RATE / 100)) * 100) / 100
 }
 
 /**
@@ -2050,9 +2053,10 @@ export function isDefaultVariantRow(title: unknown, optionValues: unknown): bool
  * this rule):
  *   - Default-Title mirror row → the BASE alone (its stored value is a legacy
  *     absolute price; adding it would double the product);
- *   - real option row          → base + `priceAdjustment`. Legacy rows without
- *     that column stored the add-on directly in `sellingPrice`, which is the
- *     fallback when no explicit delta is present.
+ *   - real option row          → base + `priceAdjustment` × 1.03, because the
+ *     add-on is EX-GST and the storefront price is GST-inclusive. Legacy rows
+ *     without that column stored the add-on directly in `sellingPrice`, which
+ *     is the fallback when no explicit delta is present.
  * When the base itself is unusable the stored row value is the only price we
  * have, so it is sent as-is (the old fallback).
  */
@@ -2422,8 +2426,8 @@ async function createShopifyProduct(local: LocalProductForPush): Promise<{
   const variantPayloads: Array<Record<string, string | number | boolean>> = hasVariants
     ? (local.variants ?? []).map((v) => {
         const entry: Record<string, string | number | boolean> = {}
-        // Base + add-on for a real option row (618 + 200 → 818.00); the
-        // Default-Title mirror prices from the base alone.
+        // Base + ex-GST add-on × 1.03 for a real option row (618 + 200 × 1.03
+        // → 824.00); the Default-Title mirror prices from the base alone.
         const final = variantPushPrice(price, v)
         if (final > 0) entry.price = final.toFixed(2)
         if (Number(v.compareAtPrice) > 0) entry.compare_at_price = Number(v.compareAtPrice).toFixed(2)
@@ -3748,7 +3752,7 @@ export async function applySilverRate(
       .from(schema.products)
     // Variants keep their own add-on across a rate change. Fetch them once for
     // the whole batch so their EFFECTIVE prices can be rebuilt from the NEW
-    // base instead of leaving a stale ₹618+₹200 = ₹818 behind.
+    // base instead of leaving a stale ₹618+₹200×1.03 = ₹824 behind.
     const variantRows = rows.length > 0
       ? await db
           .select({
@@ -3794,15 +3798,16 @@ export async function applySilverRate(
       await db.update(schema.products).set({ sellingPrice: newBase, silverRate: rate }).where(eq(schema.products.id, row.id))
       const variants = variantsByProduct.get(row.id) ?? []
       for (const v of variants) {
-        // The add-on is durable in priceAdjustment; legacy rows still have it
-        // in selling_price. Re-derive the effective price on the NEW base and
-        // never add again: base 700 + add-on 200 = ₹900, not 818 + 700.
+        // The add-on is durable in priceAdjustment (EX-GST); legacy rows still
+        // have it in selling_price. Re-derive the effective GST-inclusive price
+        // on the NEW base and never add again: base 700 + add-on 200 × 1.03 =
+        // ₹906, not 818 + 700.
         const addOn = isDefaultVariantRow(v.title, v.optionValues)
           ? 0
           : round2(Number(v.priceAdjustment ?? v.sellingPrice ?? 0) || 0)
         await db
           .update(schema.productVariants)
-          .set({ priceAdjustment: addOn, sellingPrice: round2(newBase + addOn) })
+          .set({ priceAdjustment: addOn, sellingPrice: round2(newBase + addOn * (1 + SALES_GST_RATE / 100)) })
           .where(eq(schema.productVariants.id, v.id))
       }
       try {
