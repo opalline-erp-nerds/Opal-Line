@@ -61,6 +61,7 @@ import type {
   StockTransferDetail,
   Supplier,
   SupplierLedger,
+  SupplierPurchases,
   SupplierSummary,
   SyncLog,
   TopCategory,
@@ -632,6 +633,8 @@ export const dbApi = {
   getSuppliers: () => list<Supplier>('/db/suppliers', PAGED),
   getSupplier: (id: string) => request<Supplier>(`/db/suppliers/${encodeURIComponent(id)}`),
   getSupplierSummary: () => request<SupplierSummary>('/db/suppliers/summary'),
+  getSupplierPurchases: (id: string) =>
+    request<SupplierPurchases>(`/db/suppliers/${encodeURIComponent(id)}/purchases`),
   getSupplierLedger: (id: string, range?: { from?: string; to?: string }) => {
     const query = new URLSearchParams()
     if (range?.from) query.set('from', range.from)
