@@ -143,7 +143,7 @@ const quickActions: { label: string; icon: LucideIcon; path: string; module: str
   { label: 'Sales Invoice', icon: FileText, path: '/sales/invoices', module: 'sales' },
   { label: 'Sales Order', icon: ListOrderedIcon, path: '/sales/orders', module: 'sales' },
   { label: 'Purchase', icon: ShoppingCart, path: '/purchase/orders', module: 'purchase' },
-  { label: 'Product', icon: Gem, path: '/inventory/products', module: 'inventory' },
+  { label: 'Product', icon: Gem, path: '/products', module: 'products' },
   { label: 'Customer', icon: Users, path: '/sales/customers', module: 'sales' },
   { label: 'Silver Rate', icon: Tag, path: '/silver-rate', module: 'silver-rate' },
   { label: 'Expense', icon: Wallet, path: '/accounts/expenses', module: 'accounts' },
@@ -243,7 +243,6 @@ export default function DashboardPage() {
       // Helper: if fulfilled, return value; if rejected, log error and return default
       const safe = (result: PromiseSettledResult<any>): any => {
         if (result.status === 'fulfilled') return result.value
-        console.error('Dashboard API error:', result.reason)
         return {}
       }
 
@@ -311,9 +310,11 @@ export default function DashboardPage() {
         setDbError(null)
       }
       setLoading(false)
-    }).catch((err) => {
-      if (!cancelled) setLoading(false)
-      console.error('Dashboard critical error:', err)
+    }).catch(() => {
+      if (!cancelled) {
+        setDbError('Database not reachable')
+        setLoading(false)
+      }
     })
     return () => {
       cancelled = true
@@ -517,7 +518,7 @@ export default function DashboardPage() {
                     title="Nothing to report yet"
                     description="Add products, set today's silver rate or create your first invoice — the dashboard fills up as you work."
                     action={
-                      <Button size="sm" variant="soft-primary" onClick={() => navigate('/inventory/products')}>
+                      <Button size="sm" variant="soft-primary" onClick={() => navigate('/products')}>
                         Add Products
                       </Button>
                     }
@@ -885,7 +886,7 @@ export default function DashboardPage() {
                     title="Stock levels look healthy"
                     description="Products at or below their reorder level will be flagged here."
                     action={
-                      <Button size="sm" variant="soft-primary" onClick={() => navigate('/inventory/products')}>
+                      <Button size="sm" variant="soft-primary" onClick={() => navigate('/products')}>
                         Manage Products
                       </Button>
                     }
@@ -1262,8 +1263,8 @@ function PaymentStatusPanel({
 }
 
 function QuickActions() {
-  const { hasPermission } = useAuth()
-  const filtered = quickActions.filter((a) => !a.module || hasPermission(a.module, 'view'))
+  const { hasPagePermission } = useAuth()
+  const filtered = quickActions.filter((a) => a.path === '#' || hasPagePermission(a.path, 'view'))
   return (
     <div className="flex flex-wrap items-center gap-2">
       {filtered.map((a) => (

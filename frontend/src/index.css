@@ -193,6 +193,12 @@
     font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
   }
 
+  select option:checked,
+  select option:hover {
+    background-color: #1f6e5c !important;
+    color: #fff !important;
+  }
+
   /* Global cursor affordances, so every clickable control — buttons, links,
      icons, dropdowns, tabs and nav items — shows a hand without each
      component having to declare it. Utilities still win, and non-interactive

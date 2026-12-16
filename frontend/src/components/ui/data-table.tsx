@@ -13,9 +13,9 @@ import {
   DropdownMenu,
   DropdownMenuTrigger,
   DropdownMenuContent,
+  DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
-  DropdownMenuCheckboxItem,
 } from './dropdown-menu'
 import { cn } from '@/lib/utils'
 import { appTableFeatures, type ColumnDef } from '@/lib/table'
@@ -28,10 +28,14 @@ interface DataTableProps<TData extends RowData> {
   loading?: boolean
   emptyMessage?: string
   className?: string
+  /** Extra classes for the table's scroll container (used when the table fills its parent). */
+  tableContainerClassName?: string
   initialVisibility?: ColumnVisibilityState
   /** Controlled visibility (persisted per page). Overrides internal state when provided. */
   columnVisibility?: ColumnVisibilityState
   onColumnVisibilityChange?: (v: ColumnVisibilityState) => void
+  /** Keep the header visible while the body scrolls. Other tables are unchanged. */
+  stickyHeader?: boolean
   onRowClick?: (row: TData) => void
   /** Called when a row is double-clicked (falls back to onRowClick when not provided). */
   onRowDoubleClick?: (row: TData) => void
@@ -54,9 +58,11 @@ function DataTableInner<TData extends RowData>({
   loading,
   emptyMessage = 'No records found',
   className,
+  tableContainerClassName,
   initialVisibility,
   columnVisibility: controlledVisibility,
   onColumnVisibilityChange,
+  stickyHeader = false,
   onRowClick,
   onRowDoubleClick,
   onSelectionChange,
@@ -95,9 +101,9 @@ function DataTableInner<TData extends RowData>({
   const hasHidableColumns = table.getAllLeafColumns().filter((c) => c.getCanHide()).length > 2
 
   return (
-    <div className={cn('w-full', className)}>
+    <div className={cn('w-full min-w-0', className)}>
       {hasHidableColumns && (
-        <div className="mb-2 flex justify-end">
+        <div className="mb-2 flex shrink-0 justify-end">
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button variant="outline" size="sm" className="gap-1.5">
@@ -110,25 +116,39 @@ function DataTableInner<TData extends RowData>({
               {table
                 .getAllLeafColumns()
                 .filter((c) => c.getCanHide())
-                .map((column) => (
-                  <DropdownMenuCheckboxItem
-                    key={column.id}
-                    checked={column.getIsVisible()}
-                    onCheckedChange={(v) => column.toggleVisibility(!!v)}
-                    onSelect={(e) => e.preventDefault()}
-                    className="text-xs"
-                  >
-                    {typeof column.columnDef.header === 'string' ? column.columnDef.header : column.id}
-                  </DropdownMenuCheckboxItem>
-                ))}
+                .map((column) => {
+                  const visible = column.getIsVisible()
+                  return (
+                    <DropdownMenuItem
+                      key={column.id}
+                      role="menuitemcheckbox"
+                      aria-checked={visible}
+                      onSelect={(e) => {
+                        e.preventDefault()
+                        column.toggleVisibility(!visible)
+                      }}
+                      className="gap-2 text-xs"
+                    >
+                      <span
+                        className={cn(
+                          'h-2 w-2 shrink-0 rounded-full border',
+                          visible ? 'border-[#1f6e5c] bg-[#1f6e5c]' : 'border-muted-foreground/40 bg-transparent',
+                        )}
+                      />
+                      <span className="truncate">
+                        {typeof column.columnDef.header === 'string' ? column.columnDef.header : column.id}
+                      </span>
+                    </DropdownMenuItem>
+                  )
+                })}
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
       )}
-      <Table>
-        <TableHeader>
+      <Table containerClassName={tableContainerClassName ?? (stickyHeader ? 'max-h-[420px]' : undefined)}>
+        <TableHeader className={stickyHeader ? 'sticky top-0 z-10 [&_th]:sticky [&_th]:top-0 [&_th]:z-10 [&_th]:bg-muted' : undefined}>
           {table.getHeaderGroups().map((headerGroup) => (
-            <TableRow key={headerGroup.id} className="bg-muted/30 hover:bg-muted/30">
+            <TableRow key={headerGroup.id} className={cn('hover:bg-muted/30', stickyHeader ? 'bg-muted' : 'bg-muted/30')}>
               {onSelectionChange && (
                 <TableHead className="w-10">
                   <input

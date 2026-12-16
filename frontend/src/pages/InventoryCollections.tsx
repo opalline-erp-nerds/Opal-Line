@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { FolderTree, Layers, Loader2, Lock, Pencil, Plus, Search, Tags } from 'lucide-react'
 import { PageHeader } from '@/components/ui/page-header'
 import { Button } from '@/components/ui/button'
@@ -7,15 +7,14 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Badge } from '@/components/ui/badge'
 import { Select } from '@/components/ui/select'
-import { DataTable } from '@/components/ui/data-table'
 import { AppDialog } from '@/components/ui/app-dialog'
 import { DialogFooter } from '@/components/ui/dialog'
+import { Skeleton } from '@/components/ui/skeleton'
 import { toast } from '@/components/ui/confirm'
 import { useAuth } from '@/auth/auth-context'
 import { dbApi } from '@/lib/api'
 import { categoryCode } from '@/lib/productCodes'
 import { cn } from '@/lib/utils'
-import type { ColumnDef } from '@/lib/table'
 import type { ProductCategory, ProductCollection } from '@/types'
 
 type CategoryDialogState =
@@ -24,9 +23,11 @@ type CategoryDialogState =
   | null
 
 const PRICING_LABEL: Record<string, string> = {
-  silver: 'Silver rate',
+  silver: 'Silver rate pricing',
   fixed: 'Fixed price',
 }
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
 
 /**
  * Inventory → Collections & Categories.
@@ -41,14 +42,15 @@ const PRICING_LABEL: Record<string, string> = {
  * follows.
  */
 export default function InventoryCollectionsPage() {
-  const { hasPermission } = useAuth()
-  const canCreate = hasPermission('inventory', 'create')
-  const canEdit = hasPermission('inventory', 'edit')
+  const { hasPagePermission } = useAuth()
+  const canCreate = hasPagePermission('/products/collections', 'create')
+  const canEdit = hasPagePermission('/products/collections', 'edit')
 
   const [collections, setCollections] = useState<ProductCollection[]>([])
   const [categories, setCategories] = useState<ProductCategory[]>([])
   const [selectedId, setSelectedId] = useState('')
   const [loading, setLoading] = useState(true)
+  const [categoriesLoading, setCategoriesLoading] = useState(false)
   const [query, setQuery] = useState('')
 
   // Rename dialog (only non-system collections can be renamed).
@@ -84,10 +86,12 @@ export default function InventoryCollectionsPage() {
       setCategories([])
       return
     }
+    setCategoriesLoading(true)
     dbApi
       .getProductCategories(collectionId)
       .then(setCategories)
       .catch(() => toast.error('Could not load categories'))
+      .finally(() => setCategoriesLoading(false))
   }, [])
 
   useEffect(() => {
@@ -102,6 +106,16 @@ export default function InventoryCollectionsPage() {
   const selected = useMemo(
     () => collections.find((c) => c.id === selectedId) ?? null,
     [collections, selectedId],
+  )
+
+  // Every total comes from the database counts returned by the collections API.
+  const totals = useMemo(
+    () => ({
+      collections: collections.length,
+      categories: collections.reduce((sum, c) => sum + (c.categoryCount ?? 0), 0),
+      products: collections.reduce((sum, c) => sum + (c.productCount ?? 0), 0),
+    }),
+    [collections],
   )
 
   const filtered = useMemo(() => {
@@ -138,6 +152,10 @@ export default function InventoryCollectionsPage() {
   }
 
   const openCreateCategory = () => {
+    if (!selectedId) {
+      toast.error('Choose a collection first')
+      return
+    }
     setCategoryError('')
     setPrefixTouched(false)
     setCategoryForm({ name: '', prefix: '', collectionId: selectedId })
@@ -208,178 +226,227 @@ export default function InventoryCollectionsPage() {
     }
   }
 
-  const columns = useMemo<ColumnDef<ProductCategory>[]>(
-    () => [
-      {
-        accessorKey: 'name',
-        header: 'Category',
-        meta: { headerClassName: 'min-w-[220px]' },
-        cell: ({ row }) => (
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300">
-              <FolderTree className="h-4 w-4" />
-            </div>
-            <div className="min-w-0">
-              <p className="truncate font-medium text-foreground">{row.original.name}</p>
-              <p className="text-[11px] text-muted-foreground">
-                {row.original.productCount} product{row.original.productCount === 1 ? '' : 's'} in the catalogue
-              </p>
-            </div>
-          </div>
-        ),
-      },
-      {
-        accessorKey: 'prefix',
-        header: 'SKU prefix',
-        cell: ({ row }) => (
-          <span className="inline-flex items-center gap-1.5 font-mono text-xs font-medium text-foreground">
-            <Tags className="h-3.5 w-3.5 text-muted-foreground" />
-            {row.original.prefix}
-          </span>
-        ),
-      },
-      {
-        id: 'products',
-        header: 'Products',
-        meta: { align: 'right' as const },
-        cell: ({ row }) => (
-          <span className="tabular-nums text-foreground">{row.original.productCount}</span>
-        ),
-      },
-      {
-        id: 'actions',
-        header: '',
-        meta: { align: 'right' as const },
-        cell: ({ row }) =>
-          canEdit ? (
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              aria-label={`Edit ${row.original.name}`}
-              onClick={() => openEditCategory(row.original)}
-            >
-              <Pencil className="h-3.5 w-3.5" />
-            </Button>
-          ) : null,
-      },
-    ],
-    [canEdit, openEditCategory],
-  )
-
   return (
-    <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
+    <div className="mx-auto flex h-full min-h-0 w-full max-w-[1600px] flex-col gap-5 overflow-hidden px-5 py-5 sm:py-6 lg:px-7">
       <PageHeader
+        className="shrink-0"
         title="Collections & Categories"
-        subtitle="Group the catalogue for pricing. Silver Jewels keeps silver-rate pricing; Other Products is the fixed-price collection and can be renamed at any time."
+        subtitle="Group the catalogue for pricing and manage its categories."
         actions={
           canCreate ? (
             <Button size="sm" onClick={openCreateCategory} disabled={!selectedId}>
-              <Plus className="h-4 w-4" /> New Category
+              <Plus className="h-4 w-4" /> New category
             </Button>
           ) : null
         }
       />
 
-      <div className="grid gap-3 md:grid-cols-2">
-        {collections.map((collection) => {
-          const active = collection.id === selectedId
-          return (
-            <div
-              key={collection.id}
-              className={cn(
-                'rounded-lg border bg-card p-4 shadow-card transition-colors',
-                active ? 'border-primary-400 ring-1 ring-primary-400/40' : 'hover:border-foreground/20',
-              )}
-            >
-              <div className="flex items-start justify-between gap-3">
-                <button
-                  type="button"
-                  onClick={() => setSelectedId(collection.id)}
-                  aria-pressed={active}
-                  className="min-w-0 flex-1 text-left"
-                >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-semibold text-foreground">{collection.name}</span>
-                    <Badge variant={collection.pricingType === 'fixed' ? 'info' : 'brand'} dot>
-                      {PRICING_LABEL[collection.pricingType] ?? collection.pricingType}
-                    </Badge>
-                    {collection.isSystem ? (
-                      <Badge variant="muted">
-                        <Lock className="h-3 w-3" /> System
-                      </Badge>
-                    ) : null}
-                  </div>
-                  <p className="mt-1 font-mono text-[11px] text-muted-foreground">ID {collection.id}</p>
-                  <p className="mt-2 text-xs text-muted-foreground">
-                    {collection.categoryCount} categor{collection.categoryCount === 1 ? 'y' : 'ies'} ·{' '}
-                    {collection.productCount} product{collection.productCount === 1 ? '' : 's'}
-                  </p>
-                </button>
-                {canEdit && !collection.isSystem ? (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => openRename(collection)}
-                    aria-label={`Rename ${collection.name}`}
-                  >
-                    <Pencil className="h-3.5 w-3.5" /> Rename
-                  </Button>
-                ) : null}
-              </div>
-            </div>
-          )
-        })}
-        {!loading && collections.length === 0 ? (
-          <Card>
-            <CardContent className="p-4 text-sm text-muted-foreground">
-              No collections are configured. Restart the server so the collection foundation is seeded.
-            </CardContent>
-          </Card>
-        ) : null}
+      {/* Database counts across every collection */}
+      <div className="grid shrink-0 gap-3 sm:grid-cols-3">
+        <SummaryTile icon={<Layers className="h-4 w-4" />} label="Collections" value={totals.collections} hint="Pricing groups" />
+        <SummaryTile icon={<FolderTree className="h-4 w-4" />} label="Categories" value={totals.categories} hint="Across all collections" />
+        <SummaryTile icon={<Tags className="h-4 w-4" />} label="Products" value={totals.products} hint="Assigned to categories" />
       </div>
 
-      <Card>
-        <CardContent className="space-y-4 p-4">
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <p className="text-sm font-semibold text-foreground">
-                {selected ? `Categories in ${selected.name}` : 'Categories'}
-              </p>
-              <p className="text-[11px] text-muted-foreground">
-                Prefixes are unique across every collection — the future category-based SKU segment
-                (e.g. {selected?.pricingType === 'fixed' ? 'BAG' : 'RNG'}).
-              </p>
+      <div className="grid min-h-0 min-w-0 flex-1 items-stretch gap-4 lg:grid-cols-[340px_minmax(0,1fr)]">
+        {/* Collections */}
+        <Card className="flex min-h-0 flex-col overflow-hidden">
+          <CardContent className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-4">
+            <div className="shrink-0">
+              <h2 className="text-sm font-semibold text-foreground">Collections</h2>
+              <p className="mt-0.5 text-xs text-muted-foreground">Choose a collection to see its categories.</p>
             </div>
-            <div className="relative w-full sm:w-64">
-              <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-              <Input
-                placeholder="Search categories or prefixes..."
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                className="pl-9"
-                aria-label="Search categories"
-              />
+
+            {loading ? (
+              <div className="space-y-2">
+                <Skeleton className="h-24 w-full rounded-lg" />
+                <Skeleton className="h-24 w-full rounded-lg" />
+              </div>
+            ) : collections.length === 0 ? (
+              <p className="rounded-lg border border-dashed px-3 py-6 text-center text-sm text-muted-foreground">
+                No collections are configured. Restart the server so the collection foundation is seeded.
+              </p>
+            ) : (
+              <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
+                {collections.map((collection) => {
+                  const active = collection.id === selectedId
+                  const isFixed = collection.pricingType === 'fixed'
+                  return (
+                    <div
+                      key={collection.id}
+                      className={cn(
+                        'rounded-xl border bg-card p-3.5 transition-colors',
+                        active
+                          ? 'border-2 border-[#1f6e5c] bg-white'
+                          : 'border border-border hover:border-primary-200',
+                      )}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedId(collection.id)}
+                          aria-current={active ? 'true' : undefined}
+                          className="min-w-0 flex-1 text-left text-foreground"
+                        >
+                          <span className="block truncate text-sm font-semibold text-foreground">{collection.name}</span>
+                          <span className="mt-2 flex flex-wrap items-center gap-1.5">
+                            <Badge
+                              variant="brand"
+                              dot
+                              className={cn(
+                                'text-xs',
+                                isFixed && 'border-amber-300 bg-amber-100 text-amber-900 before:bg-amber-600',
+                              )}
+                            >
+                              {PRICING_LABEL[collection.pricingType] ?? collection.pricingType}
+                            </Badge>
+                            {collection.isSystem ? (
+                              <Badge variant="muted" className="gap-1 text-xs">
+                                <Lock className="h-3 w-3" /> System
+                              </Badge>
+                            ) : null}
+                          </span>
+                          <span className="mt-2.5 block text-xs text-muted-foreground">
+                            {plural(collection.categoryCount ?? 0, 'category', 'categories')} ·{' '}
+                            {plural(collection.productCount ?? 0, 'product')}
+                          </span>
+                          <span className="mt-1 block truncate font-mono text-[11px] text-muted-foreground/80">
+                            ID {collection.id}
+                          </span>
+                        </button>
+                        {canEdit && !collection.isSystem ? (
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            onClick={() => openRename(collection)}
+                            aria-label={`Rename ${collection.name}`}
+                            title={`Rename ${collection.name}`}
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </Button>
+                        ) : null}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
+        {/* Categories in the selected collection */}
+        <Card className="flex min-h-0 flex-col overflow-hidden">
+          <CardContent className="flex min-h-0 flex-1 flex-col gap-4 overflow-hidden p-4 sm:p-5">
+            <div className="flex shrink-0 flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-base font-semibold text-foreground">
+                    {selected ? selected.name : 'Categories'}
+                  </h2>
+                  {selected ? (
+                    <Badge variant={selected.pricingType === 'fixed' ? 'info' : 'brand'} dot className="text-xs">
+                      {PRICING_LABEL[selected.pricingType] ?? selected.pricingType}
+                    </Badge>
+                  ) : null}
+                </div>
+                <p className="mt-1 text-sm text-muted-foreground">
+                  {selected
+                    ? `${plural(categories.length, 'category', 'categories')} · ${plural(selected.productCount ?? 0, 'product')} in this collection`
+                    : 'Choose a collection to view its categories.'}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  SKU prefixes are unique across every collection, for example BAG for Bags or RNG for Rings.
+                </p>
+              </div>
+              <div className="relative w-full sm:w-72">
+                <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  placeholder="Search categories or prefixes..."
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  className="pl-9"
+                  aria-label="Search categories"
+                />
+              </div>
             </div>
-          </div>
 
-          <DataTable
-            columns={columns}
-            data={filtered}
-            loading={loading}
-            emptyMessage={
-              query.trim()
-                ? 'No categories match your search'
-                : 'No categories in this collection yet'
-            }
-          />
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {categoriesLoading ? (
+                <div className="space-y-2">
+                  <Skeleton className="h-14 w-full rounded-lg" />
+                  <Skeleton className="h-14 w-full rounded-lg" />
+                  <Skeleton className="h-14 w-full rounded-lg" />
+                </div>
+              ) : filtered.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-border px-4 py-10 text-center">
+                  <FolderTree className="mx-auto h-8 w-8 text-muted-foreground/50" />
+                  <p className="mt-2 text-sm font-medium text-foreground">
+                    {query.trim() ? 'No categories match your search' : 'No categories in this collection yet'}
+                  </p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {query.trim()
+                      ? 'Try a different name or prefix.'
+                      : canCreate
+                        ? 'Use New category to add the first one.'
+                        : 'A user with add permission can create categories here.'}
+                  </p>
+                </div>
+              ) : (
+                <div
+                  role="table"
+                  aria-label="Categories"
+                  className="divide-y divide-border overflow-hidden rounded-xl border border-border"
+                >
+                  {filtered.map((category) => (
+                    <div
+                      key={category.id}
+                      role="row"
+                      className="flex flex-wrap items-center gap-x-3 gap-y-2 px-3.5 py-3 transition-colors hover:bg-muted/40 sm:flex-nowrap"
+                    >
+                      <div role="cell" className="flex min-w-0 flex-1 items-center gap-3">
+                        <div
+                          aria-hidden="true"
+                          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300"
+                        >
+                          <FolderTree className="h-4 w-4" />
+                        </div>
+                        <p className="truncate text-sm font-semibold text-foreground">{category.name}</p>
+                      </div>
+                      <div role="cell" className="inline-flex">
+                        <Badge variant="outline" className="gap-1 font-mono text-xs">
+                          <Tags aria-hidden="true" className="h-3 w-3" /> {category.prefix}
+                        </Badge>
+                      </div>
+                      <div role="cell" className="inline-flex">
+                        <Badge variant={category.productCount > 0 ? 'success' : 'muted'} className="text-xs">
+                          {plural(category.productCount ?? 0, 'product')}
+                        </Badge>
+                      </div>
+                      {canEdit ? (
+                        <div role="cell" className="inline-flex">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => openEditCategory(category)}
+                            aria-label={`Edit ${category.name}`}
+                          >
+                            <Pencil className="h-3.5 w-3.5" /> Edit
+                          </Button>
+                        </div>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
 
-          <p className="flex items-start gap-2 text-[11px] text-muted-foreground">
-            <Layers className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            Existing products keep their current category labels, SKUs and prices. Renaming a category
-            relabels the products that use it; it never changes a code or a price.
-          </p>
-        </CardContent>
-      </Card>
+            <p className="flex shrink-0 items-start gap-2 text-xs text-muted-foreground">
+              <Layers className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              Existing products keep their category labels, SKUs and prices. Renaming a category relabels the products that use it. It never changes a code or a price.
+            </p>
+          </CardContent>
+        </Card>
+      </div>
 
       {/* Rename collection */}
       <AppDialog
@@ -390,7 +457,7 @@ export default function InventoryCollectionsPage() {
         size="sm"
         isDirty={renameTarget !== null && renameName !== renameTarget.name}
         title="Rename collection"
-        description="The display name changes; the collection's stable ID — and every category in it — stays the same."
+        description="The display name changes. The collection's stable ID, and every category in it, stays the same."
         footer={
           <DialogFooter>
             <Button variant="outline" onClick={() => setRenameTarget(null)} disabled={savingRename}>
@@ -414,9 +481,9 @@ export default function InventoryCollectionsPage() {
             />
           </div>
           {renameTarget ? (
-            <p className="rounded-md border bg-muted/40 px-3 py-2 text-[11px] text-muted-foreground">
+            <p className="rounded-md border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
               Stable ID <span className="font-mono text-foreground">{renameTarget.id}</span> ·{' '}
-              {PRICING_LABEL[renameTarget.pricingType] ?? renameTarget.pricingType} pricing
+              {PRICING_LABEL[renameTarget.pricingType] ?? renameTarget.pricingType}
             </p>
           ) : null}
         </div>
@@ -429,11 +496,11 @@ export default function InventoryCollectionsPage() {
           if (!open) setCategoryDialog(null)
         }}
         size="md"
-        title={categoryDialog?.mode === 'edit' ? 'Edit Category' : 'New Category'}
+        title={categoryDialog?.mode === 'edit' ? 'Edit category' : 'New category'}
         description={
           categoryDialog?.mode === 'edit'
-            ? 'Update the category, its SKU prefix or the collection it belongs to. SKUs and prices already saved are not touched.'
-            : 'Add a category to a pricing collection. Its prefix becomes the SKU segment future products mints use.'
+            ? 'Update the category, its SKU prefix or the collection it belongs to. Saved SKUs and prices are not touched.'
+            : 'Add a category to a pricing collection. Its prefix becomes the SKU segment for new products.'
         }
         footer={
           <DialogFooter>
@@ -471,7 +538,7 @@ export default function InventoryCollectionsPage() {
               maxLength={5}
               className="font-mono uppercase"
             />
-            <p className="text-[11px] text-muted-foreground">2–5 letters, unique across all collections.</p>
+            <p className="text-xs text-muted-foreground">2–5 letters, unique across all collections.</p>
           </div>
           <div className="space-y-1.5">
             <Label htmlFor="category-collection">Collection</Label>
@@ -494,6 +561,21 @@ export default function InventoryCollectionsPage() {
           </p>
         ) : null}
       </AppDialog>
+    </div>
+  )
+}
+
+function SummaryTile({ icon, label, value, hint }: { icon: ReactNode; label: string; value: number; hint: string }) {
+  return (
+    <div className="flex items-center gap-3 rounded-xl border border-primary-100 bg-card p-4 shadow-card dark:border-primary-900/40">
+      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300">
+        {icon}
+      </div>
+      <div className="min-w-0">
+        <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{label}</p>
+        <p className="text-xl font-bold leading-tight tabular-nums text-foreground">{value}</p>
+        <p className="truncate text-xs text-muted-foreground">{hint}</p>
+      </div>
     </div>
   )
 }

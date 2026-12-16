@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { and, asc, desc, eq, ne } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, or, sql } from 'drizzle-orm'
 import { db } from './db/client'
 import * as schema from './db/schema'
 import {
@@ -12,6 +12,7 @@ import {
   type StockSkuResolution,
 } from './stock'
 import { logger } from './logger'
+import { allocationPaidByInvoice, invoicePayable, payableSummary, supplierName } from './payables'
 
 /**
  * Purchases — line items, stock-in, input GST and the supplier payment ledger.
@@ -22,6 +23,55 @@ import { logger } from './logger'
  */
 
 const round2 = (n: number) => Math.round(n * 100) / 100
+
+/** A new bill's status and amount paid do not agree. The route returns this as 400. */
+export class PurchasePaymentError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'PurchasePaymentError'
+  }
+}
+
+/**
+ * Opening status for a purchase invoice.
+ *
+ * Pending means nothing has been paid. Partial means some of the payable
+ * (invoice total plus TCS) has been paid. Paid means the payable is settled.
+ * Callers that omit both fields keep the old unpaid bill: pending and 0.
+ */
+export function resolvePurchaseOpeningPayment(input: {
+  status: unknown
+  paidAmount: unknown
+  total: number
+  tcsAmount: number
+}): { status: string; paidAmount: number } {
+  const statusGiven = !(input.status == null || String(input.status).trim() === '')
+  const paidGiven = !(input.paidAmount == null || input.paidAmount === '')
+  const status = statusGiven ? String(input.status).trim().toLowerCase() : 'pending'
+  const payable = round2(Number(input.total) + Number(input.tcsAmount || 0))
+  if (!statusGiven && !paidGiven) return { status: 'pending', paidAmount: 0 }
+  if (status !== 'paid' && status !== 'partial' && status !== 'pending') {
+    const paid = paidGiven ? round2(Number(input.paidAmount)) : 0
+    if (!Number.isFinite(paid) || paid < 0) throw new PurchasePaymentError('Amount paid is not valid')
+    return { status, paidAmount: paid }
+  }
+  if (status === 'pending') {
+    const paid = paidGiven ? round2(Number(input.paidAmount)) : 0
+    if (!Number.isFinite(paid) || paid !== 0) throw new PurchasePaymentError('A pending bill has no amount paid')
+    return { status: 'pending', paidAmount: 0 }
+  }
+  if (status === 'paid') {
+    if (paidGiven && round2(Number(input.paidAmount)) !== payable) {
+      throw new PurchasePaymentError('A paid bill must be paid in full')
+    }
+    return { status: 'paid', paidAmount: payable }
+  }
+  const paid = round2(Number(input.paidAmount))
+  if (!paidGiven || !Number.isFinite(paid) || paid <= 0 || paid >= payable) {
+    throw new PurchasePaymentError('A partial payment must be greater than zero and less than the bill total')
+  }
+  return { status: 'partial', paidAmount: paid }
+}
 
 type DbClient = NonNullable<typeof db>
 /** The transaction handle drizzle passes to a callback. */
@@ -285,29 +335,174 @@ export interface PurchaseInvoiceWithItems {
 }
 
 /** Net amount still owed on an invoice (falls back for legacy rows). */
-export function balanceOf(invoice: { total?: unknown; paidAmount?: unknown; status?: unknown }): number {
-  const total = Number(invoice.total ?? 0)
+export function balanceOf(invoice: { total?: unknown; tcsAmount?: unknown; paidAmount?: unknown; status?: unknown }): number {
+  const total = Number(invoice.total ?? 0) + Number(invoice.tcsAmount ?? 0)
   const paid = Number(invoice.paidAmount ?? 0)
   return round2(Math.max(0, total - paid))
+}
+
+/** Statuses that are closed: not an open payable, so their own status stands. */
+const CLOSED_PURCHASE_STATUSES = new Set(['cancelled', 'void', 'draft', 'refunded'])
+
+/** Gross payable of a purchase invoice: its total plus TCS. */
+export function purchasePayable(invoice: { total?: unknown; tcsAmount?: unknown }): number {
+  return round2(Math.max(0, Number(invoice.total ?? 0) + Number(invoice.tcsAmount ?? 0)))
+}
+
+/**
+ * Payments actually recorded against an invoice.
+ *
+ * `paidAmount` is the running balance the payment allocator maintains and the
+ * supplier-payment ledger is the trail it comes from. Older rows can hold one
+ * without the other, so whichever is higher is what was really paid.
+ */
+export function recordedPurchasePayment(
+  invoice: { id?: unknown; number?: unknown; paidAmount?: unknown },
+  paidByInvoice: Map<string, number> = new Map(),
+): number {
+  const stored = round2(Number(invoice.paidAmount ?? 0))
+  const ledger = Math.max(
+    round2(paidByInvoice.get(String(invoice.id ?? '')) ?? 0),
+    round2(paidByInvoice.get(String(invoice.number ?? '')) ?? 0),
+  )
+  return round2(Math.max(stored, ledger))
+}
+
+export interface PurchaseSettlement {
+  /** paid | partial | pending; a closed status keeps its own value. */
+  status: string
+  paidAmount: number
+  balance: number
+}
+
+/**
+ * Reconcile an invoice's status and paid amount with the payments that were
+ * actually recorded.
+ *
+ * A bill marked paid is settled in full even when its stored amount lagged
+ * behind — the legacy rows where the invoice list and the purchase report
+ * disagreed. Every other bill is only as paid as its ledger says, so pending
+ * quotes the whole bill and partial quotes exactly what is left. This is the
+ * ONE calculation behind the invoice list, the invoice detail and the
+ * payables/report surfaces, so a stale status can never quote a balance again.
+ */
+export function purchaseSettlement(
+  invoice: { status?: unknown; id?: unknown; number?: unknown; total?: unknown; tcsAmount?: unknown; paidAmount?: unknown },
+  paidByInvoice: Map<string, number> = new Map(),
+): PurchaseSettlement {
+  const gross = purchasePayable(invoice)
+  const status = String(invoice.status ?? '').trim().toLowerCase()
+  const recorded = recordedPurchasePayment(invoice, paidByInvoice)
+  if (CLOSED_PURCHASE_STATUSES.has(status)) {
+    return { status, paidAmount: recorded, balance: round2(Math.max(0, gross - recorded)) }
+  }
+  // Paid means the supplier has been settled: its balance is always zero.
+  if (status === 'paid' || status === 'settled') return { status: 'paid', paidAmount: gross, balance: 0 }
+  if (gross <= 0.005) return { status: 'pending', paidAmount: 0, balance: 0 }
+  if (recorded >= gross - 0.01) return { status: 'paid', paidAmount: gross, balance: 0 }
+  if (recorded <= 0.005) return { status: 'pending', paidAmount: 0, balance: gross }
+  return { status: 'partial', paidAmount: recorded, balance: round2(gross - recorded) }
+}
+
+/**
+ * Attach the reconciled status, paid amount and balance to purchase invoice
+ * rows, reading the payment ledger once for the whole page (never per row).
+ */
+export async function enrichPurchaseInvoices<
+  T extends { id?: unknown; number?: unknown; status?: unknown; total?: unknown; tcsAmount?: unknown; paidAmount?: unknown },
+>(rows: T[]): Promise<Array<T & PurchaseSettlement>> {
+  if (rows.length === 0) return []
+  if (!db) return rows.map((row) => ({ ...row, ...purchaseSettlement(row) }))
+  const invoiceIds = rows.map((row) => String(row.id ?? '')).filter(Boolean)
+  const invoiceNumbers = rows.map((row) => String(row.number ?? '')).filter(Boolean)
+  const allocationRows = await db
+    .select({
+      invoiceId: schema.supplierPaymentAllocations.invoiceId,
+      invoiceNumber: schema.supplierPaymentAllocations.invoiceNumber,
+      amount: schema.supplierPaymentAllocations.amount,
+    })
+    .from(schema.supplierPaymentAllocations)
+    .where(
+      or(
+        invoiceIds.length ? inArray(schema.supplierPaymentAllocations.invoiceId, invoiceIds) : undefined,
+        invoiceNumbers.length ? inArray(schema.supplierPaymentAllocations.invoiceNumber, invoiceNumbers) : undefined,
+      ),
+    )
+  const paidByInvoice = allocationPaidByInvoice(allocationRows)
+  return rows.map((row) => ({ ...row, ...purchaseSettlement(row, paidByInvoice) }))
+}
+
+/**
+ * Bring every stored purchase invoice in step with its recorded payments.
+ *
+ * Idempotent and safe on every boot: only rows whose status or paid amount
+ * disagrees with the payment ledger are written. This is the database half of
+ * the fix — legacy "paid with nothing recorded" rows are repaired in place on
+ * an existing install instead of being papered over in the UI.
+ */
+export async function reconcilePurchaseInvoicePayments(): Promise<number> {
+  if (!db) return 0
+  const [invoices, allocations] = await Promise.all([
+    db.select().from(schema.purchaseInvoices),
+    db
+      .select({
+        invoiceId: schema.supplierPaymentAllocations.invoiceId,
+        invoiceNumber: schema.supplierPaymentAllocations.invoiceNumber,
+        amount: schema.supplierPaymentAllocations.amount,
+      })
+      .from(schema.supplierPaymentAllocations),
+  ])
+  const paidByInvoice = allocationPaidByInvoice(allocations)
+  let repaired = 0
+  for (const invoice of invoices) {
+    const settled = purchaseSettlement(invoice, paidByInvoice)
+    const statusChanged = String(invoice.status ?? '') !== settled.status
+    const paidChanged = Math.abs(Number(invoice.paidAmount ?? 0) - settled.paidAmount) > 0.005
+    if (!statusChanged && !paidChanged) continue
+    await db
+      .update(schema.purchaseInvoices)
+      .set({ status: settled.status, paidAmount: settled.paidAmount })
+      .where(eq(schema.purchaseInvoices.id, invoice.id))
+    repaired += 1
+  }
+  return repaired
 }
 
 export async function getPurchaseInvoiceWithItems(invoiceId: string): Promise<PurchaseInvoiceWithItems | null> {
   if (!db) return null
   const [invoice] = await db.select().from(schema.purchaseInvoices).where(eq(schema.purchaseInvoices.id, invoiceId)).limit(1)
   if (!invoice) return null
-  const items = await db
-    .select()
-    .from(schema.purchaseInvoiceItems)
-    .where(eq(schema.purchaseInvoiceItems.invoiceId, invoiceId))
+  const [items, allocations] = await Promise.all([
+    db
+      .select()
+      .from(schema.purchaseInvoiceItems)
+      .where(eq(schema.purchaseInvoiceItems.invoiceId, invoiceId)),
+    db
+      .select({
+        invoiceId: schema.supplierPaymentAllocations.invoiceId,
+        invoiceNumber: schema.supplierPaymentAllocations.invoiceNumber,
+        amount: schema.supplierPaymentAllocations.amount,
+      })
+      .from(schema.supplierPaymentAllocations)
+      .where(
+        or(
+          eq(schema.supplierPaymentAllocations.invoiceId, invoiceId),
+          eq(schema.supplierPaymentAllocations.invoiceNumber, invoice.number),
+        ),
+      ),
+  ])
+  // Balance is the invoice total minus the payments actually recorded, so a
+  // paid bill is zero here even when its stored paid amount lagged behind.
+  const settlement = purchaseSettlement(invoice, allocationPaidByInvoice(allocations))
   return {
     id: invoice.id,
     number: invoice.number,
     supplier: invoice.supplier ?? null,
-    status: invoice.status ?? null,
+    status: settlement.status,
     date: invoice.date ?? null,
     total: Number(invoice.total ?? 0),
-    paidAmount: Number(invoice.paidAmount ?? 0),
-    balance: balanceOf(invoice),
+    paidAmount: settlement.paidAmount,
+    balance: settlement.balance,
     supplierGstin: invoice.supplierGstin ?? null,
     supplierState: invoice.supplierState ?? null,
     cgst: Number(invoice.cgst ?? 0),
@@ -835,6 +1030,7 @@ export async function recordSupplierPayment(input: {
   createdBy?: string | null
   /** Restrict allocation to these invoice ids (defaults to all open ones). */
   allocate?: string[] | null
+  ref?: string | null
 }): Promise<
   | { ok: true; ref: string; paymentId: string; allocations: SupplierAllocation[]; outstanding: number; settled: string[] }
   | { ok: false; error: string }
@@ -845,8 +1041,39 @@ export async function recordSupplierPayment(input: {
   if (!supplier) return { ok: false, error: 'supplier required' }
   if (!Number.isFinite(amount) || amount <= 0) return { ok: false, error: 'amount must be > 0' }
 
+  const requestedRef = String(input.ref ?? '').trim().slice(0, 80)
+  if (requestedRef) {
+    const [existing] = await db
+      .select()
+      .from(schema.supplierPayments)
+      .where(eq(schema.supplierPayments.ref, requestedRef))
+      .limit(1)
+    if (existing) {
+      const saved = await db
+        .select()
+        .from(schema.supplierPaymentAllocations)
+        .where(eq(schema.supplierPaymentAllocations.paymentId, existing.id))
+      const allocations: SupplierAllocation[] = saved.map((row) => ({
+        invoiceId: String(row.invoiceId),
+        invoiceNumber: String(row.invoiceNumber),
+        amount: round2(Number(row.amount ?? 0)),
+        settled: false,
+      }))
+      const summary = await payableSummary()
+      const outstanding = round2(summary.suppliers.find((row) => row.supplier === supplier)?.outstanding ?? 0)
+      return {
+        ok: true,
+        ref: String(existing.ref),
+        paymentId: String(existing.id),
+        allocations,
+        outstanding,
+        settled: [],
+      }
+    }
+  }
+
   const paymentId = randomUUID()
-  const ref = `SP-${Date.now().toString(36).toUpperCase()}${Math.floor(10 + Math.random() * 89)}`
+  const ref = requestedRef || `SP-${Date.now().toString(36).toUpperCase()}${randomUUID().slice(0, 2).toUpperCase()}`
   const now = new Date().toISOString()
 
   const result = await db.transaction(async (tx) => {
@@ -858,19 +1085,57 @@ export async function recordSupplierPayment(input: {
       .where(
         and(
           eq(schema.purchaseInvoices.supplier, supplier),
-          ne(schema.purchaseInvoices.status, 'paid'),
-          ne(schema.purchaseInvoices.status, 'cancelled'),
+          // Exactly the invoices the Payables report treats as payable: a
+          // draft/void/refunded invoice is not money owed, so a payment must
+          // never allocate to one.
+          sql`lower(coalesce(${schema.purchaseInvoices.status}, '')) not in ('paid', 'settled', 'cancelled', 'void', 'draft', 'refunded')`,
         ),
       )
       .orderBy(asc(schema.purchaseInvoices.date))
       .for('update')
 
+    // Purchase returns/credit notes reduce what is owed. They are applied to
+    // their invoice when one is named; an unlinked supplier credit is applied
+    // oldest-invoice-first, exactly like the Payables report. Ignoring them
+    // here would let a supplier payment exceed the true outstanding balance.
+    const returnRows = await tx
+      .select({ invoiceId: schema.purchaseReturns.invoiceId, amount: schema.purchaseReturns.amount, status: schema.purchaseReturns.status })
+      .from(schema.purchaseReturns)
+      .where(eq(schema.purchaseReturns.supplier, supplier))
+    const inactiveReturns = new Set(['cancelled', 'rejected', 'pending', 'approved'])
+    const invoiceCredits = new Map<string, number>()
+    let supplierCredit = 0
+    for (const row of returnRows) {
+      if (inactiveReturns.has(String(row.status ?? '').toLowerCase())) continue
+      const credit = round2(Number(row.amount ?? 0))
+      if (credit <= 0) continue
+      if (row.invoiceId) {
+        invoiceCredits.set(String(row.invoiceId), round2((invoiceCredits.get(String(row.invoiceId)) ?? 0) + credit))
+      } else {
+        supplierCredit = round2(supplierCredit + credit)
+      }
+    }
+    const balances = new Map<string, number>()
+    const supplierCreditsApplied = new Map<string, number>()
+    for (const inv of open) {
+      balances.set(inv.id, invoicePayable(inv, new Map(), invoiceCredits.get(inv.id) ?? 0))
+    }
+    for (const inv of open) {
+      if (supplierCredit <= 0.009) break
+      const balance = balances.get(inv.id) ?? 0
+      const applied = round2(Math.min(balance, supplierCredit))
+      if (applied <= 0) continue
+      balances.set(inv.id, round2(balance - applied))
+      supplierCreditsApplied.set(inv.id, applied)
+      supplierCredit = round2(supplierCredit - applied)
+    }
+
     const eligible = open
-      .filter((inv) => balanceOf(inv) > 0)
+      .filter((inv) => (balances.get(inv.id) ?? 0) > 0)
       .filter((inv) => !input.allocate || input.allocate.map(String).includes(inv.id))
     if (eligible.length === 0) return { ok: false as const, error: 'No outstanding invoices for this supplier' }
 
-    const outstanding = round2(eligible.reduce((a, inv) => a + balanceOf(inv), 0))
+    const outstanding = round2(eligible.reduce((a, inv) => a + (balances.get(inv.id) ?? 0), 0))
     if (amount > outstanding + 0.01) {
       return { ok: false as const, error: `Amount exceeds outstanding (${outstanding.toFixed(2)})` }
     }
@@ -879,12 +1144,17 @@ export async function recordSupplierPayment(input: {
     let remaining = amount
     for (const inv of eligible) {
       if (remaining <= 0.009) break
-      const balance = balanceOf(inv)
+      const balance = balances.get(inv.id) ?? 0
       const applied = round2(Math.min(balance, remaining))
       if (applied <= 0) continue
       remaining = round2(remaining - applied)
       const paidSoFar = round2(Number(inv.paidAmount ?? 0) + applied)
-      const fullySettled = paidSoFar >= Number(inv.total ?? 0) - 0.01
+      const netTotal = round2(Math.max(0,
+        Number(inv.total ?? 0) + Number(inv.tcsAmount ?? 0)
+        - (invoiceCredits.get(inv.id) ?? 0)
+        - (supplierCreditsApplied.get(inv.id) ?? 0),
+      ))
+      const fullySettled = paidSoFar >= netTotal - 0.01
       allocations.push({ invoiceId: inv.id, invoiceNumber: inv.number, amount: applied, settled: fullySettled })
       await tx
         .update(schema.purchaseInvoices)
@@ -995,80 +1265,180 @@ export function agingBucketFor(ageDays: number): AgingBucketKey {
   return 'd60plus'
 }
 
+const INACTIVE_PAYABLE_INVOICE_STATUSES = new Set(['cancelled', 'void', 'draft', 'refunded', 'paid', 'settled'])
+const INACTIVE_PAYABLE_RETURN_STATUSES = new Set(['cancelled', 'rejected', 'pending', 'approved'])
+
+/**
+ * Accepted purchase returns reduce what is owed. A return that names its
+ * invoice credits that invoice; an unlinked return is a supplier credit that
+ * settles invoices oldest-first — the same rule the payment allocator and the
+ * Payables report use, so every surface quotes one payable.
+ */
+function payableReturnCredits(
+  returns: Array<{ invoiceId?: string | null; amount?: unknown; status?: string | null }>,
+): { byInvoice: Map<string, number>; unlinked: number } {
+  const byInvoice = new Map<string, number>()
+  let unlinked = 0
+  for (const row of returns) {
+    if (INACTIVE_PAYABLE_RETURN_STATUSES.has(String(row.status ?? '').toLowerCase())) continue
+    const amount = round2(Number(row.amount ?? 0))
+    if (amount <= 0) continue
+    if (row.invoiceId) {
+      const key = String(row.invoiceId)
+      byInvoice.set(key, round2((byInvoice.get(key) ?? 0) + amount))
+    } else {
+      unlinked = round2(unlinked + amount)
+    }
+  }
+  return { byInvoice, unlinked }
+}
+
+/** Gross payable of an invoice: total + TCS, matching the payables report. */
+const payableGross = (row: { total?: unknown; tcsAmount?: unknown }) =>
+  round2(Math.max(0, round2(Number(row.total ?? 0)) + round2(Number(row.tcsAmount ?? 0))))
+
 export async function collectSupplierDues(): Promise<SupplierAging[]> {
   if (!db) return []
-  const rows = await db
-    .select({
-      supplier: schema.purchaseInvoices.supplier,
-      number: schema.purchaseInvoices.number,
-      date: schema.purchaseInvoices.date,
-      total: schema.purchaseInvoices.total,
-      paidAmount: schema.purchaseInvoices.paidAmount,
-    })
-    .from(schema.purchaseInvoices)
-    .where(
-      and(
-        ne(schema.purchaseInvoices.status, 'paid'),
-        ne(schema.purchaseInvoices.status, 'cancelled'),
-      ),
-    )
+  const [rows, returns] = await Promise.all([
+    db
+      .select({
+        id: schema.purchaseInvoices.id,
+        supplier: schema.purchaseInvoices.supplier,
+        number: schema.purchaseInvoices.number,
+        status: schema.purchaseInvoices.status,
+        date: schema.purchaseInvoices.date,
+        total: schema.purchaseInvoices.total,
+        tcsAmount: schema.purchaseInvoices.tcsAmount,
+        paidAmount: schema.purchaseInvoices.paidAmount,
+      })
+      .from(schema.purchaseInvoices),
+    db
+      .select({
+        invoiceId: schema.purchaseReturns.invoiceId,
+        supplier: schema.purchaseReturns.supplier,
+        amount: schema.purchaseReturns.amount,
+        status: schema.purchaseReturns.status,
+      })
+      .from(schema.purchaseReturns),
+  ])
 
-  const bySupplier = new Map<string, SupplierAging>()
-  for (const r of rows) {
-    const key = r.supplier ?? 'Unknown'
-    const balance = balanceOf(r)
-    if (balance <= 0) continue
-    const age = daysSince(r.date)
-    const entry =
-      bySupplier.get(key) ??
-      ({
-        supplier: r.supplier ?? null,
-        invoiceCount: 0,
-        total: 0,
-        paid: 0,
-        balance: 0,
-        oldestDate: r.date ?? null,
-        current: 0,
-        d1_30: 0,
-        d31_60: 0,
-        d60plus: 0,
-      } satisfies SupplierAging)
-    entry.invoiceCount += 1
-    entry.total = round2(entry.total + Number(r.total ?? 0))
-    entry.paid = round2(entry.paid + Number(r.paidAmount ?? 0))
-    entry.balance = round2(entry.balance + balance)
-    const bucket = agingBucketFor(age)
-    entry[bucket] = round2(entry[bucket] + balance)
-    bySupplier.set(key, entry)
+  const creditsBySupplier = new Map<string, { byInvoice: Map<string, number>; unlinked: number }>()
+  for (const row of returns) {
+    const key = supplierName(row.supplier)
+    const current = creditsBySupplier.get(key) ?? { byInvoice: new Map<string, number>(), unlinked: 0 }
+    if (!INACTIVE_PAYABLE_RETURN_STATUSES.has(String(row.status ?? '').toLowerCase())) {
+      const amount = round2(Number(row.amount ?? 0))
+      if (amount > 0) {
+        if (row.invoiceId) {
+          current.byInvoice.set(String(row.invoiceId), round2((current.byInvoice.get(String(row.invoiceId)) ?? 0) + amount))
+        } else {
+          current.unlinked = round2(current.unlinked + amount)
+        }
+      }
+    }
+    creditsBySupplier.set(key, current)
   }
-  return [...bySupplier.values()].sort((a, b) => b.balance - a.balance)
+
+  const bySupplier = new Map<string, typeof rows>()
+  for (const row of rows) {
+    if (INACTIVE_PAYABLE_INVOICE_STATUSES.has(String(row.status ?? '').toLowerCase())) continue
+    const key = supplierName(row.supplier)
+    bySupplier.set(key, [...(bySupplier.get(key) ?? []), row])
+  }
+
+  const result: SupplierAging[] = []
+  for (const [key, supplierRows] of bySupplier) {
+    const credits = creditsBySupplier.get(key) ?? { byInvoice: new Map<string, number>(), unlinked: 0 }
+    let unlinked = credits.unlinked
+    const entry: SupplierAging = {
+      supplier: supplierRows[0]?.supplier ?? null,
+      invoiceCount: 0,
+      total: 0,
+      paid: 0,
+      balance: 0,
+      oldestDate: null,
+      current: 0,
+      d1_30: 0,
+      d31_60: 0,
+      d60plus: 0,
+    }
+    const ordered = [...supplierRows].sort((a, b) =>
+      String(a.date ?? '').localeCompare(String(b.date ?? ''))
+      || String(a.number ?? '').localeCompare(String(b.number ?? ''))
+      || String(a.id).localeCompare(String(b.id)),
+    )
+    for (const r of ordered) {
+      const gross = payableGross(r)
+      const invoiceCredit = Math.min(gross, credits.byInvoice.get(String(r.id)) ?? 0)
+      let balance = round2(Math.max(0, gross - round2(Number(r.paidAmount ?? 0)) - invoiceCredit))
+      const applied = round2(Math.min(balance, unlinked))
+      balance = round2(balance - applied)
+      unlinked = round2(unlinked - applied)
+      if (balance <= 0) continue
+      const age = daysSince(r.date)
+      entry.invoiceCount += 1
+      entry.total = round2(entry.total + gross)
+      entry.paid = round2(entry.paid + round2(Number(r.paidAmount ?? 0)))
+      entry.balance = round2(entry.balance + balance)
+      const bucket = agingBucketFor(age)
+      entry[bucket] = round2(entry[bucket] + balance)
+      const oldestDate = r.date ? String(r.date).slice(0, 10) : null
+      entry.oldestDate = !entry.oldestDate || (oldestDate && oldestDate < entry.oldestDate) ? oldestDate : entry.oldestDate
+    }
+    if (entry.invoiceCount > 0) result.push(entry)
+  }
+  return result.sort((a, b) => b.balance - a.balance)
 }
 
 /** Open invoices for one supplier, oldest first — for the payment dialog. */
 export async function getSupplierOpenInvoices(supplier: string) {
   if (!db) return []
-  const rows = await db
-    .select()
-    .from(schema.purchaseInvoices)
-    .where(
-      and(
-        eq(schema.purchaseInvoices.supplier, supplier),
-        ne(schema.purchaseInvoices.status, 'paid'),
-        ne(schema.purchaseInvoices.status, 'cancelled'),
-      ),
-    )
-    .orderBy(asc(schema.purchaseInvoices.date))
-  return rows
-    .map((r) => ({
+  const [rows, returns] = await Promise.all([
+    db
+      .select()
+      .from(schema.purchaseInvoices)
+      .where(eq(schema.purchaseInvoices.supplier, supplier))
+      .orderBy(asc(schema.purchaseInvoices.date)),
+    db
+      .select({
+        invoiceId: schema.purchaseReturns.invoiceId,
+        amount: schema.purchaseReturns.amount,
+        status: schema.purchaseReturns.status,
+      })
+      .from(schema.purchaseReturns)
+      .where(eq(schema.purchaseReturns.supplier, supplier)),
+  ])
+  const credits = payableReturnCredits(returns)
+  let unlinked = credits.unlinked
+  const open: Array<{
+    id: string
+    number: string
+    date: string | null
+    total: number
+    paidAmount: number
+    balance: number
+    ageDays: number
+  }> = []
+  for (const r of rows) {
+    if (INACTIVE_PAYABLE_INVOICE_STATUSES.has(String(r.status ?? '').toLowerCase())) continue
+    const gross = payableGross(r)
+    const invoiceCredit = Math.min(gross, credits.byInvoice.get(String(r.id)) ?? 0)
+    let balance = round2(Math.max(0, gross - round2(Number(r.paidAmount ?? 0)) - invoiceCredit))
+    const applied = round2(Math.min(balance, unlinked))
+    balance = round2(balance - applied)
+    unlinked = round2(unlinked - applied)
+    if (balance <= 0) continue
+    open.push({
       id: r.id,
       number: r.number,
       date: r.date ?? null,
-      total: Number(r.total ?? 0),
-      paidAmount: Number(r.paidAmount ?? 0),
-      balance: balanceOf(r),
+      total: gross,
+      paidAmount: round2(Number(r.paidAmount ?? 0)),
+      balance,
       ageDays: daysSince(r.date),
-    }))
-    .filter((r) => r.balance > 0)
+    })
+  }
+  return open
 }
 
 // ─── Auto invoice: purchase order → purchase invoice ────────────────────────

@@ -428,6 +428,7 @@ export interface FinancialAgingBand {
 export interface FinancialReceivable {
   paid: number
   outstanding: number
+  credited?: number
   invoicedTotal: number
   invoiceCount: number
   aging: FinancialAgingBand[]
@@ -907,6 +908,57 @@ export interface TopCategory {
   revenue: number
 }
 
+/**
+ * Add Product form preferences stored in products.setup (one jsonb value).
+ * Mirrors backend/src/lib/productSetup.ts; null/absent = the form's defaults.
+ */
+export interface ProductSetup {
+  localLanguage: string
+  shortName: string
+  pDependType: string
+  subCategory: string
+  brandName: string
+  modelNo: string
+  cess: number | null
+  additionalCessAmount: number | null
+  purchaseBy: 'mrp' | 'cost'
+  mrpMargin: number | null
+  mrp: number | null
+  salesMargin: number | null
+  wholesaleMargin: number | null
+  wholesaleRate: number | null
+  rateValidation: boolean
+  multiPrice: boolean
+  fixedMargin: boolean
+  batchExpiry: boolean
+  looseItem: boolean
+  weighScaleIntegration: boolean
+  unitType: 'small' | 'middle' | 'big'
+  bigUnit: string
+  middleUnit: string
+  smallUnit: string
+  conversionBig: number | null
+  conversionMiddle: number | null
+  floor: string
+  bin: string
+  /** The General tab's storage "Section" — distinct from the product's Section. */
+  storageSection: string
+  shelf: string
+  height: number | null
+  width: number | null
+  length: number | null
+  billType: string
+  stockStatus: 'REGULAR' | 'INACTIVE'
+  ecommEnabled: boolean
+  decimalRequired: number
+  tagNumber: boolean
+  outOfStock: boolean
+  topDeals: boolean
+  agentCommission: number | null
+  points: number | null
+  pointsRequired: boolean
+}
+
 export interface Product {
   id: string
   name: string
@@ -968,6 +1020,12 @@ export interface Product {
    * Each option-value combination is a ProductVariant row; null/empty = simple product.
    */
   options?: ProductOption[] | null
+  /**
+   * Add Product form preferences (local language, short name, margins, unit
+   * conversions, store location hints). Stored as one validated jsonb value;
+   * null/absent means the form's defaults.
+   */
+  setup?: ProductSetup | null
   /**
    * Variants of this product, when the product-variant feature has expanded
    * the product. Absent or empty means the flat single-SKU product that the
@@ -1416,6 +1474,48 @@ export interface Supplier {
   outstanding: number
 }
 
+/** One supplier plus the purchase balance, not the stored outstanding column. */
+export interface SupplierBalance extends Omit<Supplier, 'outstanding'> {
+  invoicedTotal: number
+  paid: number
+  credits: number
+  outstanding: number
+  invoiceCount: number
+}
+
+export interface SupplierSummary {
+  supplierCount: number
+  activeCount: number
+  invoicedTotal: number
+  paid: number
+  credits: number
+  outstanding: number
+  invoiceCount: number
+  suppliers: SupplierBalance[]
+}
+
+export interface SupplierLedgerLine {
+  date: string | null
+  kind: 'opening' | 'invoice' | 'payment' | 'return'
+  particular: string
+  ref: string
+  debit: number
+  credit: number
+  balance: number
+}
+
+export interface SupplierLedger {
+  supplier: { id: string; name: string }
+  invoicedTotal: number
+  paid: number
+  credits: number
+  outstanding: number
+  invoiceCount: number
+  opening: number
+  closing: number
+  lines: SupplierLedgerLine[]
+}
+
 /** One bought line on a purchase invoice — cost is rate × weight. */
 export interface PurchaseInvoiceItem {
   id?: string
@@ -1482,6 +1582,8 @@ export interface PurchaseInvoiceInput {
   supplier: string
   date?: string
   status?: string
+  /** Amount already paid. Pending is 0, paid is the full payable, partial is in between. */
+  paidAmount?: number
   supplierGstin?: string | null
   /** 0 disables TCS; otherwise a percentage of the pre-tax value. */
   tcsRate?: number
@@ -1799,11 +1901,18 @@ export interface User {
   requirePasswordChange?: boolean
 }
 
-export interface ModulePermission {
+export type PermissionAction = 'view' | 'create' | 'edit' | 'delete'
+
+export interface SectionPermission {
   view: boolean
   create: boolean
   edit: boolean
   delete: boolean
+}
+
+export interface ModulePermission extends SectionPermission {
+  /** Pages under this module. Absent means every page follows the module flags. */
+  sections?: Record<string, SectionPermission>
 }
 
 export type Permissions = Record<string, ModulePermission>
@@ -1873,8 +1982,8 @@ export interface Payment {
   customer: string
   amount: number
   method: string
-  gateway: 'Razorpay' | 'COD' | 'Bank Transfer' | 'UPI'
-  status: 'settled' | 'pending' | 'failed' | 'refunded'
+  gateway: 'Razorpay' | 'COD' | 'Bank Transfer' | 'UPI' | 'Manual'
+  status: 'success' | 'settled' | 'pending' | 'failed' | 'refunded'
   date: string
   reconciled: boolean
 }

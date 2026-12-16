@@ -664,26 +664,12 @@ export async function applyInvoiceReturn(
   const returnItems = parsed.items!
   if (!returnItems) return { ok: false, status: 400, error: 'No matching items to return (SKU + qty required)' }
 
-  // A stored variant is authoritative even when the document's SKU was renamed
-  // or left blank. applyStockMovement ignores SKU resolution for such a line,
-  // but still needs a non-empty ledger SKU for its movement row — take it from
-  // the variant's parent product.
-  const variantIds = [...new Set(returnItems.flatMap((it) => (it.variantId ? [it.variantId] : [])))]
-  const ledgerSkus = new Map<string, string>()
-  for (const variantId of variantIds) {
-    const [variant] = await tx
-      .select({ productId: schema.productVariants.productId })
-      .from(schema.productVariants)
-      .where(eq(schema.productVariants.id, variantId))
-      .limit(1)
-    if (!variant) continue
-    const [parent] = await tx
-      .select({ sku: schema.products.sku })
-      .from(schema.products)
-      .where(eq(schema.products.id, variant.productId))
-      .limit(1)
-    if (parent?.sku) ledgerSkus.set(variantId, String(parent.sku))
-  }
+  // Calculate the credit note from the ex-GST value of the returned items.
+const returnedExGst = round2(
+  returnItems.reduce((total, item) => total + item.amount, 0),
+)
+const credit = returnTotals(returnedExGst, invoice)
+const amount = credit.amount
 
   const restock = payload?.restock !== false
   // PHASE 4: plan the restock ONCE per SKU, then both execute it and store it
@@ -705,42 +691,58 @@ export async function applyInvoiceReturn(
       }),
     )
   }
-  if (restock) {
-    // Ledger-correct restock: applyStockMovement writes the stock_movements
-    // audit row and the stock_levels balance, and products.stock stays a
-    // consistent rollup — the old direct UPDATE drifted the ledger.
-    const { applyStockMovement } = await import('./stock')
-    for (const it of returnItems) {
-      for (const leg of plansBySku.get(returnIdentityKey(it.sku, it.variantId)) ?? []) {
-        await applyStockMovement({
-          sku: it.variantId ? (ledgerSkus.get(it.variantId) ?? it.sku) : it.sku,
-          ...(it.variantId ? { variantId: it.variantId } : {}),
-          qty: leg.qty,
-          type: 'sale_return_in',
-          refType: 'invoice',
-          refId: invoice.id as string,
-          ...(leg.locationId ? { locationId: leg.locationId } : {}),
-          tx,
-        })
-      }
+ if (restock) {
+  // Ledger-correct restock: applyStockMovement writes the stock_movements
+  // audit row and the stock_levels balance, and products.stock stays a
+  // consistent rollup.
+  const { applyStockMovement } = await import('./stock')
+
+  // Resolve variant IDs to their parent product SKUs for stock movements.
+  const ledgerSkus = new Map<string, string>()
+
+  for (const item of returnItems) {
+    const variantId = String(item.variantId ?? '').trim()
+    if (!variantId || ledgerSkus.has(variantId)) continue
+
+    const [variant] = await tx
+      .select({ productId: schema.productVariants.productId })
+      .from(schema.productVariants)
+      .where(eq(schema.productVariants.id, variantId))
+      .limit(1)
+
+    if (!variant) continue
+
+    const [parent] = await tx
+      .select({ sku: schema.products.sku })
+      .from(schema.products)
+      .where(eq(schema.products.id, variant.productId))
+      .limit(1)
+
+    if (parent?.sku) {
+      ledgerSkus.set(variantId, String(parent.sku))
     }
   }
+
+    // Execute the planned stock movements for each returned item.
+  for (const it of returnItems) {
+    for (const leg of plansBySku.get(returnIdentityKey(it.sku, it.variantId)) ?? []) {
+      await applyStockMovement({
+        sku: it.variantId ? (ledgerSkus.get(it.variantId) ?? it.sku) : it.sku,
+        ...(it.variantId ? { variantId: it.variantId } : {}),
+        qty: leg.qty,
+        type: 'sale_return_in',
+        refType: 'invoice',
+        refId: invoice.id as string,
+        ...(leg.locationId ? { locationId: leg.locationId } : {}),
+        tx,
+      })
+    }
+  }
+}
   // The executed plan travels with the credit note so the NEXT return on this
   // invoice can account for it. With restock:false nothing moved, so no plan
   // is recorded (and none is counted as prior stock later).
   const storedReturnItems = restock
-    ? returnItems.map((it) => ({
-        ...it,
-        restockPlan: plansBySku.get(returnIdentityKey(it.sku, it.variantId)) ?? [],
-      }))
-    : returnItems
-
-  // Credit note = the returned ex-GST line value PLUS its proportional GST
-  // (less the same proportion of discount/TDS). A full return therefore
-  // credits the invoice's whole net receivable.
-  const exGst = round2(returnItems.reduce((a, it) => a + it.amount, 0))
-  const credit = returnTotals(exGst, invoice)
-  const amount = credit.amount
   const now = new Date()
   const ym = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`
   let number = `CR${ym}-${Math.floor(100000 + Math.random() * 900000)}`
@@ -798,16 +800,17 @@ export async function applyInvoiceReturn(
   const statusChanged = nextStatus !== null && currentStatus !== 'cancelled' && currentStatus !== 'refunded'
   if (statusChanged) {
     await tx.update(schema.salesInvoices).set({ status: nextStatus }).where(eq(schema.salesInvoices.id, invoice.id as string))
-  }    return {
-      ok: true,
-      result: {
-        returnId: ret.id as string,
-        creditNoteNumber: number,
-        invoiceNumber: String(invoice.number ?? ''),
-        amount,
-        quantity: returnItems.reduce((a, it) => a + it.qty, 0),
-        restocked: restock,
-        replayed: false,
+  }
+  return {
+    ok: true,
+    result: {
+      returnId: ret.id as string,
+      creditNoteNumber: number,
+      invoiceNumber: String(invoice.number ?? ''),
+      amount,
+      quantity: returnItems.reduce((a, it) => a + it.qty, 0),
+      restocked: restock,
+      replayed: false,
       status: statusChanged ? nextStatus : null,
       lines: linesAfter,
     },

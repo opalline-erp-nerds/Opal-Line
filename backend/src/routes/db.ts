@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { Router, type Request, type Response, json as expressJson } from 'express'
 import argon2 from 'argon2'
 import { desc, eq, ilike, inArray, or, sql, and, gte, lte, ne, isNull, type SQL } from 'drizzle-orm'
@@ -11,10 +11,8 @@ import {
 } from '../scanCode'
 import { findProductsBySku, generateUniqueSku, productCodeSettings } from '../lib/skuIdentity'
 import { isGenericSku, migrationWarnings, planSkuMigration, type SkuReferences } from '../lib/skuMigration'
-import { DEFAULT_LOCATION_ID, applyStockMovement, assertStockAvailable, availableAtLocation, ensureDefaultLocation, InsufficientStockError, resolveMovementLocation, setStockTotalTo, type StockSkuResolution, type Tx } from '../stock'
-import { collectedByInvoice, invoiceOutstanding } from '../outstanding'
 import { applyInvoiceReturn, aggregateReturnedBySku, nextInvoiceStatus, summarizeReturnLines } from '../invoiceReturn'
-import { computeUserPermissions, isSuperAdminUser, requirePermission, roleGrantsAnyModule } from '../rbac'
+import { computeUserPermissions, isSuperAdminUser, requireAnyPermission, requirePermission, roleGrantsAnyModule } from '../rbac'
 import {
   validate,
   recoveryPasswordSchema,
@@ -26,6 +24,7 @@ import {
 import { clearRecoveryPassword, getRecoveryPasswordSource, isRecoveryRole, RECOVERY_PASSWORD_HASH_KEY, RECOVERY_PASSWORD_KEY, setRecoveryPassword } from '../recoveryPassword'
 import { actorFromRequest,  recordActivity } from '../activity'
 import { recordProductPrice } from '../lib/productPriceHistory'
+import { normalizeProductSetup } from '../lib/productSetup'
 import { encrypt, decrypt,  encryptSecret } from '../lib/crypto'
 import { isConfigured as isShopifyConfigured, config as shopifyConfig, normalizeShopDomain } from '../config'
 import { upsertEnvVar } from '../lib/envfile'
@@ -42,6 +41,24 @@ import {
 } from '../lib/stockAging'
 import { gstOn, invoiceTotals } from '../invoiceTotals'
 import { normalizeInvoicePayment, normalizeInvoicePaymentPatch } from '../invoicePayment'
+import {
+  DEFAULT_LOCATION_ID,
+  ensureDefaultLocation,
+  availableAtLocation,
+  applyStockMovement,
+  assertStockAvailable,
+  InsufficientStockError,
+  setStockTotalTo,
+  resolveMovementLocation,
+  type StockSkuResolution,
+  type Tx,
+} from '../stock'
+
+import {
+  OPEN_INVOICE_WHERE,
+  collectedByInvoice,
+  invoiceOutstanding,
+} from '../outstanding'
 import { fixedPieceRateFor } from '../orderPricing'
 import {
   invoiceComponentTotals,
@@ -81,6 +98,54 @@ function requireDb(res: Response) {
     return false
   }
   return true
+}
+
+type BankAccountUndoSnapshot = {
+  id: string
+  row: Record<string, unknown>
+  userId: string | null
+  expiresAt: number
+}
+
+const BANK_ACCOUNT_UNDO_TTL_MS = 10 * 60 * 1000
+const bankAccountUndoSnapshots = new Map<string, BankAccountUndoSnapshot>()
+
+function pruneBankAccountUndoSnapshots() {
+  const now = Date.now()
+  for (const [token, snapshot] of bankAccountUndoSnapshots) {
+    if (snapshot.expiresAt <= now) bankAccountUndoSnapshots.delete(token)
+  }
+}
+
+function createBankAccountUndoSnapshot(existing: Record<string, unknown>, userId: string | null) {
+  pruneBankAccountUndoSnapshots()
+  while (bankAccountUndoSnapshots.size >= 100) {
+    const oldest = bankAccountUndoSnapshots.keys().next().value
+    if (!oldest) break
+    bankAccountUndoSnapshots.delete(oldest)
+  }
+  const row = { ...existing }
+  const plainNumber = typeof row.accountNumber === 'string' ? row.accountNumber.trim() : ''
+  if (plainNumber && !row.accountNumberEncrypted) {
+    row.accountNumberEncrypted = encrypt(plainNumber)
+  }
+  delete row.accountNumber
+  delete row.maskedAccountNumber
+  const token = randomBytes(24).toString('hex')
+  bankAccountUndoSnapshots.set(token, {
+    id: String(existing.id),
+    row,
+    userId,
+    expiresAt: Date.now() + BANK_ACCOUNT_UNDO_TTL_MS,
+  })
+  return token
+}
+
+function getBankAccountUndoSnapshot(token: string, id: string, userId: string | null) {
+  pruneBankAccountUndoSnapshots()
+  const snapshot = bankAccountUndoSnapshots.get(token)
+  if (!snapshot || snapshot.id !== id || snapshot.userId !== userId) return null
+  return snapshot
 }
 
 const COLUMNS_KEY = Symbol.for('drizzle:Columns')
@@ -352,13 +417,28 @@ export function num(value: unknown, fallback: number) {
 }
 
 function maskBankAccount(row: Record<string, unknown>): Record<string, unknown> {
-  if (!row || row.account_number_encrypted == null) return row
-  try {
-    const full = decrypt(String(row.account_number_encrypted))
-    row.accountNumber = full
-  } catch {
-    row.accountNumber = ''
+  if (!row) return row
+  const encrypted = row.accountNumberEncrypted ?? row.account_number_encrypted
+  let masked = ''
+  if (encrypted != null) {
+    try {
+      const digits = String(decrypt(String(encrypted))).replace(/\D/g, '')
+      const last4 = digits.slice(-4)
+      masked = last4 ? `••••${last4}` : ''
+    } catch {
+      masked = ''
+    }
+  } else {
+    // Existing accounts predate the encrypted column: they keep the already
+    // masked value in account_number. Dropping it here made every restored
+    // account show "—" on the Bank Accounts page.
+    const legacy = String(row.accountNumber ?? '').trim()
+    const digits = legacy.replace(/\D/g, '')
+    masked = digits.length >= 4 ? `••••${digits.slice(-4)}` : legacy
   }
+  row.accountNumber = masked
+  row.maskedAccountNumber = masked
+  delete row.accountNumberEncrypted
   delete row.account_number_encrypted
   return row
 }
@@ -475,7 +555,7 @@ dbRouter.get('/products', async (req: Request, res: Response) => {
 // on save. `categoryId` (a Collections & Categories row) supplies the category's
 // own prefix, so the proposal and the saved code agree. Registered before
 // /products/:id to avoid param capture.
-dbRouter.get('/products/next-sku', requirePermission('inventory', 'create'), async (req, res) => {
+dbRouter.get('/products/next-sku', requireAnyPermission(['products', 'inventory'], 'create'), async (req, res) => {
   if (!requireDb(res)) return
   const requestedName = String(req.query.category ?? '').trim()
   const categoryId = String(req.query.categoryId ?? '').trim()
@@ -501,7 +581,7 @@ dbRouter.get('/products/next-sku', requirePermission('inventory', 'create'), asy
 })
 
 // QR Code labels (must be before /products/:id to avoid param capture)
-dbRouter.get('/products/labels/presets', requirePermission('inventory', 'view'), async (_req, res) => {
+dbRouter.get('/products/labels/presets', requireAnyPermission(['products', 'inventory'], 'view'), async (_req, res) => {
   const { LABEL_PRESET_LIST } = await import('../barcodeLabels')
   res.json(LABEL_PRESET_LIST)
 })
@@ -563,7 +643,7 @@ function unknownLabelPresetMessage(error: unknown): string | null {
     : null
 }
 
-dbRouter.get('/products/labels', requirePermission('inventory', 'view'), async (req, res) => {
+dbRouter.get('/products/labels', requireAnyPermission(['products', 'inventory'], 'view'), async (req, res) => {
   try {
     const { fetchAllProductLabels, fetchProductLabels, generateLabelsPDF } = await import('../barcodeLabels')
     // Optional `ids` query (comma-separated product IDs) → labels for selected products only
@@ -585,7 +665,7 @@ dbRouter.get('/products/labels', requirePermission('inventory', 'view'), async (
   }
 })
 
-dbRouter.post('/products/labels', requirePermission('inventory', 'view'), async (req, res) => {
+dbRouter.post('/products/labels', requireAnyPermission(['products', 'inventory'], 'view'), async (req, res) => {
   try {
     const { fetchProductLabels, generateLabelsPDF } = await import('../barcodeLabels')
     const ids: string[] = Array.isArray(req.body?.productIds) ? req.body.productIds : []
@@ -609,7 +689,7 @@ dbRouter.post('/products/labels', requirePermission('inventory', 'view'), async 
 
 // Raw ZPL output for a ZPL-capable label printer / print server. Returns text
 // only — it is never written to a raw socket from the server.
-dbRouter.post('/products/labels/zpl', requirePermission('inventory', 'view'), async (req, res) => {
+dbRouter.post('/products/labels/zpl', requireAnyPermission(['products', 'inventory'], 'view'), async (req, res) => {
   try {
     const { fetchProductLabels } = await import('../barcodeLabels')
     const { renderZpl, zplOptionsForPreset } = await import('../zpl')
@@ -722,7 +802,7 @@ async function collectSkuReferences(tx: any, skus: string[]): Promise<Map<string
 
 // Summary for the Products screen: how many products still carry a generic
 // SKU, so the migration action can surface only when it has work to do.
-dbRouter.get('/products/skus/summary', requirePermission('inventory', 'view'), async (_req, res) => {
+dbRouter.get('/products/skus/summary', requireAnyPermission(['products', 'inventory'], 'view'), async (_req, res) => {
   if (!requireDb(res)) return
   try {
     const rows = await db!.select({ sku: s.products.sku }).from(s.products)
@@ -736,7 +816,7 @@ dbRouter.get('/products/skus/summary', requirePermission('inventory', 'view'), a
 // Regenerate generic SKUs. Body: { apply?: boolean, ids?: string[] }.
 // Default (apply absent/false) is a dry run returning the full plan plus the
 // references found; with apply: true the plan is executed in one transaction.
-dbRouter.post('/products/skus/regenerate', requirePermission('inventory', 'edit'), async (req, res) => {
+dbRouter.post('/products/skus/regenerate', requireAnyPermission(['products', 'inventory'], 'edit'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const apply = req.body?.apply === true
@@ -857,7 +937,7 @@ dbRouter.post('/products/skus/regenerate', requirePermission('inventory', 'edit'
 // carry a QR code that encodes only the SKU (e.g. OL-RNG-001), so scanning one
 // resolves the product here. Input is normalised first so a keyboard-wedge
 // scan and a typed value resolve identically.
-dbRouter.get('/products/scan', requirePermission('inventory', 'view'), async (req, res) => {
+dbRouter.get('/products/scan', requireAnyPermission(['products', 'inventory'], 'view'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const formatError = scanCodeError(req.query.code)
@@ -1325,7 +1405,7 @@ dbRouter.post('/inventory/stock-count', requirePermission('inventory', 'edit'), 
 })
 
 // Product catalog PDF + duplicate SKU detection (before /products/:id to avoid param capture)
-dbRouter.get('/products/catalog-pdf', requirePermission('inventory', 'view'), async (_req, res) => {
+dbRouter.get('/products/catalog-pdf', requireAnyPermission(['products', 'inventory'], 'view'), async (_req, res) => {
   try {
     const { generateCatalogPDF } = await import('../catalogPdf')
     const pdf = await generateCatalogPDF()
@@ -1340,7 +1420,7 @@ dbRouter.get('/products/catalog-pdf', requirePermission('inventory', 'view'), as
 })
 
 // Duplicate SKU detection
-dbRouter.get('/products/duplicates', requirePermission('inventory', 'view'), async (_req, res) => {
+dbRouter.get('/products/duplicates', requireAnyPermission(['products', 'inventory'], 'view'), async (_req, res) => {
   if (!requireDb(res)) return
   try {
     const rows = await db!.execute<Record<string, unknown>>(sql`
@@ -1359,7 +1439,7 @@ dbRouter.get('/products/duplicates', requirePermission('inventory', 'view'), asy
 })
 
 /** Last selling price recorded before local midnight, one row per product. */
-dbRouter.get('/products/last-day-prices', requirePermission('inventory', 'view'), async (_req, res) => {
+dbRouter.get('/products/last-day-prices', requireAnyPermission(['products', 'inventory'], 'view'), async (_req, res) => {
   if (!requireDb(res)) return
   try {
     const start = new Date()
@@ -1482,6 +1562,136 @@ dbRouter.get('/customers', listOf(s.customers, s.customers.name))
 dbRouter.get('/customers/:id', oneOf(s.customers, s.customers.id))
 
 dbRouter.get('/suppliers', listOf(s.suppliers, s.suppliers.name))
+dbRouter.get('/suppliers/summary', requirePermission('purchase', 'view'), async (_req, res) => {
+  if (!requireDb(res)) return
+  try {
+    const { supplierPayablesFromRows, allocationPaidByInvoice, supplierName } = await import('../payables')
+    const [people, invoices, allocations, returns] = await Promise.all([
+      db!.select().from(s.suppliers).orderBy(s.suppliers.name),
+      db!.select({
+        id: s.purchaseInvoices.id,
+        number: s.purchaseInvoices.number,
+        supplier: s.purchaseInvoices.supplier,
+        status: s.purchaseInvoices.status,
+        date: s.purchaseInvoices.date,
+        total: s.purchaseInvoices.total,
+        tcsAmount: s.purchaseInvoices.tcsAmount,
+        paidAmount: s.purchaseInvoices.paidAmount,
+      }).from(s.purchaseInvoices),
+      db!.select({
+        invoiceId: s.supplierPaymentAllocations.invoiceId,
+        invoiceNumber: s.supplierPaymentAllocations.invoiceNumber,
+        amount: s.supplierPaymentAllocations.amount,
+      }).from(s.supplierPaymentAllocations),
+      db!.select({
+        id: s.purchaseReturns.id,
+        number: s.purchaseReturns.number,
+        supplier: s.purchaseReturns.supplier,
+        invoiceId: s.purchaseReturns.invoiceId,
+        status: s.purchaseReturns.status,
+        amount: s.purchaseReturns.amount,
+      }).from(s.purchaseReturns),
+    ])
+    const summary = supplierPayablesFromRows(invoices, allocationPaidByInvoice(allocations), returns)
+    const byName = new Map<string, { invoicedTotal: number; paid: number; credits: number; outstanding: number; invoiceCount: number }>()
+    for (const row of summary.suppliers) {
+      const key = supplierName(row.supplier).toLowerCase()
+      const current = byName.get(key) ?? { invoicedTotal: 0, paid: 0, credits: 0, outstanding: 0, invoiceCount: 0 }
+      current.invoicedTotal = Math.round((current.invoicedTotal + row.invoicedTotal) * 100) / 100
+      current.paid = Math.round((current.paid + row.paid) * 100) / 100
+      current.credits = Math.round((current.credits + row.credits) * 100) / 100
+      current.outstanding = Math.round((current.outstanding + row.outstanding) * 100) / 100
+      current.invoiceCount += row.invoiceCount
+      byName.set(key, current)
+    }
+    const blank = { invoicedTotal: 0, paid: 0, credits: 0, outstanding: 0, invoiceCount: 0 }
+    const rows = people.map((person) => {
+      const money = byName.get(supplierName(person.name).toLowerCase()) ?? blank
+      return {
+        id: person.id,
+        name: person.name,
+        contact: person.contact ?? '',
+        phone: person.phone ?? '',
+        alternatePhone: person.alternatePhone,
+        email: person.email,
+        gstin: person.gstin,
+        city: person.city ?? '',
+        address: person.address,
+        status: person.status === 'inactive' ? 'inactive' : 'active',
+        ...money,
+      }
+    })
+    const total = (key: 'invoicedTotal' | 'paid' | 'credits' | 'outstanding') =>
+      Math.round(rows.reduce((sum, row) => sum + row[key], 0) * 100) / 100
+    res.json({
+      supplierCount: rows.length,
+      activeCount: rows.filter((row) => row.status === 'active').length,
+      invoicedTotal: total('invoicedTotal'),
+      paid: total('paid'),
+      credits: total('credits'),
+      outstanding: total('outstanding'),
+      invoiceCount: rows.reduce((sum, row) => sum + row.invoiceCount, 0),
+      suppliers: rows,
+    })
+  } catch (err) {
+    logger.error({ err }, 'Supplier summary failed')
+    res.status(500).json({ error: 'Failed to load supplier summary' })
+  }
+})
+dbRouter.get('/suppliers/:id/ledger', requirePermission('purchase', 'view'), async (req, res) => {
+  if (!requireDb(res)) return
+  try {
+    const { buildSupplierLedger } = await import('../supplierLedger')
+    const id = routeParam(req.params.id)
+    const [supplier] = await db!.select().from(s.suppliers).where(eq(s.suppliers.id, id)).limit(1)
+    if (!supplier) return res.status(404).json({ error: 'Supplier not found' })
+    const [invoices, payments, allocations, returns] = await Promise.all([
+      db!.select({
+        id: s.purchaseInvoices.id,
+        number: s.purchaseInvoices.number,
+        supplier: s.purchaseInvoices.supplier,
+        status: s.purchaseInvoices.status,
+        date: s.purchaseInvoices.date,
+        total: s.purchaseInvoices.total,
+        tcsAmount: s.purchaseInvoices.tcsAmount,
+        paidAmount: s.purchaseInvoices.paidAmount,
+      }).from(s.purchaseInvoices),
+      db!.select({
+        id: s.supplierPayments.id,
+        ref: s.supplierPayments.ref,
+        supplier: s.supplierPayments.supplier,
+        amount: s.supplierPayments.amount,
+        method: s.supplierPayments.method,
+        date: s.supplierPayments.date,
+        note: s.supplierPayments.note,
+      }).from(s.supplierPayments),
+      db!.select({
+        paymentId: s.supplierPaymentAllocations.paymentId,
+        invoiceId: s.supplierPaymentAllocations.invoiceId,
+        invoiceNumber: s.supplierPaymentAllocations.invoiceNumber,
+        amount: s.supplierPaymentAllocations.amount,
+      }).from(s.supplierPaymentAllocations),
+      db!.select({
+        id: s.purchaseReturns.id,
+        number: s.purchaseReturns.number,
+        supplier: s.purchaseReturns.supplier,
+        invoiceId: s.purchaseReturns.invoiceId,
+        status: s.purchaseReturns.status,
+        amount: s.purchaseReturns.amount,
+        date: s.purchaseReturns.date,
+      }).from(s.purchaseReturns),
+    ])
+    const from = typeof req.query.from === 'string' ? req.query.from : null
+    const to = typeof req.query.to === 'string' ? req.query.to : null
+    res.json({
+      supplier: { id: supplier.id, name: supplier.name },
+      ...buildSupplierLedger({ supplier: supplier.name, invoices, payments, allocations, returns, from, to }),
+    })
+  } catch (err) {
+    logger.error({ err }, 'Supplier ledger failed')
+    res.status(500).json({ error: 'Failed to load supplier ledger' })
+  }
+})
 dbRouter.get('/suppliers/unmatched-products', requirePermission('purchase', 'view'), async (_req, res) => {
   if (!requireDb(res)) return
   try {
@@ -2016,7 +2226,7 @@ dbRouter.post('/invoices/:id/duplicate', requirePermission('sales', 'create'), a
       return created
     })
     recordCrud('invoices', 'Created', req, row)
-    void import('../accounting/postings').then(({ postSalesInvoiceJournal }) => postSalesInvoiceJournal(row.id, req.userId ?? null)).catch((err) => logger.warn({ err, invoiceId: row.id }, 'Failed to auto-post sales invoice journal'))
+    await import('../accounting/postings').then(({ postSalesInvoiceJournal }) => postSalesInvoiceJournal(row.id, req.userId ?? null)).catch((err) => logger.warn({ err, invoiceId: row.id }, 'Failed to auto-post sales invoice journal'))
     res.status(201).json(stripHash(row))
   } catch {
     res.status(400).json({ error: 'Failed to duplicate invoice' })
@@ -2114,7 +2324,7 @@ dbRouter.post('/invoices', requirePermission('sales', 'create'), async (req, res
     })
 
     recordCrud('invoices', 'Created', req, row)
-    void import('../accounting/postings').then(({ postSalesInvoiceJournal }) => postSalesInvoiceJournal(row.id, req.userId ?? null)).catch((err) => logger.warn({ err, invoiceId: row.id }, 'Failed to auto-post sales invoice journal'))
+    await import('../accounting/postings').then(({ postSalesInvoiceJournal }) => postSalesInvoiceJournal(row.id, req.userId ?? null)).catch((err) => logger.warn({ err, invoiceId: row.id }, 'Failed to auto-post sales invoice journal'))
     // Loyalty: award points on new invoices (fire-and-forget, never blocks billing)
     void import('../loyalty').then(({ earnForInvoice }) =>
       earnForInvoice({
@@ -2257,7 +2467,7 @@ dbRouter.patch('/invoices/:id', requirePermission('sales', 'edit'), async (req, 
 
     if (!row) return res.status(404).json({ error: 'Not found' })
     recordCrud('invoices', 'Updated', req, row)
-    void import('../accounting/postings').then(({ postSalesInvoiceJournal }) => postSalesInvoiceJournal(row.id, req.userId ?? null)).catch((err) => logger.warn({ err, invoiceId: row.id }, 'Failed to sync sales invoice journal'))
+    await import('../accounting/postings').then(({ postSalesInvoiceJournal }) => postSalesInvoiceJournal(row.id, req.userId ?? null)).catch((err) => logger.warn({ err, invoiceId: row.id }, 'Failed to sync sales invoice journal'))
 
     // Marking an invoice cancelled / refunded gives back the loyalty points it
     // earned (the earn entry is skipped when an invoice is voided up front).
@@ -2304,10 +2514,18 @@ dbRouter.delete('/invoices/:id', requirePermission('sales', 'delete'), async (re
       await tx.delete(s.salesInvoiceItems).where(eq(s.salesInvoiceItems.invoiceId, routeParam(req.params.id)))
       await tx.delete(s.salesInvoices).where(eq(s.salesInvoices.id, routeParam(req.params.id)))
       recordCrud('invoices', 'Deleted', req, existing)
-      void import('../accounting/journal').then(({ removeJournalEntry }) => removeJournalEntry('invoice', existing.id, req.userId ?? null)).catch((err) => logger.warn({ err, invoiceId: existing.id }, 'Failed to remove sales invoice journal'))
       return existing
     })
     if (!removed) return res.status(404).json({ error: 'Not found' })
+    // Journal cleanup runs AFTER the delete commits, and removes BOTH postings
+    // the invoice created. Leaving the COGS entry behind would keep stock cost
+    // in P&L and relieve inventory for an invoice that no longer exists.
+    await import('../accounting/journal')
+      .then(({ removeJournalEntry }) => Promise.all([
+        removeJournalEntry('invoice', removed.id, req.userId ?? null),
+        removeJournalEntry('invoice-cogs', removed.id, req.userId ?? null),
+      ]))
+      .catch((err) => logger.warn({ err, invoiceId: removed.id }, 'Failed to remove sales invoice journal'))
     // Deleting an invoice must undo everything it granted: stock is restored
     // above, and the loyalty points it earned go back too — the same rule as
     // marking it cancelled/refunded. Fire-and-forget so the delete never
@@ -2418,7 +2636,12 @@ dbRouter.post('/sales-orders/by-invoice/:invoice/reinvoice', requirePermission('
     })
     if (!removed) return res.status(404).json({ error: `Invoice ${cancelledNumber} not found` })
     recordCrud('invoices', 'Deleted', req, removed)
-    void import('../accounting/journal').then(({ removeJournalEntry }) => removeJournalEntry('invoice', removed.id, req.userId ?? null)).catch((err) => logger.warn({ err, invoiceId: removed.id }, 'Failed to remove sales invoice journal'))
+    await import('../accounting/journal')
+      .then(({ removeJournalEntry }) => Promise.all([
+        removeJournalEntry('invoice', removed.id, req.userId ?? null),
+        removeJournalEntry('invoice-cogs', removed.id, req.userId ?? null),
+      ]))
+      .catch((err) => logger.warn({ err, invoiceId: removed.id }, 'Failed to remove sales invoice journal'))
     void import('../loyalty')
       .then(({ reverseEarnedForInvoice }) =>
         reverseEarnedForInvoice({
@@ -2594,7 +2817,7 @@ async function applyImportedStock(
   }
 }
 
-dbRouter.post('/products/bulk-import', requirePermission('inventory', 'edit'), async (req, res) => {
+dbRouter.post('/products/bulk-import', requireAnyPermission(['products', 'inventory'], 'edit'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const rawRows: unknown[] = Array.isArray(req.body?.rows) ? req.body.rows : []
@@ -2696,7 +2919,7 @@ dbRouter.post('/products/bulk-import', requirePermission('inventory', 'edit'), a
 // ─── Bulk image upload, auto-matched to products by SKU from filename ────────
 // Own body limit: batches of data-URL images dwarf the global 1mb json limit
 // (200-image cap × up to 8MB per image → allow up to 25mb like /uploads/image)
-dbRouter.post('/products/bulk-images', requirePermission('inventory', 'edit'), expressJson({ limit: '25mb' }), async (req, res) => {
+dbRouter.post('/products/bulk-images', requireAnyPermission(['products', 'inventory'], 'edit'), expressJson({ limit: '25mb' }), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const images: Array<{ filename?: unknown; dataUrl?: unknown }> = Array.isArray(req.body?.images) ? req.body.images : []
@@ -2734,7 +2957,7 @@ dbRouter.post('/products/bulk-images', requirePermission('inventory', 'edit'), e
 })
 
 // ─── Products CSV Import (server-side CSV parse + field mapping) ───────────
-dbRouter.post('/products/import-csv', requirePermission('inventory', 'edit'), async (req, res) => {
+dbRouter.post('/products/import-csv', requireAnyPermission(['products', 'inventory'], 'edit'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const csvText = typeof req.body?.csv === 'string' ? req.body.csv : ''
@@ -2975,7 +3198,7 @@ dbRouter.post('/invoices/:id/return', requirePermission('sales', 'create'), asyn
     if (!outcome.ok) return res.status(outcome.status).json({ error: outcome.error })
     const { result } = outcome
     recordCrud('sales-returns', 'Created', req, { id: result.returnId, number: result.creditNoteNumber, invoiceId: routeParam(req.params.id), amount: result.amount, quantity: result.quantity })
-    void import('../accounting/postings').then(({ postSalesReturnJournal }) => postSalesReturnJournal(result.returnId, req.userId ?? null)).catch((err) => logger.warn({ err, returnId: result.returnId }, 'Failed to auto-post sales return journal'))
+    await import('../accounting/postings').then(({ postSalesReturnJournal }) => postSalesReturnJournal(result.returnId, req.userId ?? null)).catch((err) => logger.warn({ err, returnId: result.returnId }, 'Failed to auto-post sales return journal'))
     // Give back the points earned on the value being returned.
     void import('../loyalty')
       .then(({ reverseEarnedForInvoice }) =>
@@ -4435,7 +4658,22 @@ dbRouter.post('/purchase-orders/from-reorder', requirePermission('purchase', 'cr
   }
 })
 
-dbRouter.get('/purchase-invoices', listOf(s.purchaseInvoices, s.purchaseInvoices.date))
+// Purchase invoices with the status, paid amount and balance reconciled
+// against the payment ledger. A raw row has no balance, and a status that
+// outran its paid amount is exactly how a paid bill quoted its whole value as
+// still owed next to the purchase report calling it paid.
+dbRouter.get('/purchase-invoices', async (req, res) => {
+  if (!requireDb(res)) return
+  try {
+    const { enrichPurchaseInvoices } = await import('../purchases')
+    const result = await paginate(s.purchaseInvoices, req.query, s.purchaseInvoices.date, req)
+    const rows = result.data.map((row: Record<string, unknown>) => stripHash(row))
+    res.json({ ...result, data: await enrichPurchaseInvoices(rows) })
+  } catch (err) {
+    logger.error({ err }, 'purchase invoice list failed')
+    res.status(500).json({ error: 'Internal server error' })
+  }
+})
 // Line items + live balance for one purchase invoice.
 dbRouter.get('/purchase-invoices/:id/with-items', requirePermission('purchase', 'view'), async (req, res) => {
   try {
@@ -4459,7 +4697,7 @@ dbRouter.get('/purchase-invoices/:id/with-items', requirePermission('purchase', 
 async function insertPurchaseInvoice(input: Record<string, unknown>) {
   const {
     normalizePurchaseItems, purchaseTotals, saveInvoiceItems,
-    splitInputGst, getBusinessState, computeTcs,
+    splitInputGst, getBusinessState, computeTcs, resolvePurchaseOpeningPayment,
   } = await import('../purchases')
   const body = input
   const number = String(body.number ?? '').trim()
@@ -4476,6 +4714,12 @@ async function insertPurchaseInvoice(input: Record<string, unknown>) {
   const gstSplit = splitInputGst(totals.tax, supplierGstin, await getBusinessState())
   const tcs = computeTcs(totals.cost, body.tcsRate as number | null | undefined)
   const date = body.date ? String(body.date) : new Date().toISOString()
+  const opening = resolvePurchaseOpeningPayment({
+    status: body.status,
+    paidAmount: body.paidAmount,
+    total: totals.total,
+    tcsAmount: tcs.tcsAmount,
+  })
   const id = randomUUID()
   // Where the goods are being received. Absent means the default store.
   const locationId = await resolveMovementLocation(body.locationId as string | undefined)
@@ -4494,7 +4738,7 @@ async function insertPurchaseInvoice(input: Record<string, unknown>) {
         cost: totals.cost,
         tax: totals.tax,
         total: totals.total,
-        paidAmount: 0,
+        paidAmount: opening.paidAmount,
         supplierGstin,
         supplierState: gstSplit.supplierState || null,
         cgst: gstSplit.cgst,
@@ -4504,7 +4748,7 @@ async function insertPurchaseInvoice(input: Record<string, unknown>) {
         tcsAmount: tcs.tcsAmount,
         // Link back to the PO this received, so ordered-vs-received works.
         orderId: body.orderId ? String(body.orderId) : null,
-        status: String(body.status ?? 'pending'),
+        status: opening.status,
         date,
         // Goods can be delivered to a branch rather than the main store.
         locationId,
@@ -4527,13 +4771,17 @@ dbRouter.post('/purchase-invoices', requirePermission('purchase', 'create'), asy
     const result = await insertPurchaseInvoice(body)
 
     recordCrud('purchase-invoices', 'Created', req, result.row)
-    void import('../accounting/postings').then(({ postPurchaseInvoiceJournal }) => postPurchaseInvoiceJournal(result.row.id, req.userId ?? null)).catch((err) => logger.warn({ err, purchaseInvoiceId: result.row.id }, 'Failed to auto-post purchase invoice journal'))
+    const { postPurchaseInvoiceJournal } = await import('../accounting/postings')
+    await postPurchaseInvoiceJournal(result.row.id, req.userId ?? null)
     logger.info(
       { number, supplier: result.row.supplier, lines: result.saved.lines, stocked: result.saved.stocked, total: result.totals.total },
       'Purchase invoice received - stock updated',
     )
     res.status(201).json({ ...stripHash(result.row), items: result.items, lines: result.saved.lines, stockedSkus: result.saved.stocked })
   } catch (err) {
+    if (err instanceof Error && err.name === 'PurchasePaymentError') {
+      return res.status(400).json({ error: err.message })
+    }
     const msg = err instanceof Error ? err.message : 'Unknown error'
     logger.error({ err }, 'purchase invoice create failed')
     // Drizzle wraps the driver error, so the constraint text ("duplicate key
@@ -4596,6 +4844,16 @@ dbRouter.patch('/purchase-invoices/:id', requirePermission('purchase', 'edit'), 
       }
     }
 
+    // A bill marked paid is settled in full. Writing only the status left the
+    // paid amount at 0, so the invoice list and detail quoted the whole bill
+    // as outstanding while the report called it paid.
+    if (nextStatus && nextStatus.toLowerCase() === 'paid') {
+      const gross =
+        (patch.total !== undefined ? Number(patch.total) : Number(existing.total ?? 0)) +
+        (patch.tcsAmount !== undefined ? Number(patch.tcsAmount) : Number(existing.tcsAmount ?? 0))
+      patch.paidAmount = Math.round(Math.max(0, gross) * 100) / 100
+    }
+
     const { updated, reversedSkus, stockedSkus } = await db!.transaction(async (tx) => {
       let reversed = 0
       let stocked = 0
@@ -4627,7 +4885,8 @@ dbRouter.patch('/purchase-invoices/:id', requirePermission('purchase', 'edit'), 
     })
 
     recordCrud('purchase-invoices', 'Updated', req, updated)
-    void import('../accounting/postings').then(({ postPurchaseInvoiceJournal }) => postPurchaseInvoiceJournal(updated.id, req.userId ?? null)).catch((err) => logger.warn({ err, purchaseInvoiceId: updated.id }, 'Failed to sync purchase invoice journal'))
+    const { postPurchaseInvoiceJournal } = await import('../accounting/postings')
+    await postPurchaseInvoiceJournal(updated.id, req.userId ?? null)
     res.json({
       ...stripHash(updated),
       balance: balanceOf(updated),
@@ -4664,7 +4923,8 @@ dbRouter.delete('/purchase-invoices/:id', requirePermission('purchase', 'delete'
     })
     if (!removed) return res.status(404).json({ error: 'Purchase invoice not found' })
     recordCrud('purchase-invoices', 'Deleted', req, removed)
-    void import('../accounting/journal').then(({ removeJournalEntry }) => removeJournalEntry('purchase-invoice', removed.id, req.userId ?? null)).catch((err) => logger.warn({ err, purchaseInvoiceId: removed.id }, 'Failed to remove purchase invoice journal'))
+    const { removeJournalEntry } = await import('../accounting/journal')
+    await removeJournalEntry('purchase-invoice', removed.id, req.userId ?? null)
     res.json({ ok: true, id: routeParam(req.params.id) })
   } catch (err) {
     logger.error({ err }, 'purchase invoice delete failed')
@@ -4729,7 +4989,8 @@ dbRouter.post('/purchase-invoices/:id/recreate', requirePermission('purchase', '
       return existing
     })
     recordCrud('purchase-invoices', 'Deleted', req, removed)
-    void import('../accounting/journal').then(({ removeJournalEntry }) => removeJournalEntry('purchase-invoice', removed.id, req.userId ?? null)).catch((err) => logger.warn({ err, purchaseInvoiceId: removed.id }, 'Failed to remove purchase invoice journal'))
+    const { removeJournalEntry } = await import('../accounting/journal')
+    await removeJournalEntry('purchase-invoice', removed.id, req.userId ?? null)
 
     // Reuse the create helper so stock is applied exactly once and totals,
     // GST split and TCS are computed the same way as a manual entry.
@@ -4744,7 +5005,8 @@ dbRouter.post('/purchase-invoices/:id/recreate', requirePermission('purchase', '
       locationId: existing.locationId,
     })
     recordCrud('purchase-invoices', 'Created', req, created.row)
-    void import('../accounting/postings').then(({ postPurchaseInvoiceJournal }) => postPurchaseInvoiceJournal(created.row.id, req.userId ?? null)).catch((err) => logger.warn({ err, purchaseInvoiceId: created.row.id }, 'Failed to auto-post recreated purchase invoice journal'))
+    const { postPurchaseInvoiceJournal } = await import('../accounting/postings')
+    await postPurchaseInvoiceJournal(created.row.id, req.userId ?? null)
     res.status(201).json({
       ok: true,
       cancelled: number,
@@ -5077,7 +5339,7 @@ dbRouter.post('/purchase-returns', requirePermission('purchase', 'create'), asyn
     })
 
     recordCrud('purchase-returns', 'Created', req, result.row)
-    void import('../accounting/hooks').then(({ queuePurchaseReturnJournal }) => queuePurchaseReturnJournal(result.row.id, req.userId ?? null)).catch((err) => logger.warn({ err, returnId: result.row.id }, 'Failed to sync purchase return journal'))
+    await import('../accounting/hooks').then(({ queuePurchaseReturnJournal }) => queuePurchaseReturnJournal(result.row.id, req.userId ?? null)).catch((err) => logger.warn({ err, returnId: result.row.id }, 'Failed to sync purchase return journal'))
     logger.info(
       { number, supplier, lines: result.saved.lines, reversed: result.saved.reversed },
       'Purchase return recorded',
@@ -5117,8 +5379,10 @@ dbRouter.patch('/purchase-returns/:id', requirePermission('purchase', 'edit'), a
       if (wasReceived && (nowCancelled || (nextStatus !== null && !nowReceived))) {
         // Leaving the received state — goods go back on the shelf.
         moved = await restoreReturnStock(existing.id, tx as never)
-      } else if (!wasReceived && (nowReceived || nowCancelled)) {
-        // Entering received (or being cancelled while already received).
+      } else if (!wasReceived && nowReceived) {
+        // Entering the received state — goods leave the shelf. A return that
+        // was never received (pending/approved/cancelled) has no stock to
+        // take back, so cancelling it must move nothing.
         moved = await reverseReturnStock(existing.id, tx as never)
       }
       const [row] = await tx.update(s.purchaseReturns).set(patch as never).where(eq(s.purchaseReturns.id, existing.id)).returning()
@@ -5126,7 +5390,7 @@ dbRouter.patch('/purchase-returns/:id', requirePermission('purchase', 'edit'), a
     })
 
     recordCrud('purchase-returns', 'Updated', req, updated)
-    void import('../accounting/hooks').then(({ queuePurchaseReturnJournal }) => queuePurchaseReturnJournal(updated.id, req.userId ?? null)).catch((err) => logger.warn({ err, returnId: updated.id }, 'Failed to sync purchase return journal'))
+    await import('../accounting/hooks').then(({ queuePurchaseReturnJournal }) => queuePurchaseReturnJournal(updated.id, req.userId ?? null)).catch((err) => logger.warn({ err, returnId: updated.id }, 'Failed to sync purchase return journal'))
     res.json({ ...stripHash(updated), stockMoved: moved })
   } catch (err) {
     if (respondInsufficientStock(res, err)) return // the transaction already rolled back
@@ -5368,7 +5632,7 @@ dbRouter.get('/inventory/locations/:id', oneOf(s.inventoryLocations, s.inventory
 // names are globally unique so products.category stays unambiguous; SKU
 // prefixes are globally unique so future category-based codes cannot collide.
 
-dbRouter.get('/inventory/collections', requirePermission('inventory', 'view'), async (_req, res) => {
+dbRouter.get('/inventory/collections', requireAnyPermission(['products', 'inventory'], 'view'), async (_req, res) => {
   if (!requireDb(res)) return
   try {
     const rows = await db!
@@ -5401,7 +5665,7 @@ dbRouter.get('/inventory/collections', requirePermission('inventory', 'view'), a
  * so categories, products and any future references keep pointing at the same
  * row. System collections (Silver Jewels) and the pricing type are immutable.
  */
-dbRouter.patch('/inventory/collections/:id', requirePermission('inventory', 'edit'), async (req, res) => {
+dbRouter.patch('/inventory/collections/:id', requireAnyPermission(['products', 'inventory'], 'edit'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const id = routeParam(req.params.id)
@@ -5454,7 +5718,7 @@ dbRouter.patch('/inventory/collections/:id', requirePermission('inventory', 'edi
   }
 })
 
-dbRouter.get('/inventory/categories', requirePermission('inventory', 'view'), async (req, res) => {
+dbRouter.get('/inventory/categories', requireAnyPermission(['products', 'inventory'], 'view'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const collectionId = String(req.query.collectionId ?? '').trim()
@@ -5480,7 +5744,7 @@ dbRouter.get('/inventory/categories', requirePermission('inventory', 'view'), as
   }
 })
 
-dbRouter.post('/inventory/categories', requirePermission('inventory', 'create'), async (req, res) => {
+dbRouter.post('/inventory/categories', requireAnyPermission(['products', 'inventory'], 'create'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const collectionId = String(req.body?.collectionId ?? '').trim()
@@ -5535,7 +5799,7 @@ dbRouter.post('/inventory/categories', requirePermission('inventory', 'create'),
  * is left pointing at a category that no longer exists. SKUs, prices and stock
  * are never touched.
  */
-dbRouter.patch('/inventory/categories/:id', requirePermission('inventory', 'edit'), async (req, res) => {
+dbRouter.patch('/inventory/categories/:id', requireAnyPermission(['products', 'inventory'], 'edit'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const id = routeParam(req.params.id)
@@ -6771,10 +7035,15 @@ dbRouter.get('/settings/db-status', requirePermission('system', 'view'), async (
 // the ledger stays the only writer: a direct write would be silently reverted
 // by the next movement of any kind, which reads to a user as "my edit didn't
 // save". Stock is changed by a stock count at a location, or by a transfer.
-dbRouter.patch('/products/:id', requirePermission('inventory', 'edit'), async (req, res) => {
+dbRouter.patch('/products/:id', requireAnyPermission(['products', 'inventory'], 'edit'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const body = sanitize(req.body ?? {}, s.products)
+    if (body.setup !== undefined) {
+      const setup = normalizeProductSetup(body.setup)
+      if (!setup.ok) return res.status(400).json({ error: setup.error })
+      body.setup = setup.setup
+    }
     delete body.id
     // Product identifiers are immutable through a general edit: an existing
     // SKU is never silently overwritten, and the barcode workflow is gone
@@ -6889,7 +7158,7 @@ dbRouter.patch('/products/:id', requirePermission('inventory', 'edit'), async (r
 // been through the ledger counts against products.stock instead of a missing
 // level row, which would double-count it. Each call posts a count_adjust
 // movement, so the ledger still explains the new balance.
-dbRouter.patch('/products/:id/stock', requirePermission('inventory', 'edit'), async (req, res) => {
+dbRouter.patch('/products/:id/stock', requireAnyPermission(['products', 'inventory'], 'edit'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const [product] = await db!
@@ -7004,10 +7273,18 @@ dbRouter.patch('/products/:id/stock', requirePermission('inventory', 'edit'), as
 // Creating a product may state an opening quantity, but it is posted through
 // the ledger as an `opening` movement so the new product has real history
 // rather than a balance that appears from nowhere.
-dbRouter.post('/products', requirePermission('inventory', 'create'), async (req, res) => {
+dbRouter.post('/products', requireAnyPermission(['products', 'inventory'], 'create'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const body = sanitize(req.body ?? {}, s.products)
+    // Product Setup form (local language, margins, unit conversions …) is one
+    // jsonb value. Reject a bad one with a message the user can act on instead
+    // of storing a half-typed form.
+    if (body.setup !== undefined) {
+      const setup = normalizeProductSetup(body.setup)
+      if (!setup.ok) return res.status(400).json({ error: setup.error })
+      body.setup = setup.setup
+    }
     const name = String(body.name ?? '').trim()
     const requestedSku = String(body.sku ?? '').trim()
     // The category is what the SKU prefix is derived from (Chains → OL-CHN): a
@@ -7138,7 +7415,7 @@ dbRouter.post('/products', requirePermission('inventory', 'create'), async (req,
 // stocks (via a count_adjust ledger movement, never a silent overwrite), so
 // every existing sale, report and ledger flow keeps working on the parent.
 
-dbRouter.get('/products/:id/variants', requirePermission('inventory', 'view'), async (req, res) => {
+dbRouter.get('/products/:id/variants', requireAnyPermission(['products', 'inventory'], 'view'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const [product] = await db!
@@ -7158,7 +7435,7 @@ dbRouter.get('/products/:id/variants', requirePermission('inventory', 'view'), a
 // Replace-all save (the dialog owns the whole option/variant set, exactly
 // like Shopify's editor): validate, then swap the variant rows in one
 // transaction and roll the stock difference into the parent ledger.
-dbRouter.put('/products/:id/variants', requirePermission('inventory', 'edit'), async (req, res) => {
+dbRouter.put('/products/:id/variants', requireAnyPermission(['products', 'inventory'], 'edit'), async (req, res) => {
   if (!requireDb(res)) return
   const parsed = saveProductVariantsSchema.safeParse(req.body)
   if (!parsed.success) {
@@ -7511,6 +7788,31 @@ function recordCrud(name: string, action: string, req: Request, row: Record<stri
   })
 }
 
+dbRouter.post('/bank-accounts/:id/undo', requirePermission('accounts', 'create'), async (req, res) => {
+  if (!requireDb(res)) return
+  const id = routeParam(req.params.id)
+  const token = String(req.body?.token ?? '')
+  const snapshot = getBankAccountUndoSnapshot(token, id, req.userId ?? null)
+  if (!snapshot) return res.status(404).json({ error: 'Undo token expired or invalid' })
+  try {
+    const name = String(snapshot.row.name ?? '').trim()
+    const [conflict] = await db!
+      .select({ id: s.bankAccounts.id })
+      .from(s.bankAccounts)
+      .where(name ? or(eq(s.bankAccounts.id, id), eq(s.bankAccounts.name, name)) : eq(s.bankAccounts.id, id))
+      .limit(1)
+    if (conflict) return res.status(409).json({ error: 'Bank account already exists' })
+    const [restored] = await db!.insert(s.bankAccounts).values(snapshot.row as typeof s.bankAccounts.$inferInsert).returning()
+    bankAccountUndoSnapshots.delete(token)
+    const { syncBankOpeningBalance } = await import('../accounting/journal')
+    await syncBankOpeningBalance(db!)
+    recordCrud('bank-accounts', 'Restored', req, restored as unknown as Record<string, unknown>)
+    res.json({ ok: true, id: restored.id })
+  } catch {
+    res.status(500).json({ error: 'Failed to restore bank account' })
+  }
+})
+
 for (const [name, table] of Object.entries(resources)) {
   dbRouter.post(`/${name}`, requirePermission(resourceModule[name], 'create'), async (req, res) => {
     if (!requireDb(res)) return
@@ -7545,14 +7847,20 @@ for (const [name, table] of Object.entries(resources)) {
       const [row] = await db!.insert(table).values(body).returning()
       recordCrud(name, 'Created', req, row)
       if (name === 'expenses') {
-        // Await the ledger write so a freshly created/approved expense is
-        // already in Accounts when the client reloads or navigates away.
         const { postExpenseJournal } = await import('../accounting/postings')
         await postExpenseJournal(row.id, req.userId ?? null)
       } else if (name === 'payments') {
-        void import('../accounting/postings').then(({ postPaymentJournal }) => postPaymentJournal(row.id, req.userId ?? null)).catch((err) => logger.warn({ err, paymentId: row.id }, 'Failed to auto-post payment journal'))
+        const { postPaymentJournal } = await import('../accounting/postings')
+        await postPaymentJournal(row.id, req.userId ?? null)
+      } else if (name === 'purchase-invoices') {
+        const { postPurchaseInvoiceJournal } = await import('../accounting/postings')
+        await postPurchaseInvoiceJournal(row.id, req.userId ?? null)
+      } else if (isBankAccount) {
+        const { syncBankOpeningBalance } = await import('../accounting/journal')
+        await syncBankOpeningBalance(db!)
       }
-      res.status(201).json(stripHash(row))
+      const response = stripHash(row)
+      res.status(201).json(isBankAccount ? maskBankAccount(response) : response)
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unknown error'
       if ((err as { expenseValidation?: boolean })?.expenseValidation) {
@@ -7620,14 +7928,20 @@ for (const [name, table] of Object.entries(resources)) {
       if (!row) return res.status(404).json({ error: 'Not found' })
       recordCrud(name, 'Updated', req, row)
       if (name === 'expenses') {
-        // Approval posts; pending/rejected removes any earlier posting. The
-        // journal upsert is keyed by expense id, so re-approval cannot duplicate.
         const { postExpenseJournal } = await import('../accounting/postings')
         await postExpenseJournal(row.id, req.userId ?? null)
       } else if (name === 'payments') {
-        void import('../accounting/postings').then(({ postPaymentJournal }) => postPaymentJournal(row.id, req.userId ?? null)).catch((err) => logger.warn({ err, paymentId: row.id }, 'Failed to sync payment journal'))
+        const { postPaymentJournal } = await import('../accounting/postings')
+        await postPaymentJournal(row.id, req.userId ?? null)
+      } else if (name === 'purchase-invoices') {
+        const { postPurchaseInvoiceJournal } = await import('../accounting/postings')
+        await postPurchaseInvoiceJournal(row.id, req.userId ?? null)
+      } else if (isBankAccount) {
+        const { syncBankOpeningBalance } = await import('../accounting/journal')
+        await syncBankOpeningBalance(db!)
       }
-      res.json(stripHash(row))
+      const response = stripHash(row)
+      res.json(isBankAccount ? maskBankAccount(response) : response)
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unknown error'
       if ((err as { expenseValidation?: boolean })?.expenseValidation) {
@@ -7643,27 +7957,47 @@ for (const [name, table] of Object.entries(resources)) {
   dbRouter.delete(`/${name}/:id`, requirePermission(resourceModule[name], 'delete'), async (req, res) => {
     if (!requireDb(res)) return
     try {
+      const isBankAccount = name === 'bank-accounts'
       if (name === 'users' && routeParam(req.params.id) === req.userId) {
         return res.status(400).json({ error: 'You cannot delete your own account' })
       }
       const [existing] = await db!.select().from(table).where(eq(table.id, routeParam(req.params.id))).limit(1)
       if (!existing) return res.status(404).json({ error: 'Not found' })
+      if (name === 'suppliers') {
+        const { countSupplierPurchases, supplierDeleteError } = await import('../supplierLedger')
+        const counts = await countSupplierPurchases(String(existing.id), String(existing.name ?? ''))
+        const message = supplierDeleteError(counts)
+        if (message) return res.status(400).json({ error: message })
+      }
       if (name === 'products') {
         await db!.delete(s.productVariants).where(eq(s.productVariants.productId, routeParam(req.params.id)))
       }
       await db!.delete(table).where(eq(table.id, routeParam(req.params.id)))
       recordCrud(name, 'Deleted', req, existing)
+      const undoToken = isBankAccount
+        ? createBankAccountUndoSnapshot(existing as Record<string, unknown>, req.userId ?? null)
+        : null
       if (name === 'expenses') {
         const { removeExpenseJournal } = await import('../accounting/postings')
         await removeExpenseJournal(existing.id, req.userId ?? null)
       } else if (name === 'payments') {
-        void import('../accounting/postings').then(({ removePaymentJournal }) => removePaymentJournal(existing.id, req.userId ?? null)).catch((err) => logger.warn({ err, paymentId: existing.id }, 'Failed to remove payment journal'))
+        const { removePaymentJournal } = await import('../accounting/postings')
+        await removePaymentJournal(existing.id, req.userId ?? null)
+      } else if (name === 'purchase-invoices') {
+        const { removeJournalEntry } = await import('../accounting/journal')
+        await removeJournalEntry('purchase-invoice', existing.id, req.userId ?? null)
       } else if (name === 'sales-returns') {
-        void import('../accounting/journal').then(({ removeJournalEntry }) => removeJournalEntry('sales-return', existing.id, req.userId ?? null)).catch((err) => logger.warn({ err, returnId: existing.id }, 'Failed to remove sales return journal'))
+        const { removeJournalEntry } = await import('../accounting/journal')
+        await removeJournalEntry('sales-return', existing.id, req.userId ?? null)
+        await removeJournalEntry('sales-return-cogs', existing.id, req.userId ?? null)
       } else if (name === 'purchase-returns') {
-        void import('../accounting/journal').then(({ removeJournalEntry }) => removeJournalEntry('purchase-return', existing.id, req.userId ?? null)).catch((err) => logger.warn({ err, returnId: existing.id }, 'Failed to remove purchase return journal'))
+        const { removeJournalEntry } = await import('../accounting/journal')
+        await removeJournalEntry('purchase-return', existing.id, req.userId ?? null)
+      } else if (isBankAccount) {
+        const { syncBankOpeningBalance } = await import('../accounting/journal')
+        await syncBankOpeningBalance(db!)
       }
-      res.json({ ok: true, id: routeParam(req.params.id) })
+      res.json({ ok: true, id: routeParam(req.params.id), ...(undoToken ? { undoToken } : {}) })
     } catch {
       res.status(500).json({ error: 'Failed to delete resource' })
     }
@@ -7722,110 +8056,110 @@ dbRouter.post('/dues/pay', requirePermission('sales', 'edit'), async (req, res) 
     const amount = Number(req.body?.amount ?? 0)
     const method = String(req.body?.method ?? 'cash').trim().toLowerCase()
     const allocate = Array.isArray(req.body?.allocate) ? req.body.allocate : null
+    const ref = String(req.body?.ref ?? '').trim().slice(0, 80) || `PAY-${Date.now().toString(36).toUpperCase()}-${randomBytes(3).toString('hex').toUpperCase()}`
     if (!customer) return res.status(400).json({ error: 'customer required' })
     if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ error: 'amount must be > 0' })
 
-    // Open (unpaid, non-cancelled/refunded) invoices for this customer, oldest first
-    const open = await db
-      .select()
-      .from(schema.salesInvoices)
-      .where(
-        sql`${schema.salesInvoices.customer} = ${customer} and ${schema.salesInvoices.paymentStatus} is distinct from 'paid' and ${schema.salesInvoices.status} is distinct from 'cancelled' and ${schema.salesInvoices.status} is distinct from 'refunded'`,
-      )
-      .orderBy(sql`${schema.salesInvoices.date} asc`)
-    if (open.length === 0) return res.status(400).json({ error: 'No outstanding invoices for this customer' })
-
-    // What this customer ACTUALLY still owes (Phase 5.2): per invoice,
-    // grandTotal − collectedAmount — a booking advance credited at conversion
-    // and every earlier partial payment reduce it. The old sum of gross
-    // grandTotals let us collect the same money twice.
-    const paidByInvoice = await collectedByInvoice()
-    const dueById = new Map<string, number>()
-    let outstanding = 0
-    for (const inv of open) {
-      const due = invoiceOutstanding(inv, paidByInvoice)
-      dueById.set(inv.id, due)
-      outstanding = Math.round((outstanding + due) * 100) / 100
-    }
-    if (outstanding <= 0) return res.status(400).json({ error: 'No outstanding invoices for this customer' })
-    // There is no supported overpayment workflow: recording more cash than is
-    // owed is refused, not silently accepted.
-    if (amount > outstanding + 0.01) return res.status(400).json({ error: `Amount exceeds outstanding (${outstanding.toFixed(2)})` })
-
-    // Allocation: explicit invoice list or FIFO across oldest first — applied
-    // against each invoice's TRUE due, never its gross total.
-    let remaining = amount
-    const settled: string[] = []
-    const applied: Array<{ inv: typeof open[number]; amount: number }> = []
-    const plan = allocate
-      ? open.filter((inv) => allocate.map(String).includes(inv.id))
-      : open
-    for (const inv of plan) {
-      if (remaining <= 0) break
-      const due = dueById.get(inv.id) ?? 0
-      if (due <= 0) continue
-      const use = Math.min(due, remaining)
-      if (use <= 0) continue
-      remaining = Math.round((remaining - use) * 100) / 100
-      applied.push({ inv, amount: use })
-      if (use >= due - 0.01) {
-        await db.update(schema.salesInvoices).set({ paymentStatus: 'paid', status: 'paid' }).where(eq(schema.salesInvoices.id, inv.id))
-        settled.push(inv.number)
-      } else {
-        await db.update(schema.salesInvoices).set({ paymentStatus: 'partial' }).where(eq(schema.salesInvoices.id, inv.id))
+    const result = await db.transaction(async (tx) => {
+      const existing = await tx
+        .select({ invoice: schema.payments.invoice })
+        .from(schema.payments)
+        .where(eq(schema.payments.ref, ref))
+      if (existing.length > 0) {
+        const replayOpen = await tx
+          .select()
+          .from(schema.salesInvoices)
+          .where(sql`${schema.salesInvoices.customer} = ${customer} and ${OPEN_INVOICE_WHERE}`)
+        const replayPaid = await collectedByInvoice(tx)
+        const replayOutstanding = Math.round(replayOpen.reduce((sum, inv) => sum + invoiceOutstanding(inv, replayPaid), 0) * 100) / 100
+        return { idempotent: true, ref, settled: existing.map((row) => String(row.invoice ?? '')).filter(Boolean), remainingOutstanding: replayOutstanding, paymentIds: [] as string[] }
       }
-    }
-    if (allocate && remaining > 0.01) {
-      // The chosen invoices cannot absorb the amount — refuse rather than
-      // record cash that no invoice's outstanding reflects.
-      return res.status(400).json({ error: `Allocated invoices only cover ${(Math.round((amount - remaining) * 100) / 100).toFixed(2)} of ${amount.toFixed(2)}` })
-    }
-    if (remaining > 0 && remaining <= 0.01 && applied.length > 0) {
-      // Float dust from the tolerance above: fold it into the last row so the
-      // payment rows always sum to exactly what was received.
-      applied[applied.length - 1].amount = Math.round((applied[applied.length - 1].amount + remaining) * 100) / 100
-      remaining = 0
-    }
 
-    // ONE payment row PER invoice the money was applied to (Phase 5.2): each
-    // invoice's collected amount must equal the cash it actually received, or
-    // its outstanding would stay inflated and the next dues run could collect
-    // the same money again. The shared `ref` still groups them as one payment.
-    const ref = `PAY-${Date.now().toString(36).toUpperCase()}`
-    const paymentIds: string[] = []
-    for (const a of applied) {
-      const paymentId = randomUUID()
-      paymentIds.push(paymentId)
-      await db.insert(schema.payments).values({
-        id: paymentId,
-        ref,
-        invoice: a.inv.number,
-        customer,
-        amount: a.amount,
-        method,
-        gateway: method === 'razorpay' ? 'razorpay' : null,
-        status: 'success',
-        date: new Date().toISOString(),
-        reconciled: true,
-      } as any)
+      const open = await tx
+        .select()
+        .from(schema.salesInvoices)
+        .where(sql`${schema.salesInvoices.customer} = ${customer} and ${OPEN_INVOICE_WHERE}`)
+        .orderBy(sql`${schema.salesInvoices.date} asc`)
+      if (open.length === 0) throw Object.assign(new Error('No outstanding invoices for this customer'), { status: 400 })
+
+      const paidByInvoice = await collectedByInvoice(tx)
+      const dueById = new Map<string, number>()
+      let outstanding = 0
+      for (const inv of open) {
+        const due = invoiceOutstanding(inv, paidByInvoice)
+        dueById.set(inv.id, due)
+        outstanding = Math.round((outstanding + due) * 100) / 100
+      }
+      if (outstanding <= 0) throw Object.assign(new Error('No outstanding invoices for this customer'), { status: 400 })
+      if (amount > outstanding + 0.01) throw Object.assign(new Error(`Amount exceeds outstanding (${outstanding.toFixed(2)})`), { status: 400 })
+
+      let remaining = amount
+      const settled: string[] = []
+      const applied: Array<{ inv: typeof open[number]; amount: number }> = []
+      const requestedIds = allocate ? allocate.map(String) : []
+      const plan = allocate ? open.filter((inv) => requestedIds.includes(inv.id)) : open
+      for (const inv of plan) {
+        if (remaining <= 0) break
+        const due = dueById.get(inv.id) ?? 0
+        if (due <= 0) continue
+        const use = Math.min(due, remaining)
+        if (use <= 0) continue
+        remaining = Math.round((remaining - use) * 100) / 100
+        applied.push({ inv, amount: use })
+        if (use >= due - 0.01) {
+          await tx.update(schema.salesInvoices).set({ paymentStatus: 'paid', status: 'paid' }).where(eq(schema.salesInvoices.id, inv.id))
+          settled.push(inv.number)
+        } else {
+          await tx.update(schema.salesInvoices).set({ paymentStatus: 'partial' }).where(eq(schema.salesInvoices.id, inv.id))
+        }
+      }
+      if (allocate && remaining > 0.01) {
+        throw Object.assign(new Error(`Allocated invoices only cover ${(Math.round((amount - remaining) * 100) / 100).toFixed(2)} of ${amount.toFixed(2)}`), { status: 400 })
+      }
+      if (remaining > 0 && remaining <= 0.01 && applied.length > 0) {
+        applied[applied.length - 1].amount = Math.round((applied[applied.length - 1].amount + remaining) * 100) / 100
+        remaining = 0
+      }
+
+      const paymentIds: string[] = []
+      for (const a of applied) {
+        const paymentId = randomUUID()
+        paymentIds.push(paymentId)
+        await tx.insert(schema.payments).values({
+          id: paymentId,
+          ref,
+          invoice: a.inv.number,
+          customer,
+          amount: a.amount,
+          method,
+          gateway: method === 'razorpay' ? 'razorpay' : null,
+          status: 'success',
+          date: new Date().toISOString(),
+          reconciled: true,
+        } as any)
+      }
+      return { idempotent: false, ref, settled, remainingOutstanding: Math.max(0, Math.round((outstanding - amount) * 100) / 100), paymentIds }
+    })
+
+    if (!result.idempotent && result.paymentIds.length > 0) {
+      const { postPaymentJournal } = await import('../accounting/postings')
+      await Promise.all(result.paymentIds.map((id) => postPaymentJournal(id, req.userId ?? null)))
     }
-    void import('../accounting/postings')
-      .then(({ postPaymentJournal }) => Promise.all(paymentIds.map((id) => postPaymentJournal(id, req.userId ?? null))))
-      .catch((err) => logger.warn({ err, ref, paymentIds }, 'Failed to auto-post dues payment journal'))
     const actor = actorFromRequest(req)
     void recordActivity({
-      action: 'Recorded Payment',
+      action: result.idempotent ? 'Payment Replayed' : 'Recorded Payment',
       module: 'sales',
       entity: customer,
-      details: `${ref} · ₹${amount} (${method})${settled.length ? ` · settled ${settled.join(', ')}` : ''}`,
+      details: `${ref} · ₹${amount} (${method})${result.settled.length ? ` · settled ${result.settled.join(', ')}` : ''}`,
       userId: actor.userId,
       ip: actor.ip,
     })
-    logger.info({ ref, customer, amount, method, settled, paymentCount: paymentIds.length }, 'Payment recorded from Dues page')
-    res.json({ ok: true, ref, settled, remainingOutstanding: Math.max(0, Math.round((outstanding - amount) * 100) / 100) })
+    logger.info({ ref, customer, amount, method, settled: result.settled, paymentCount: result.paymentIds.length }, 'Payment recorded from Dues page')
+    res.json({ ok: true, ref, settled: result.settled, remainingOutstanding: result.remainingOutstanding, idempotent: result.idempotent })
   } catch (err) {
-    logger.error({ err }, 'Record payment failed')
-    res.status(500).json({ error: 'Failed to record payment' })
+    const status = (err as { status?: number }).status ?? 500
+    if (status === 500) logger.error({ err }, 'Record payment failed')
+    res.status(status).json({ error: err instanceof Error ? err.message : 'Failed to record payment' })
   }
 })
 
@@ -8105,6 +8439,7 @@ dbRouter.post('/supplier-dues/pay', requirePermission('purchase', 'edit'), async
     if (!db) return res.status(503).json({ error: 'Database not configured' })
     const { recordSupplierPayment } = await import('../purchases')
     const allocate = Array.isArray(req.body?.allocate) ? (req.body.allocate as unknown[]).map(String) : null
+    const ref = typeof req.body?.ref === 'string' ? req.body.ref.trim().slice(0, 80) : null
     const result = await recordSupplierPayment({
       supplier: String(req.body?.supplier ?? ''),
       amount: Number(req.body?.amount ?? 0),
@@ -8112,11 +8447,13 @@ dbRouter.post('/supplier-dues/pay', requirePermission('purchase', 'edit'), async
       note: typeof req.body?.note === 'string' ? req.body.note.slice(0, 200) : null,
       createdBy: actorFromRequest(req).userId ?? null,
       allocate,
+      ref,
     })
     if (!result.ok) return res.status(400).json({ error: result.error })
 
     const actor = actorFromRequest(req)
-    void import('../accounting/hooks').then(({ queueSupplierPaymentJournal }) => queueSupplierPaymentJournal(result.paymentId, actor.userId ?? null)).catch((err) => logger.warn({ err, paymentId: result.paymentId }, 'Failed to sync supplier payment journal'))
+    const { postSupplierPaymentJournal } = await import('../accounting/postings')
+    await postSupplierPaymentJournal(result.paymentId, actor.userId ?? null)
     recordCrud('purchase-invoices', 'Payment recorded', req, {
       supplier: String(req.body?.supplier ?? ''),
       ref: result.ref,

@@ -1,9 +1,18 @@
 import PDFDocument from 'pdfkit'
-import { and, asc, sql } from 'drizzle-orm'
 import { db } from './db/client'
 import * as schema from './db/schema'
 import { logger } from './logger'
-import { collectedByInvoice, INVOICE_OUTSTANDING_SQL, invoiceCollected } from './outstanding'
+import {
+  collectedByInvoice,
+  creditedByInvoice,
+  invoiceCollected,
+  invoiceCredit,
+  invoiceTotal,
+  isPaidFlag,
+  OPEN_INVOICE_WHERE,
+  UNPAID_INVOICE,
+} from './outstanding'
+import { asc, sql } from 'drizzle-orm'
 
 export interface CustomerDue {
   customer: string
@@ -22,65 +31,52 @@ export interface CustomerDue {
  * pre-fill, the reminder emails and the dues statement all quote the SAME
  * number the payment endpoint will accept.
  */
+
+
 export async function collectDues(): Promise<CustomerDue[]> {
   if (!db) return []
+
+  const customerKey = sql<string>`coalesce(nullif(trim(${schema.salesInvoices.customer}), ''), 'Unknown')`
+
   const rows = await db
     .select({
-      customer: schema.salesInvoices.customer,
+      customer: customerKey,
       invoiceCount: sql<number>`count(*)::int`,
-      total: sql<number>`coalesce(sum(${INVOICE_OUTSTANDING_SQL}), 0)::float`,
+      total: sql<number>`coalesce(sum(${UNPAID_INVOICE}), 0)::float`,
       oldestDate: sql<string | null>`min(${schema.salesInvoices.date})::text`,
     })
     .from(schema.salesInvoices)
-    .where(
-      and(
-        // A legacy NULL payment status is unpaid, not "neither paid nor unpaid".
-        sql`${schema.salesInvoices.paymentStatus} is distinct from 'paid'`,
-        sql`${schema.salesInvoices.status} is distinct from 'cancelled'`,
-        sql`${schema.salesInvoices.status} is distinct from 'refunded'`,
-      ),
-    )
-    .groupBy(schema.salesInvoices.customer)
-    .orderBy(sql`coalesce(sum(${INVOICE_OUTSTANDING_SQL}), 0) desc`)
+    .where(OPEN_INVOICE_WHERE)
+    .groupBy(customerKey)
 
   const withInvoices = await db
     .select({
-      customer: schema.salesInvoices.customer,
+      customer: customerKey,
       number: schema.salesInvoices.number,
       date: schema.salesInvoices.date,
     })
     .from(schema.salesInvoices)
-    .where(
-      and(
-        // A legacy NULL payment status is unpaid, not "neither paid nor unpaid".
-        sql`${schema.salesInvoices.paymentStatus} is distinct from 'paid'`,
-        sql`${schema.salesInvoices.status} is distinct from 'cancelled'`,
-        sql`${schema.salesInvoices.status} is distinct from 'refunded'`,
-      ),
-    )
+    .where(OPEN_INVOICE_WHERE)
     .orderBy(asc(schema.salesInvoices.date))
 
   const numbersByCustomer = new Map<string, string[]>()
-  for (const r of withInvoices) {
-    const key = r.customer ?? 'Unknown'
+
+  for (const row of withInvoices) {
+    const key = String(row.customer ?? 'Unknown')
     const list = numbersByCustomer.get(key) ?? []
-    list.push(r.number)
+    list.push(row.number)
     numbersByCustomer.set(key, list)
   }
 
-  return rows
-    .map((r) => ({
-      customer: r.customer ?? 'Unknown',
-      invoiceCount: Number(r.invoiceCount ?? 0),
-      total: Number(r.total ?? 0),
-      oldestDate: r.oldestDate ?? null,
-      invoiceNumbers: numbersByCustomer.get(r.customer ?? 'Unknown') ?? [],
-    }))
-    // A customer whose open invoices are already fully collected (flag not
-    // yet flipped) owes nothing — never show ₹0 rows on the Dues page.
-    .filter((r) => r.total > 0)
+  return rows.map((row) => ({
+    customer: String(row.customer ?? 'Unknown'),
+    invoiceCount: Number(row.invoiceCount ?? 0),
+    total: Math.round(Number(row.total ?? 0) * 100) / 100,
+    oldestDate: row.oldestDate ?? null,
+    invoiceNumbers: numbersByCustomer.get(String(row.customer ?? 'Unknown')) ?? [],
+  }))
 }
-
+ 
 export interface DuesStatement {
   buffer: Buffer
   totalDue: number
@@ -93,7 +89,7 @@ export async function collectCustomerInvoices(customer: string) {
   return db
     .select()
     .from(schema.salesInvoices)
-    .where(sql`${schema.salesInvoices.customer} = ${customer}`)
+    .where(sql`coalesce(nullif(trim(${schema.salesInvoices.customer}), ''), 'Unknown') = ${customer}`)
     .orderBy(sql`${schema.salesInvoices.date} desc`)
 }
 
@@ -139,10 +135,11 @@ export async function generateCustomerStatementPDF(customer: string): Promise<Cu
     y += 22
     let totalBilled = 0
     let totalPaid = 0
+    let totalCredited = 0
     // What payments have actually collected per invoice (Phase 5.2) — a
     // partially paid invoice or one carrying a booking advance contributes
     // its collected amount here, not nothing (and not its gross twice).
-    const paidByInvoice = await collectedByInvoice()
+    const [paidByInvoice, creditsByInvoice] = await Promise.all([collectedByInvoice(), creditedByInvoice()])
 
     for (const inv of invoices) {
       if (y > 770) {
@@ -151,12 +148,16 @@ export async function generateCustomerStatementPDF(customer: string): Promise<Cu
         drawHeader(y)
         y += 22
       }
-      const amount = Number(inv.grandTotal ?? 0)
-      const paid = inv.paymentStatus === 'paid'
+      const amount = invoiceTotal(inv)
+      const paid = isPaidFlag(inv)
       const refunded = inv.status === 'refunded' || inv.status === 'cancelled'
       if (!refunded) {
         totalBilled += amount
         totalPaid += invoiceCollected(inv, paidByInvoice)
+        // A credit note is money the customer no longer owes, exactly as the
+        // Dues page computes it. Without this a fully returned invoice still
+        // printed as outstanding on the statement.
+        totalCredited += invoiceCredit(inv, creditsByInvoice)
       }
       doc.font('Helvetica-Bold').fontSize(9).fillColor('#111827').text(inv.number, 50, y)
       doc.font('Helvetica').fontSize(9).fillColor('#374151')
@@ -166,8 +167,11 @@ export async function generateCustomerStatementPDF(customer: string): Promise<Cu
       y += 18
     }
 
-    const outstanding = Math.round((totalBilled - totalPaid) * 100) / 100
-    if (y + 50 > 800) {
+    totalBilled = Math.round(totalBilled * 100) / 100
+    totalPaid = Math.round(totalPaid * 100) / 100
+    totalCredited = Math.round(totalCredited * 100) / 100
+    const outstanding = Math.round(Math.max(0, totalBilled - totalPaid - totalCredited) * 100) / 100
+    if (y + 68 > 800) {
       doc.addPage()
       y = 60
     }
@@ -175,11 +179,13 @@ export async function generateCustomerStatementPDF(customer: string): Promise<Cu
     doc.font('Helvetica').fontSize(9).fillColor('#6b7280')
     doc.text('Total billed', 350, y + 12)
     doc.text('Total paid', 350, y + 26)
+    doc.text('Total credited', 350, y + 40)
     doc.font('Helvetica-Bold').fontSize(9).fillColor('#111827')
     doc.text(money(totalBilled), 470, y + 12, { width: 75, align: 'right' })
     doc.text(money(totalPaid), 470, y + 26, { width: 75, align: 'right' })
+    doc.text(money(totalCredited), 470, y + 40, { width: 75, align: 'right' })
     doc.font('Helvetica-Bold').fontSize(11).fillColor(outstanding > 0 ? '#b91c1c' : '#16a34a')
-    doc.text(outstanding > 0 ? 'OUTSTANDING ' + money(outstanding) : 'FULLY SETTLED', 350, y + 44)
+    doc.text(outstanding > 0 ? 'OUTSTANDING ' + money(outstanding) : 'FULLY SETTLED', 350, y + 58)
 
     doc.end()
     const buffer = await done

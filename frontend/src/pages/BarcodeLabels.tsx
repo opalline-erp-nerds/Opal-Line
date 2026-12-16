@@ -468,8 +468,9 @@ export default function BarcodeLabelsPage() {
   }
 
   return (
-    <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
+    <div className="mx-auto w-full max-w-[1600px] space-y-1 px-5 py-3 sm:py-4 lg:px-7">
       <PageHeader
+        className="space-y-1 [&>nav]:hidden"
         title={
           <span className="flex items-center gap-3">
             <div className="flex h-11 w-11 items-center justify-center rounded-lg bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300 ring-1 ring-primary-100">
@@ -481,19 +482,19 @@ export default function BarcodeLabelsPage() {
         subtitle="Design, preview and print labels at true physical size from your product catalog"
         actions={
           <>
-            <Button variant="outline" onClick={openFullPreview} disabled={expandedCount === 0}>
+            <Button variant="outline" onClick={openFullPreview}>
               <Eye className="h-4 w-4" />
               Preview
             </Button>
-            <Button variant="outline" onClick={downloadPdf} disabled={expandedCount === 0}>
+            <Button variant="outline" onClick={downloadPdf}>
               <FileDown className="h-4 w-4" />
               PDF
             </Button>
-            <Button variant="outline" onClick={downloadZpl} disabled={expandedCount === 0}>
+            <Button variant="outline" onClick={downloadZpl}>
               <FileCode className="h-4 w-4" />
               ZPL
             </Button>
-            <Button onClick={printLabels} disabled={generating || expandedCount === 0}>
+            <Button onClick={printLabels} disabled={generating}>
               <Printer className="h-4 w-4" />
               {generating ? 'Preparing…' : `Print ${expandedCount} Label${expandedCount === 1 ? '' : 's'}`}
             </Button>
@@ -501,7 +502,7 @@ export default function BarcodeLabelsPage() {
         }
       />
 
-      <div className="grid shrink-0 grid-cols-1 gap-3 md:grid-cols-3">
+      <div className="grid shrink-0 grid-cols-1 gap-2 md:grid-cols-3">
         {[
           { key: 'thermal', title: 'Thermal Label', desc: 'Direct thermal / label printer', icon: Printer },
           { key: 'jewellery', title: 'Jewellery Tag', desc: 'Tag-style jewellery labels', icon: Tag },
@@ -514,7 +515,7 @@ export default function BarcodeLabelsPage() {
               key={m.key}
               type="button"
               onClick={() => setPrinterMode(m.key as 'thermal' | 'jewellery' | 'sheet')}
-              className={`flex items-center gap-3 rounded-xl border p-4 text-left transition-all ${
+              className={`flex items-center gap-3 rounded-xl border p-2 text-left transition-all ${
                 active
                   ? 'border-primary bg-primary-50 shadow-sm ring-1 ring-primary/30 dark:bg-primary-50/60'
                   : 'border-border bg-card hover:border-primary/40 hover:bg-muted/40'
@@ -874,11 +875,11 @@ export default function BarcodeLabelsPage() {
                       </div>
                       <div className="shrink-0 text-right">
                         <p className="text-sm font-semibold text-primary-700">
-                          ?{(product.sellingPrice ?? 0).toLocaleString('en-IN')}
+                          ₹{(product.sellingPrice ?? 0).toLocaleString('en-IN')}
                         </p>
                         <p className="text-[11px] text-muted-foreground">
                           {product.netWeight ? `${product.netWeight}g` : ''}
-                          {product.stock !== undefined ? ` ... ${product.stock} pcs` : ''}
+                          {product.stock !== undefined ? ` · ${product.stock} pcs` : ''}
                         </p>
                       </div>
                     </div>
@@ -900,15 +901,15 @@ export default function BarcodeLabelsPage() {
           {expandedCount === 1 ? '' : 's'} total
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" onClick={testPrint} disabled={expandedCount === 0}>
+          <Button variant="outline" onClick={testPrint}>
             <Printer className="h-4 w-4" />
             Test Print
           </Button>
-          <Button variant="outline" onClick={downloadPdf} disabled={expandedCount === 0}>
+          <Button variant="outline" onClick={downloadPdf}>
             <FileDown className="h-4 w-4" />
             Export PDF
           </Button>
-          <Button onClick={printLabels} disabled={generating || expandedCount === 0}>
+          <Button onClick={printLabels} disabled={generating}>
             <Printer className="h-4 w-4" />
             {generating ? 'Preparing...' : `Print Selected (${expandedCount})`}
           </Button>

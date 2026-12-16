@@ -595,7 +595,7 @@ function SettingRow({ title, description, checked, onCheckedChange }: { title: s
 }
 
 function SessionSecurityCard() {
-  const { currentUser, hasPermission } = useAuth()
+  const { currentUser, hasPagePermission } = useAuth()
   const [revoking, setRevoking] = useState(false)
   // Login lockout is a per-install setting saved straight to settings (there
   // is no form-wide Save in this card): the switch plus editable
@@ -606,7 +606,7 @@ function SessionSecurityCard() {
   const [threshold, setThreshold] = useState('5')
   const [durationMin, setDurationMin] = useState('15')
   const [lockoutSaving, setLockoutSaving] = useState(false)
-  const canEdit = hasPermission('system', 'edit')
+  const canEdit = hasPagePermission('/system/settings', 'edit')
 
   useEffect(() => {
     dbApi.getSettings()

@@ -60,6 +60,8 @@ import type {
   StockTransfer,
   StockTransferDetail,
   Supplier,
+  SupplierLedger,
+  SupplierSummary,
   SyncLog,
   TopCategory,
   TopProduct,
@@ -628,6 +630,15 @@ export const dbApi = {
   searchProducts: (q: string): Promise<Product[]> =>
     request<{ data: Product[] }>(`/db/products/search?q=${encodeURIComponent(q)}`).then((r) => r.data),
   getSuppliers: () => list<Supplier>('/db/suppliers', PAGED),
+  getSupplier: (id: string) => request<Supplier>(`/db/suppliers/${encodeURIComponent(id)}`),
+  getSupplierSummary: () => request<SupplierSummary>('/db/suppliers/summary'),
+  getSupplierLedger: (id: string, range?: { from?: string; to?: string }) => {
+    const query = new URLSearchParams()
+    if (range?.from) query.set('from', range.from)
+    if (range?.to) query.set('to', range.to)
+    const suffix = query.toString() ? `?${query.toString()}` : ''
+    return request<SupplierLedger>(`/db/suppliers/${encodeURIComponent(id)}/ledger${suffix}`)
+  },
   getInvoices: async (): Promise<Invoice[]> => {
     const invoices = await list<SalesInvoiceRow>('/db/invoices', PAGED)
     return invoices.map((inv) => ({ ...inv, items: [] }))
@@ -951,6 +962,11 @@ export const dbApi = {
       { method: 'PATCH', body: JSON.stringify(body) },
     ),
   getBankAccounts: () => list<BankAccount>('/db/bank-accounts', PAGED),
+  restoreBankAccount: (id: string, token: string) =>
+    request<{ ok: boolean; id: string }>(`/db/bank-accounts/${encodeURIComponent(id)}/undo`, {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    }),
   getLedgerEntries: () => list<LedgerEntry>('/db/ledger', PAGED),
   getExpenses: () => list<Expense>('/db/expenses', PAGED),
   getPayments: () => list<Payment>('/db/payments', PAGED),
@@ -1137,5 +1153,5 @@ export const dbApi = {
   update: <T = Record<string, unknown>>(resource: string, id: string, body: Record<string, unknown>) =>
     request<T>(`/db/${resource}/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   remove: (resource: string, id: string) =>
-    request<{ ok: boolean }>(`/db/${resource}/${id}`, { method: 'DELETE' }),
+    request<{ ok: boolean; undoToken?: string }>(`/db/${resource}/${id}`, { method: 'DELETE' }),
 }

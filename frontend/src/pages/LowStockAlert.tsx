@@ -276,7 +276,7 @@ export default function LowStockAlertPage() {
 
       <div className="rounded-lg border bg-card px-4 py-3 text-xs text-muted-foreground">
         <p className="flex items-center gap-1.5">
-          <Link to="/inventory/products" className="font-medium text-primary hover:underline">
+          <Link to="/products" className="font-medium text-primary hover:underline">
             <span className="inline-flex items-center gap-1">View all products <span aria-hidden>→</span></span>
           </Link>
           &nbsp;· Reorder levels are set per product and can be edited from the product detail page.

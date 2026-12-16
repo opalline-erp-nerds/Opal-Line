@@ -1,5 +1,5 @@
 ﻿import { randomBytes } from 'node:crypto'
-import { and, eq, inArray, sql } from 'drizzle-orm'
+import { and, asc, eq, inArray, sql } from 'drizzle-orm'
 import { db, schema } from '../db/client'
 import { recordAudit } from '../activity'
 
@@ -87,6 +87,19 @@ export interface JournalPostInput {
 const round2 = (n: number) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100
 const money = (n: unknown) => round2(Number(n || 0))
 
+const journalLocks = new Map<string, Promise<unknown>>()
+
+function withJournalLock<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const previous = journalLocks.get(key) ?? Promise.resolve()
+  const current = previous.catch(() => undefined).then(run)
+  journalLocks.set(key, current)
+  const release = () => {
+    if (journalLocks.get(key) === current) journalLocks.delete(key)
+  }
+  current.then(release, release)
+  return current
+}
+
 export async function ensureDefaultAccounts(tx: Tx = db!): Promise<void> {
   const codes = ACCOUNT_DEFS.map((def) => def.code)
   const existing = await tx
@@ -114,6 +127,99 @@ export async function ensureDefaultAccounts(tx: Tx = db!): Promise<void> {
         createdAt: new Date().toISOString(),
       } as any)
       .onConflictDoNothing({ target: schema.accounts.code })
+  }
+}
+
+export async function syncBankOpeningBalance(tx: Tx = db!): Promise<void> {
+  if (!db) return
+  await ensureDefaultAccounts(tx)
+  const [totals] = await tx
+    .select({ total: sql<number>`coalesce(sum(coalesce(${schema.bankAccounts.balance}, 0)), 0)` })
+    .from(schema.bankAccounts)
+  const total = round2(Number(totals?.total ?? 0))
+  await tx
+    .update(schema.accounts)
+    .set({
+      openingBalance: total,
+      currentBalance: sql`coalesce(${schema.accounts.currentBalance}, 0) + (${total} - coalesce(${schema.accounts.openingBalance}, 0))`,
+    })
+    .where(and(
+      eq(schema.accounts.code, ACCOUNT_CODES.bank),
+      sql`abs(coalesce(${schema.accounts.openingBalance}, 0) - ${total}) > 0.005`,
+    ))
+  // Opening balances must themselves balance: every asset/expense opening is a
+  // debit, every liability/equity/revenue opening a credit. A bank opening
+  // entered without its counterpart would otherwise make the trial balance and
+  // balance sheet permanently "unbalanced". The difference belongs to the
+  // owner, so it is carried in Retained Earnings — derived, never hardcoded.
+  await balanceOpeningEquity(tx)
+}
+
+export async function balanceOpeningEquity(tx: Tx = db!): Promise<void> {
+  if (!db) return
+  await ensureDefaultAccounts(tx)
+  const rows = await tx
+    .select({
+      id: schema.accounts.id,
+      code: schema.accounts.code,
+      type: schema.accounts.type,
+      openingBalance: schema.accounts.openingBalance,
+    })
+    .from(schema.accounts)
+  let assets = 0
+  let liabilities = 0
+  let otherEquity = 0
+  let retainedEarnings = 0
+  const pnlOpenings: Array<{ id: string; code: string; opening: number }> = []
+  for (const row of rows) {
+    const opening = round2(Number(row.openingBalance ?? 0))
+    if (row.code === ACCOUNT_CODES.retainedEarnings) {
+      retainedEarnings = opening
+      continue
+    }
+    switch (row.type) {
+      case 'asset': assets += opening; break
+      case 'liability': liabilities += opening; break
+      case 'equity': otherEquity += opening; break
+      case 'revenue':
+      case 'expense':
+        // An opening on a P&L account is really prior retained profit/loss,
+        // not income of the current period. Move it to Retained Earnings so
+        // the Profit & Loss stays period-only and the balance sheet balances.
+        if (Math.abs(opening) > 0.005) pnlOpenings.push({ id: row.id, code: row.code, opening })
+        break
+      default: break
+    }
+  }
+  const desiredRetained = round2(assets - liabilities - otherEquity)
+  const retainedDelta = round2(desiredRetained - retainedEarnings)
+  if (Math.abs(retainedDelta) <= 0.005 && pnlOpenings.length === 0) return
+
+  if (Math.abs(retainedDelta) > 0.005) {
+    // Conditional on the opening we read: concurrent report requests can both
+    // compute the same delta, but only one may apply it to currentBalance.
+    await tx
+      .update(schema.accounts)
+      .set({
+        openingBalance: desiredRetained,
+        currentBalance: sql`coalesce(${schema.accounts.currentBalance}, 0) + ${retainedDelta}`,
+      })
+      .where(and(
+        eq(schema.accounts.id, rows.find((r) => r.code === ACCOUNT_CODES.retainedEarnings)?.id ?? ''),
+        sql`coalesce(${schema.accounts.openingBalance}, 0) = ${retainedEarnings}`,
+      ))
+  }
+  for (const row of pnlOpenings) {
+    await tx
+      .update(schema.accounts)
+      .set({
+        openingBalance: 0,
+        currentBalance: sql`coalesce(${schema.accounts.currentBalance}, 0) - ${row.opening}`,
+      })
+      .where(and(
+        eq(schema.accounts.id, row.id),
+        sql`coalesce(${schema.accounts.openingBalance}, 0) = ${row.opening}`,
+      ))
   }
 }
 
@@ -174,7 +280,7 @@ async function applyLineBalances(lines: Array<{ debit: number; credit: number } 
 async function insertEntry(input: JournalPostInput, normalized: Array<{ accountCode?: string; accountId?: string; debit: number; credit: number; description: string | null }>, client: Tx) {
   const id = `JE-${randomBytes(8).toString('hex')}`
   const stamp = Date.now().toString(36).toUpperCase()
-  const entryNumber = `JE-${input.referenceType.toUpperCase()}-${stamp}`
+  const entryNumber = `JE-${input.referenceType.toUpperCase()}-${stamp}-${randomBytes(3).toString('hex').toUpperCase()}`
   await client.insert(schema.journalEntries).values({
     id,
     entryNumber,
@@ -202,28 +308,33 @@ async function insertEntry(input: JournalPostInput, normalized: Array<{ accountC
     } as any)
   }
   await applyLineBalances(normalized, client, 1)
-  void recordAudit({
+  await recordAudit({
     user: input.createdBy ?? 'System',
     action: 'Journal Posted',
     module: 'accounts',
     entity: `${input.referenceType}:${input.referenceId}`,
     changes: JSON.stringify({ entryNumber, reference: input.reference, source: input.source ?? (input.isAuto === false ? 'manual' : 'system'), debit: round2(normalized.reduce((s,l)=>s+l.debit,0)), credit: round2(normalized.reduce((s,l)=>s+l.credit,0)) }),
-  })
+  }).catch(() => undefined)
   return { id, entryNumber }
 }
 
 async function removeExistingEntry(referenceType: string, referenceId: string, client: Tx, reason: string, actor?: string | null) {
-  const [existing] = await client.select().from(schema.journalEntries).where(and(eq(schema.journalEntries.referenceType, referenceType), eq(schema.journalEntries.referenceId, referenceId))).limit(1)
-  if (!existing) return false
-  const lines = await client.select().from(schema.journalEntryLines).where(eq(schema.journalEntryLines.journalEntryId, existing.id))
-  for (const line of lines) {
-    await client.update(schema.accounts).set({
-      currentBalance: sql`coalesce(${schema.accounts.currentBalance}, 0) - ${Number(line.debit || 0) - Number(line.credit || 0)}`,
-    } as any).where(eq(schema.accounts.id, line.accountId as string))
+  const entries = await client
+    .select()
+    .from(schema.journalEntries)
+    .where(and(eq(schema.journalEntries.referenceType, referenceType), eq(schema.journalEntries.referenceId, referenceId)))
+  if (entries.length === 0) return false
+  for (const entry of entries) {
+    const lines = await client.select().from(schema.journalEntryLines).where(eq(schema.journalEntryLines.journalEntryId, entry.id))
+    for (const line of lines) {
+      await client.update(schema.accounts).set({
+        currentBalance: sql`coalesce(${schema.accounts.currentBalance}, 0) - ${Number(line.debit || 0) - Number(line.credit || 0)}`,
+      } as any).where(eq(schema.accounts.id, line.accountId as string))
+    }
+    await client.delete(schema.journalEntryLines).where(eq(schema.journalEntryLines.journalEntryId, entry.id))
+    await client.delete(schema.journalEntries).where(eq(schema.journalEntries.id, entry.id))
+    await recordAudit({ user: actor ?? 'System', action: 'Journal Reversed/Removed', module: 'accounts', entity: `${referenceType}:${referenceId}`, changes: JSON.stringify({ entryNumber: entry.entryNumber, reason }) }).catch(() => undefined)
   }
-  await client.delete(schema.journalEntryLines).where(eq(schema.journalEntryLines.journalEntryId, existing.id))
-  await client.delete(schema.journalEntries).where(eq(schema.journalEntries.id, existing.id))
-  void recordAudit({ user: actor ?? 'System', action: 'Journal Reversed/Removed', module: 'accounts', entity: `${referenceType}:${referenceId}`, changes: JSON.stringify({ entryNumber: existing.entryNumber, reason }) })
   return true
 }
 
@@ -240,33 +351,74 @@ export async function postJournalEntry(input: JournalPostInput, tx: Tx = db!): P
     const created = await insertEntry(input, normalized, client)
     return { ...created, created: true }
   }
-  if (typeof (tx as any).transaction === 'function' && tx === db) return db!.transaction(async (trx) => run(trx as any))
-  return run(tx)
+  const execute = () => (typeof (tx as any).transaction === 'function' && tx === db
+    ? db!.transaction(async (trx) => run(trx as any))
+    : run(tx))
+  return withJournalLock(`${input.referenceType}:${input.referenceId}`, execute)
 }
 
 export async function upsertJournalEntry(input: JournalPostInput, tx: Tx = db!): Promise<{ id: string; entryNumber: string; created: boolean; replaced: boolean }> {
   if (!db) throw new Error('Database unavailable')
   const run = async (client: Tx) => {
-    const [existing] = await client.select({ id: schema.journalEntries.id, entryNumber: schema.journalEntries.entryNumber }).from(schema.journalEntries).where(and(eq(schema.journalEntries.referenceType, input.referenceType), eq(schema.journalEntries.referenceId, input.referenceId))).limit(1)
+    const [existing] = await client.select().from(schema.journalEntries).where(and(eq(schema.journalEntries.referenceType, input.referenceType), eq(schema.journalEntries.referenceId, input.referenceId))).limit(1)
+    const normalized = await normalizeLines(input, client)
     if (existing) {
+      const desiredLines = await Promise.all(normalized.map(async (line) => ({
+        accountId: await resolveAccountId(line, client),
+        debit: round2(line.debit),
+        credit: round2(line.credit),
+        description: line.description ?? null,
+      })))
+      const currentLines = await client
+        .select({ accountId: schema.journalEntryLines.accountId, debit: schema.journalEntryLines.debit, credit: schema.journalEntryLines.credit, description: schema.journalEntryLines.description })
+        .from(schema.journalEntryLines)
+        .where(eq(schema.journalEntryLines.journalEntryId, existing.id))
+        .orderBy(asc(schema.journalEntryLines.id))
+      const desiredSource = input.source ?? (input.isAuto === false ? 'manual' : 'system')
+      const signatureLines = (lines: Array<{ accountId: unknown; debit: unknown; credit: unknown; description?: string | null }>) => lines
+        .map((line) => ({ accountId: String(line.accountId ?? ''), debit: money(line.debit), credit: money(line.credit), description: line.description ?? null }))
+        .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))
+      const currentSignature = JSON.stringify({
+        date: existing.date,
+        description: existing.description ?? null,
+        reference: existing.reference ?? null,
+        source: existing.source ?? desiredSource,
+        isAuto: Boolean(existing.isAuto),
+        branchId: existing.branchId ?? null,
+        lines: signatureLines(currentLines),
+      })
+      const desiredSignature = JSON.stringify({
+        date: input.date,
+        description: input.description ?? null,
+        reference: input.reference ?? null,
+        source: desiredSource,
+        isAuto: input.isAuto ?? true,
+        branchId: input.branchId ?? null,
+        lines: signatureLines(desiredLines),
+      })
+      if (currentSignature === desiredSignature) {
+        return { id: existing.id, entryNumber: existing.entryNumber, created: false, replaced: false }
+      }
       await removeExistingEntry(input.referenceType, input.referenceId, client, 'replace', input.createdBy ?? null)
-      const normalized = await normalizeLines(input, client)
-      const created = await insertEntry(input, normalized, client)
+      const created = await insertEntry(input, desiredLines, client)
       return { ...created, created: false, replaced: true }
     }
-    const normalized = await normalizeLines(input, client)
     const created = await insertEntry(input, normalized, client)
     return { ...created, created: true, replaced: false }
   }
-  if (typeof (tx as any).transaction === 'function' && tx === db) return db!.transaction(async (trx) => run(trx as any))
-  return run(tx)
+  const execute = () => (typeof (tx as any).transaction === 'function' && tx === db
+    ? db!.transaction(async (trx) => run(trx as any))
+    : run(tx))
+  return withJournalLock(`${input.referenceType}:${input.referenceId}`, execute)
 }
 
 export async function removeJournalEntry(referenceType: string, referenceId: string, actor?: string | null, tx: Tx = db!): Promise<boolean> {
   if (!db) throw new Error('Database unavailable')
   const run = async (client: Tx) => removeExistingEntry(referenceType, referenceId, client, 'remove', actor ?? null)
-  if (typeof (tx as any).transaction === 'function' && tx === db) return db!.transaction(async (trx) => run(trx as any))
-  return run(tx)
+  const execute = () => (typeof (tx as any).transaction === 'function' && tx === db
+    ? db!.transaction(async (trx) => run(trx as any))
+    : run(tx))
+  return withJournalLock(`${referenceType}:${referenceId}`, execute)
 }
 
 export function toIsoDate(value: unknown): string {

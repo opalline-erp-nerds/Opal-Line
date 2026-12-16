@@ -9,11 +9,57 @@ import {
   normalizePurchaseItems,
   normalizeReturnLines,
   orderLineTotals,
+  purchasePayable,
+  purchaseSettlement,
   purchaseTotals,
+  resolvePurchaseOpeningPayment,
+  PurchasePaymentError,
   returnLineTotals,
   splitInputGst,
   stateFromGstin,
 } from './purchases'
+
+describe('resolvePurchaseOpeningPayment', () => {
+  it('leaves an omitted status unpaid', () => {
+    assert.deepEqual(resolvePurchaseOpeningPayment({ status: undefined, paidAmount: undefined, total: 100, tcsAmount: 0 }), {
+      status: 'pending',
+      paidAmount: 0,
+    })
+  })
+
+  it('settles a paid bill for the total plus TCS and rejects a short payment', () => {
+    assert.deepEqual(resolvePurchaseOpeningPayment({ status: 'paid', paidAmount: 110, total: 100, tcsAmount: 10 }), {
+      status: 'paid',
+      paidAmount: 110,
+    })
+    assert.throws(
+      () => resolvePurchaseOpeningPayment({ status: 'Paid', paidAmount: 50, total: 100, tcsAmount: 0 }),
+      PurchasePaymentError,
+    )
+  })
+
+  it('accepts a partial amount only when it is between zero and the payable', () => {
+    assert.deepEqual(resolvePurchaseOpeningPayment({ status: 'partial', paidAmount: 40, total: 100, tcsAmount: 0 }), {
+      status: 'partial',
+      paidAmount: 40,
+    })
+    assert.throws(
+      () => resolvePurchaseOpeningPayment({ status: 'partial', paidAmount: 0, total: 100, tcsAmount: 0 }),
+      PurchasePaymentError,
+    )
+    assert.throws(
+      () => resolvePurchaseOpeningPayment({ status: 'partial', paidAmount: 100, total: 100, tcsAmount: 0 }),
+      PurchasePaymentError,
+    )
+  })
+
+  it('rejects a pending bill that already has a payment', () => {
+    assert.throws(
+      () => resolvePurchaseOpeningPayment({ status: 'pending', paidAmount: 10, total: 100, tcsAmount: 0 }),
+      PurchasePaymentError,
+    )
+  })
+})
 
 describe('normalizePurchaseItems', () => {
   it('derives cost from weight × rate and taxes on top', () => {
@@ -125,6 +171,63 @@ describe('balanceOf', () => {
   it('falls back to the full total for legacy rows with no paid amount', () => {
     assert.equal(balanceOf({ total: 750 }), 750)
     assert.equal(balanceOf({}), 0)
+  })
+})
+
+describe('purchaseSettlement', () => {
+  it('keeps a paid bill at zero balance even when its paid amount was never stored', () => {
+    assert.deepEqual(purchaseSettlement({ status: 'paid', total: 10300, tcsAmount: 0, paidAmount: 0 }), {
+      status: 'paid',
+      paidAmount: 10300,
+      balance: 0,
+    })
+  })
+
+  it('shows the remaining balance on a partial bill', () => {
+    assert.deepEqual(purchaseSettlement({ status: 'partial', total: 10300, tcsAmount: 0, paidAmount: 3000 }), {
+      status: 'partial',
+      paidAmount: 3000,
+      balance: 7300,
+    })
+  })
+
+  it('shows the full unpaid balance on a pending bill and counts TCS', () => {
+    assert.equal(purchasePayable({ total: 10000, tcsAmount: 300 }), 10300)
+    assert.deepEqual(purchaseSettlement({ status: 'pending', total: 10000, tcsAmount: 300 }), {
+      status: 'pending',
+      paidAmount: 0,
+      balance: 10300,
+    })
+  })
+
+  it('uses the payment ledger when it is higher than the stored paid amount', () => {
+    const ledger = new Map([['inv-1', 4000]])
+    assert.deepEqual(purchaseSettlement({ id: 'inv-1', number: 'P-1', status: 'pending', total: 10300 }, ledger), {
+      status: 'partial',
+      paidAmount: 4000,
+      balance: 6300,
+    })
+    assert.deepEqual(purchaseSettlement({ id: 'inv-1', number: 'P-1', status: 'pending', total: 4000 }, ledger), {
+      status: 'paid',
+      paidAmount: 4000,
+      balance: 0,
+    })
+  })
+
+  it('settles through the invoice number when the allocation stored only that', () => {
+    const ledger = new Map([['P-2026-003', 10300]])
+    assert.deepEqual(
+      purchaseSettlement({ id: 'inv-9', number: 'P-2026-003', status: 'pending', total: 10300 }, ledger),
+      { status: 'paid', paidAmount: 10300, balance: 0 },
+    )
+  })
+
+  it('leaves a cancelled bill closed', () => {
+    assert.deepEqual(purchaseSettlement({ status: 'cancelled', total: 500, paidAmount: 0 }), {
+      status: 'cancelled',
+      paidAmount: 0,
+      balance: 500,
+    })
   })
 })
 
