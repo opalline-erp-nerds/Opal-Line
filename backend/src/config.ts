@@ -2,6 +2,7 @@ import 'dotenv/config'
 import { eq } from 'drizzle-orm'
 import { logger } from './logger'
 import { decryptSecret } from './lib/crypto'
+import { DEFAULT_SHOPIFY_API_VERSION } from './shopifyApiVersion'
 
 export function normalizeShopDomain(value: string): string {
   let v = value.trim().toLowerCase()
@@ -24,7 +25,10 @@ export function asCredential(v: string): string {
 export const config = {
   shop: asCredential(normalizeShopDomain(decryptSecret(process.env.SHOPIFY_STORE_URL ?? ''))),
   accessToken: asCredential(decryptSecret((process.env.SHOPIFY_ACCESS_TOKEN ?? '').trim())),
-  apiVersion: (process.env.SHOPIFY_API_VERSION ?? '2025-10').trim(),
+  // Shopify retires a version 12 months after release and silently serves the
+  // oldest one it still has when asked for a retired version, so the default
+  // must track the current stable release (see shopifyApiVersion.ts).
+  apiVersion: (process.env.SHOPIFY_API_VERSION ?? DEFAULT_SHOPIFY_API_VERSION).trim(),
   // 47191 belongs to Opal Line's dedicated port block (47191-47198) so the
   // software never collides with other apps' default ports on end-user PCs.
   port: Number(process.env.PORT ?? 47191),

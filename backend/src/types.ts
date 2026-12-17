@@ -80,6 +80,19 @@ export interface SyncInventory {
 
 export type SyncPriceStatus = 'up-to-date' | 'update' | 'updated' | 'skipped' | 'no-match'
 
+/**
+ * One mapped variant of a listing and the exact price it must carry.
+ * `targetPrice` is `finalVariantPrice(base, add-on)` — the same rule the
+ * create/content pushes use — so a silver-rate reprice can reach variants
+ * 1..n instead of only the first one the price list models.
+ */
+export interface SyncPriceVariantTarget {
+  variantId: number
+  sku: string
+  currentPrice: number
+  targetPrice: number
+}
+
 export interface SyncPrice {
   productId: number
   variantId: number
@@ -89,6 +102,12 @@ export interface SyncPrice {
   currentPrice: number
   targetPrice: number
   status: SyncPriceStatus
+  /**
+   * Every listing variant we could tie back to a local variant row (the first
+   * variant is included). Absent for single-variant listings, for products
+   * with no local variant rows, and for rows built by hand in tests.
+   */
+  variantTargets?: SyncPriceVariantTarget[]
 }
 
 export type SyncResource = 'orders' | 'products' | 'customers' | 'inventory' | 'price'

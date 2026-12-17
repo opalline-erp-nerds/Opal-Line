@@ -1,0 +1,99 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { ShopifyStatusView } from './ShopifyDashboard'
+import type { ShopifyStatus } from '@/types/shopify'
+
+// The dashboard's data half, fed the payload GET /api/v1/shopify/status now
+// returns: DB-backed totals (including the variant count), per-resource
+// last-sync stamps, recent `sync_logs` rows (action + status + message) and
+// the outbound queue counters. renderToStaticMarkup never runs effects, so
+// the page itself can only show its loading state — the view is where the
+// data contract is pinned.
+
+const status: ShopifyStatus = {
+  configured: true,
+  store: 'opal-line-test',
+  syncing: false,
+  totals: { orders: 128, products: 42, variants: 96, customers: 310, inventory: 512, price: 42 },
+  lastSync: {
+    orders: '2026-12-03T10:00:00.000Z',
+    products: '2026-12-02T10:00:00.000Z',
+    customers: '2026-12-01T10:00:00.000Z',
+    inventory: '2026-12-03T09:30:00.000Z',
+  },
+  lastError: null,
+  logs: [
+    {
+      id: 'LOG-1',
+      resource: 'orders',
+      status: 'success',
+      time: '2026-12-03T10:00:00.000Z',
+      action: 'Imported',
+    },
+    {
+      id: 'LOG-2',
+      resource: 'price',
+      status: 'skipped',
+      time: '2026-12-02T10:00:00.000Z',
+      action: 'Price Update (skipped: over Shopify price cap)',
+      message: 'Skipped 1524: price 49418.09 exceeds Shopify\'s $10,000 USD variant cap',
+    },
+  ],
+  queue: { pending: 2, failed: 1 },
+  lastSyncAt: '2026-12-03T10:00:00.000Z',
+}
+
+function render(overrides: Partial<ShopifyStatus> = {}, dbSyncInfo: Record<string, string> | null = null) {
+  return renderToStaticMarkup(<ShopifyStatusView status={{ ...status, ...overrides }} dbSyncInfo={dbSyncInfo} />)
+}
+
+test('DB-backed counters render, including the variant count', () => {
+  const html = render()
+  assert.match(html, />Orders Synced</)
+  assert.match(html, />128</, 'orders count comes from the database')
+  assert.match(html, />Variants Synced</, 'the variant count is surfaced')
+  assert.match(html, />96</, 'variant count value')
+  assert.match(html, />Products Synced</)
+  assert.match(html, />Customers Synced</)
+  assert.match(html, />Inventory Lines</)
+  assert.match(html, />512</)
+})
+
+test('per-resource last-sync stamps survive a backend restart', () => {
+  const html = render()
+  const labels = html.match(/Last sync [^<]+/g) ?? []
+  assert.ok(labels.length >= 4, `every card carries a last-sync stamp: ${labels.join(' | ')}`)
+  assert.doesNotMatch(html, />Not synced</, 'a restart does not reset the cards to "Not synced"')
+})
+
+test('recent sync logs render their action, status and message', () => {
+  const html = render()
+  assert.doesNotMatch(html, /No syncs yet/, 'a populated log list is not an empty state')
+  assert.match(html, /· Imported/, 'the log action is shown next to the resource')
+  assert.match(html, />Success</)
+  assert.match(html, />Skipped</, 'a skipped row reads as Skipped, not Failed')
+  assert.match(html, /· Price Update \(skipped: over Shopify price cap\)/)
+  assert.match(html, /exceeds Shopify/, 'the reason is shown')
+  assert.match(html, /\$10,000 USD variant cap/, 'including the cap that triggered it')
+})
+
+test('an empty log list keeps the honest empty state', () => {
+  const html = render({ logs: [] })
+  assert.match(html, /No syncs yet/)
+})
+
+test('the outbound queue counters only appear when there is work', () => {
+  const busy = render()
+  assert.match(busy, /2 queued/, 'pending jobs are surfaced')
+  assert.match(busy, /1 failed/, 'failed jobs are surfaced in red')
+
+  const idle = render({ queue: { pending: 0, failed: 0 } })
+  assert.doesNotMatch(idle, /queued/, 'an idle queue stays out of the way')
+})
+
+test('the store domain and connection badge come from the shell fields', () => {
+  const html = render()
+  assert.match(html, />Connected</)
+  assert.match(html, /opal-line-test\.myshopify\.com/)
+})

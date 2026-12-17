@@ -16,14 +16,24 @@ test('a booked total round-trips: taxable + GST returns exactly what was entered
 })
 
 test('a variant add-on already in the per-unit price round-trips once', () => {
-  // The picker prices this as base 669.50 + ₹200 add-on = ₹869.50 per unit.
-  // The totals helper sees only the GST-inclusive price, so it must never add
-  // the durable add-on a second time (mirrors backend/src/bookings.test.ts).
-  const t = bookingPricing([{ price: 869.5, qty: 2 }], 3, 0, 0)
-  assert.equal(t.linesTotal, 1739)
-  assert.equal(t.taxable, 1688.35)
-  assert.equal(t.gstAmount, 50.65)
-  assert.equal(t.grandTotal, 1739)
+  // The picker prices this as base 669.50 + ₹200 ex-GST add-on × 1.03 =
+  // ₹875.50 per unit. The totals helper sees only the GST-inclusive price, so
+  // it must never add the durable add-on a second time (mirrors
+  // backend/src/bookings.test.ts).
+  const t = bookingPricing([{ price: 875.5, qty: 2 }], 3, 0, 0)
+  assert.equal(t.linesTotal, 1751)
+  assert.equal(t.taxable, 1700)
+  assert.equal(t.gstAmount, 51)
+  assert.equal(t.grandTotal, 1751)
+})
+
+test('the verification example: 5g × ₹306 + 5g × ₹20 + ₹200 add-on @ 3%', () => {
+  // The per-unit GST-inclusive price the picker fills for that line.
+  const t = bookingPricing([{ price: 1884.9, qty: 1 }], 3, 0, 0)
+  assert.equal(t.linesTotal, 1884.9)
+  assert.equal(t.taxable, 1830)
+  assert.equal(t.gstAmount, 54.9)
+  assert.equal(t.grandTotal, 1884.9)
 })
 
 test('discount and advance drive the grand total and the outstanding balance', () => {

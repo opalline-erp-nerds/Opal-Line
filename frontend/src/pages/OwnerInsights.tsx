@@ -5,6 +5,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { PageHeader } from '@/components/ui/page-header'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Badge } from '@/components/ui/badge'
+import { Select } from '@/components/ui/select'
 import { dbApi } from '@/lib/api'
 import {
   ownerBarTone,
@@ -100,24 +101,24 @@ export default function OwnerInsightsPage() {
         subtitle="Profit trends, best sellers and expense breakdown across the business."
         actions={
           <div className="flex items-center gap-2">
-            <select
+            <Select
               value={locationId}
-              onChange={(e) => setLocationId(e.target.value)}
-              className="h-9 rounded-md border bg-card px-3 text-sm"
+              onValueChange={setLocationId}
+              options={[
+                { value: '', label: 'All Stores' },
+                ...locations.map((l) => ({ value: l.id, label: l.name })),
+              ]}
+              className="h-9 w-auto rounded-md border bg-card px-3 text-sm"
               aria-label="Store"
               data-testid="owner-store-filter"
-            >
-              <option value="">All Stores</option>
-              {locations.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
-            </select>
-            <select
-              value={months}
-              onChange={(e) => setMonths(Number(e.target.value))}
-              className="h-9 rounded-md border bg-card px-3 text-sm"
+            />
+            <Select
+              value={String(months)}
+              onValueChange={(value) => setMonths(Number(value))}
+              options={[3, 6, 12, 24].map((m) => ({ value: String(m), label: `Last ${m} months` }))}
+              className="h-9 w-auto rounded-md border bg-card px-3 text-sm"
               aria-label="Months"
-            >
-              {[3, 6, 12, 24].map((m) => <option key={m} value={m}>Last {m} months</option>)}
-            </select>
+            />
           </div>
         }
       />

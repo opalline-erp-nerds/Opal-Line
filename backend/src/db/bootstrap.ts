@@ -342,23 +342,23 @@ const STOCK_LEDGER_DDL: string[] = [
         WHERE selling_price IS NULL AND price IS NOT NULL;
      END IF;
      -- One-time migration to the explicit add-on column. Before this column
-     -- existed, selling_price held the ADD-ON for a real option row. Seed the
-     -- new column from it, then materialise the EFFECTIVE price in selling_price
-     -- (base + add-on). The price_adjustment IS NULL guard makes this safe to
+     -- existed, selling_price held the GST-INCLUSIVE ADD-ON for a real option. Seed the
+     -- new column with its EX-GST share, then materialise the EFFECTIVE GST-inclusive price in selling_price
+     -- (base + add-on × 1.03). The price_adjustment IS NULL guard makes this safe to
      -- re-run on every boot and on installs that already use the new shape.
      UPDATE product_variants
-        SET price_adjustment = COALESCE(selling_price, 0)
+        SET price_adjustment = ROUND((COALESCE(selling_price, 0) / 1.03)::numeric, 2)
       WHERE price_adjustment IS NULL
         AND COALESCE(lower(btrim(title)), '') NOT IN ('', 'default title');
      UPDATE product_variants
         SET price_adjustment = 0
       WHERE price_adjustment IS NULL;
      UPDATE product_variants v
-        SET selling_price = ROUND((COALESCE(p.selling_price, 0) + COALESCE(v.price_adjustment, 0))::numeric, 2)
+        SET selling_price = ROUND((COALESCE(p.selling_price, 0) + COALESCE(v.price_adjustment, 0) * 1.03)::numeric, 2)
        FROM products p
       WHERE p.id = v.product_id
         AND COALESCE(lower(btrim(v.title)), '') NOT IN ('', 'default title')
-        AND ROUND((COALESCE(p.selling_price, 0) + COALESCE(v.price_adjustment, 0))::numeric, 2)
+        AND ROUND((COALESCE(p.selling_price, 0) + COALESCE(v.price_adjustment, 0) * 1.03)::numeric, 2)
             IS DISTINCT FROM v.selling_price;
    END $$`,
   `CREATE UNIQUE INDEX IF NOT EXISTS product_variants_sku_idx ON product_variants (sku)`,

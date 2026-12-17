@@ -170,12 +170,22 @@ test('booking totals use the invoice formula, so preview and stored invoice agre
 
 test('a booked variant add-on is already in the per-unit price and is not added twice', async () => {
   const { computeBookingTotals } = await import('./bookings')
-  // Base 669.50 + ₹200 add-on = ₹869.50 per unit, qty 2.
-  const totals = computeBookingTotals([{ price: 869.5, quantity: 2, priceAdjustment: 200 }], 3, 0)
-  assert.equal(totals.linesTotal, 1739, 'the GST-inclusive price including the add-on is the booked value')
-  assert.equal(totals.taxable, 1688.35, 'backed out of GST exactly once')
-  assert.equal(totals.gstAmount, 50.65)
-  assert.equal(totals.value, 1739, 'no second add-on appears in the booking value')
+  // Base 669.50 + ₹200 ex-GST add-on × 1.03 = ₹875.50 per unit, qty 2.
+  const totals = computeBookingTotals([{ price: 875.5, quantity: 2, priceAdjustment: 200 }], 3, 0)
+  assert.equal(totals.linesTotal, 1751, 'the GST-inclusive price including the add-on is the booked value')
+  assert.equal(totals.taxable, 1700, 'backed out of GST exactly once')
+  assert.equal(totals.gstAmount, 51)
+  assert.equal(totals.value, 1751, 'no second add-on appears in the booking value')
+})
+
+test('the verification example: 5g × ₹306 + 5g × ₹20 + ₹200 add-on @ 3%', async () => {
+  const { computeBookingTotals } = await import('./bookings')
+  // The per-unit GST-inclusive price the picker fills: 1830 taxable + 3% GST.
+  const totals = computeBookingTotals([{ price: 1884.9, quantity: 1, priceAdjustment: 200 }], 3, 0)
+  assert.equal(totals.linesTotal, 1884.9)
+  assert.equal(totals.taxable, 1830)
+  assert.equal(totals.gstAmount, 54.9)
+  assert.equal(totals.value, 1884.9)
 })
 
 test(

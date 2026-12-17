@@ -5,6 +5,7 @@ import { randomBytes, createCipheriv, createDecipheriv } from 'node:crypto'
 import { Router } from 'express'
 import { getRawClient } from '../db/client'
 import { requirePermission } from '../rbac'
+import { shopifyDataImportGuard } from './shopifyAccess'
 import { actorFromRequest, recordActivity } from '../activity'
 import { logger } from '../logger'
 import { pushRestoredDataToShopify } from '../shopify'
@@ -1526,7 +1527,7 @@ backupRouter.post('/whatsapp/send-low-stock', requirePermission('system', 'edit'
 // SHOPIFY DATA ENHANCEMENT: Enrich customers/orders, CSV import
 // ─────────────────────────────────────────────────────────────────────────────
 
-backupRouter.post('/shopify/enrich-customers', requirePermission('system', 'edit'), async (_req, res) => {
+backupRouter.post('/shopify/enrich-customers', shopifyDataImportGuard, async (_req, res) => {
   try {
     const { enrichCustomersFromShopify } = await import('../shopifyDataEnhance')
     const result = await enrichCustomersFromShopify()
@@ -1546,7 +1547,7 @@ backupRouter.post('/shopify/enrich-customers', requirePermission('system', 'edit
   }
 })
 
-backupRouter.post('/shopify/enrich-orders', requirePermission('system', 'edit'), async (_req, res) => {
+backupRouter.post('/shopify/enrich-orders', shopifyDataImportGuard, async (_req, res) => {
   try {
     const { enrichAllIncompleteOrders } = await import('../shopifyDataEnhance')
     const result = await enrichAllIncompleteOrders()
@@ -1556,7 +1557,7 @@ backupRouter.post('/shopify/enrich-orders', requirePermission('system', 'edit'),
   }
 })
 
-backupRouter.post('/shopify/import-customers', requirePermission('system', 'edit'), async (req, res) => {
+backupRouter.post('/shopify/import-customers', shopifyDataImportGuard, async (req, res) => {
   try {
     const { importCustomersFromCSV } = await import('../shopifyDataEnhance')
     const rows = req.body?.rows
@@ -1570,7 +1571,7 @@ backupRouter.post('/shopify/import-customers', requirePermission('system', 'edit
   }
 })
 
-backupRouter.post('/shopify/import-orders', requirePermission('system', 'edit'), async (req, res) => {
+backupRouter.post('/shopify/import-orders', shopifyDataImportGuard, async (req, res) => {
   try {
     const { importOrdersFromCSV } = await import('../shopifyDataEnhance')
     const rows = req.body?.rows
@@ -1584,7 +1585,7 @@ backupRouter.post('/shopify/import-orders', requirePermission('system', 'edit'),
   }
 })
 
-backupRouter.post('/shopify/parse-csv', requirePermission('system', 'edit'), async (req, res) => {
+backupRouter.post('/shopify/parse-csv', shopifyDataImportGuard, async (req, res) => {
   try {
     const { csv } = req.body ?? {}
     if (typeof csv !== 'string') return res.status(400).json({ error: 'csv string is required' })

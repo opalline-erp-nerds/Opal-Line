@@ -46,11 +46,11 @@
     /* Hover surfaces. Both modes share one quiet language: a low-opacity
        emerald wash on soft controls, a single step deeper on solid ones and a
        faint emerald border - never a bright fill, glow or flash. */
-    --hover-solid: hsl(var(--primary-700));
-    --hover-solid-foreground: hsl(var(--on-green));
-    --hover-tint: hsl(var(--primary) / 0.08);
-    --hover-tint-foreground: hsl(var(--primary-800));
-    --hover-tint-pressed: hsl(var(--primary) / 0.14);
+    --hover-solid: #1f6e5c;
+    --hover-solid-foreground: #ffffff;
+    --hover-tint: #e6f2ef;
+    --hover-tint-foreground: #17584a;
+    --hover-tint-pressed: #1f6e5c;
     --hover-border: hsl(var(--primary) / 0.24);
 
     /* Champagne gold — reserved for fine details (hero eyebrow, brand rule,
@@ -134,11 +134,11 @@
 
     /* Night mode hover keeps the identical shape, one notch stronger so the
        wash and ring still read against dark surfaces. */
-    --hover-solid: hsl(var(--primary-700));
-    --hover-solid-foreground: hsl(var(--on-green));
-    --hover-tint: hsl(var(--primary) / 0.12);
-    --hover-tint-foreground: hsl(var(--primary-300));
-    --hover-tint-pressed: hsl(var(--primary) / 0.2);
+    --hover-solid: #1f6e5c;
+    --hover-solid-foreground: #ffffff;
+    --hover-tint: #e6f2ef;
+    --hover-tint-foreground: #17584a;
+    --hover-tint-pressed: #1f6e5c;
     --hover-border: hsl(var(--primary) / 0.34);
 
     --gold: 38 56% 66%;
@@ -193,10 +193,20 @@
     font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
   }
 
+  select option {
+    cursor: pointer;
+  }
+
+  select option:hover,
+  select option:focus {
+    background-color: #e6f2ef !important;
+    color: #17584a !important;
+  }
+
   select option:checked,
-  select option:hover {
+  select option:active {
     background-color: #1f6e5c !important;
-    color: #fff !important;
+    color: #ffffff !important;
   }
 
   /* Global cursor affordances, so every clickable control — buttons, links,
@@ -386,7 +396,7 @@
     color: inherit !important;
   }
 
-  /* Controls that already carry colour only deepen by a step on hover. */
+  /* Clickable controls: light green background and dark green text on hover. */
   :is(
     [class~='hover:bg-primary-600'],
     [class~='hover:bg-primary-700'],
@@ -394,9 +404,9 @@
     [class~='hover:bg-emerald-700'],
     [class~='hover:bg-green-600'],
     [class~='hover:bg-green-700']
-  ):hover:not(:disabled) {
-    background-color: var(--hover-solid) !important;
-    color: var(--hover-solid-foreground) !important;
+  ):hover:not(:disabled):not([aria-disabled='true']):not([data-disabled]) {
+    background-color: #e6f2ef !important;
+    color: #17584a !important;
   }
 
   /* Quiet surfaces: nav links, tabs, menu items and soft buttons. */
@@ -410,26 +420,68 @@
     [class~='hover:bg-emerald-100'],
     [class~='hover:bg-green-50'],
     [class~='hover:bg-green-100']
-  ):hover:not(:disabled),
-  aside nav a:hover:not([class~='bg-sidebar-active']),
-  :is([role='tab'], [role='menuitem'], [role='option'], [aria-pressed], [aria-selected]):not([data-state='active']):not([aria-pressed='true']):not([aria-selected='true']):hover,
-  [role='menuitem']:focus-visible:not([aria-selected='true']) {
-    background-color: var(--hover-tint) !important;
-    color: var(--hover-tint-foreground) !important;
+  ):hover:not(:disabled):not([aria-disabled='true']):not([data-disabled]),
+  aside nav a:hover:not([class~='bg-sidebar-active']):not([aria-disabled='true']):not([data-disabled]),
+  :is([role='tab'], [aria-pressed], [aria-selected]):not([data-state='active']):not([aria-pressed='true']):not([aria-selected='true']):not([role='option']):not([role='menuitem']):not([role='menuitemcheckbox']):not([role='menuitemradio']):hover:not(:disabled):not([aria-disabled='true']):not([data-disabled]) {
+    background-color: #e6f2ef !important;
+    color: #17584a !important;
   }
 
-  /* Pressing a quiet control deepens its wash; coloured controls keep their
-     own fill so nothing flashes to a different colour mid-click. */
-  :is(button, a[href], [role='button']):not(:disabled):not(
-      [class~='hover:bg-primary-600'],
-      [class~='hover:bg-primary-700'],
-      [class~='hover:bg-emerald-600'],
-      [class~='hover:bg-emerald-700'],
-      [class~='hover:bg-green-600'],
-      [class~='hover:bg-green-700']
-    ):active {
-    background-color: var(--hover-tint-pressed) !important;
-    color: var(--hover-tint-foreground) !important;
+  /* Dropdown/list options: hand cursor, soft light hover, green selected. */
+  :is(
+    [role='option'],
+    [role='menuitem'],
+    [role='menuitemcheckbox'],
+    [role='menuitemradio'],
+    select option
+  ):not(:disabled):not([aria-disabled='true']):not([data-disabled]) {
+    cursor: pointer !important;
+  }
+
+  /* Hover / focus: light green with dark green text. */
+  :is(
+    [role='option'],
+    [role='menuitem'],
+    [role='menuitemcheckbox'],
+    [role='menuitemradio'],
+    [role='checkbox'],
+    [role='radio']
+  ):is(:hover, :focus, :focus-visible):not(:disabled):not([aria-disabled='true']):not([data-disabled]) {
+    background-color: #e6f2ef !important;
+    color: #17584a !important;
+  }
+
+  /* Selected option: dark green #1f6e5c with white text. */
+  :is(
+    [role='option'][aria-selected='true'],
+    [role='menuitemcheckbox'][data-state='checked'],
+    [role='menuitemradio'][data-state='checked'],
+    [role='checkbox'][aria-checked='true'],
+    [role='radio'][aria-checked='true']
+  ):not(:disabled):not([aria-disabled='true']):not([data-disabled]) {
+    background-color: #1f6e5c !important;
+    color: #ffffff !important;
+  }
+
+  /* Click / press: dark green background with white text. */
+  :is(
+    a[href],
+    button,
+    summary,
+    [role='button'],
+    [role='link'],
+    [role='tab'],
+    [role='menuitem'],
+    [role='menuitemcheckbox'],
+    [role='menuitemradio'],
+    [role='option'],
+    [role='combobox'],
+    [tabindex]:not([tabindex='-1']):not(input):not(textarea):not(select),
+    [class~='cursor-pointer']:not(input):not(select):not(textarea),
+    tbody tr
+  ):not([role='switch']):not(:disabled):not([aria-disabled='true']):not([data-disabled]):active {
+    background-color: #1f6e5c !important;
+    color: #ffffff !important;
   }
 
   :is(
@@ -450,8 +502,23 @@
     [class~='hover:bg-green-700']
   ):hover:not(:disabled) *,
   aside nav a:hover *,
-  :is([role='tab'], [role='menuitem'], [role='option'], [aria-pressed], [aria-selected]):not([data-state='active']):hover *,
-  [role='menuitem']:focus-visible *,
+  :is([role='tab'], [aria-pressed], [aria-selected]):not([data-state='active']):hover *,
+  :is(
+    [role='option'],
+    [role='menuitem'],
+    [role='menuitemcheckbox'],
+    [role='menuitemradio'],
+    [role='checkbox'],
+    [role='radio']
+  ):is(
+    :hover,
+    :focus,
+    :focus-visible,
+    [aria-selected='true'],
+    [aria-checked='true'],
+    [data-state='checked'],
+    [data-state='active']
+  ) *,
   :is(button, a[href], [role='button']):not(:disabled):active * {
     color: inherit !important;
   }
@@ -459,37 +526,49 @@
   :is(
     [data-state='active'],
     [data-state='checked'],
+    [data-state='selected'],
     [aria-selected='true'],
     [aria-pressed='true'],
-    [aria-current='page']
+    [aria-current='page'],
+    [class~='bg-sidebar-active']
   ):is(
     [role='tab'],
     [role='menuitemradio'],
     [role='radio'],
+    [role='checkbox'],
     [role='option'],
     [aria-pressed],
-    [data-state='checked']
-  ),
+    [role='switch'][data-state='checked'],
+    [role='checkbox'][data-state='checked'],
+    a[href],
+    tr
+  ):not(:disabled):not([aria-disabled='true']):not([data-disabled]),
   [class~='data-[state=active]:bg-card'][data-state='active'],
   [class~='data-[state=active]:bg-transparent'][data-state='active'] {
-    background-color: hsl(var(--primary)) !important;
-    color: hsl(var(--on-green)) !important;
+    background-color: #1f6e5c !important;
+    color: #ffffff !important;
   }
 
   :is(
     [data-state='active'],
     [data-state='checked'],
+    [data-state='selected'],
     [aria-selected='true'],
     [aria-pressed='true'],
-    [aria-current='page']
+    [aria-current='page'],
+    [class~='bg-sidebar-active']
   ):is(
     [role='tab'],
     [role='menuitemradio'],
     [role='radio'],
+    [role='checkbox'],
     [role='option'],
     [aria-pressed],
-    [data-state='checked']
-  ) *,
+    [role='switch'][data-state='checked'],
+    [role='checkbox'][data-state='checked'],
+    a[href],
+    tr
+  ):not(:disabled):not([aria-disabled='true']):not([data-disabled]) *,
   [class~='data-[state=active]:bg-card'][data-state='active'] *,
   [class~='data-[state=active]:bg-transparent'][data-state='active'] * {
     color: inherit !important;
@@ -781,24 +860,22 @@
 }
 
 /* Toggle switches, everywhere:
- *   ON  -> the existing Opal Line green (#008b68) track and border, white knob
- *   OFF -> light-grey track, slate-grey knob
- * Sits in the utilities layer after the global green "active state" rule so it
- * wins there; size, shape, position and layout are untouched. The colour is the
- * one already used by the app's toggle switches — no new green is introduced. */
+ *   ON  -> dark green #1f6e5c track and border, white knob on the right
+ *   OFF -> grey #8a94a6 track, white knob on the left
+ * Knob position stays controlled by the existing Radix state classes. */
 @layer utilities {
   [role='switch'][data-state='checked'] {
-    background-color: #008b68 !important;
-    border-color: #008b68 !important;
-  }
-  [role='switch'][data-state='checked'] > span {
-    background-color: #ffffff !important;
+    background-color: #1f6e5c !important;
+    border-color: #1f6e5c !important;
   }
   [role='switch'][data-state='unchecked'] {
-    background-color: #d1d5db !important;
+    background-color: #8a94a6 !important;
+    border-color: #8a94a6 !important;
   }
+  [role='switch'][data-state='checked'] > span,
   [role='switch'][data-state='unchecked'] > span {
-    background-color: #64748b !important;
+    background-color: #ffffff !important;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.35) !important;
   }
 }
 
@@ -823,4 +900,144 @@ input[aria-label*='search' i]:disabled,
 [role='searchbox'][aria-disabled='true'],
 [role='search'] input:disabled {
   cursor: not-allowed;
+}
+
+/* ── Global highlight green: #1f6e5c with white text ──────────────────────
+ * One rule set for the whole site so pages, dialogs, menus and popovers
+ * share the same highlight. Declared outside the Tailwind layers so it beats
+ * component utilities (for example accent-primary or accent-[var(...)]). */
+::selection {
+  background-color: #1f6e5c;
+  color: #ffffff;
+}
+
+::-moz-selection {
+  background-color: #1f6e5c;
+  color: #ffffff;
+}
+
+input[type='checkbox'],
+input[type='radio'] {
+  accent-color: #1f6e5c !important;
+}
+
+/* ── Global clickable-item states ─────────────────────────────────────────
+ * One rule for the whole site:
+ *   hover           -> #e6f2ef background, #17584a text
+ *   click / selected -> #1f6e5c background, #ffffff text
+ * Covers sidebar items, tabs, buttons, menus, dropdown options, table
+ * rows, and clickable cards/list items. Disabled items are excluded. */
+@layer utilities {
+  :is(
+    a[href],
+    button,
+    summary,
+    [role='button'],
+    [role='link'],
+    [role='tab'],
+    [role='menuitem'],
+    [role='menuitemcheckbox'],
+    [role='menuitemradio'],
+    [role='option'],
+    [role='combobox'],
+    [tabindex]:not([tabindex='-1']):not(input):not(textarea):not(select),
+    [class~='cursor-pointer']:not(input):not(select):not(textarea),
+    tbody tr
+  ):not([role='switch']):not(:disabled):not([aria-disabled='true']):not([data-disabled]):not([aria-current='page']):not([aria-selected='true']):not([aria-pressed='true']):not([data-state='active']):not([data-state='checked']):not([data-state='selected']):not([class~='bg-sidebar-active']):hover {
+    background-color: #e6f2ef !important;
+    color: #17584a !important;
+  }
+
+  :is(
+    a[href],
+    button,
+    summary,
+    [role='button'],
+    [role='link'],
+    [role='tab'],
+    [role='menuitem'],
+    [role='menuitemcheckbox'],
+    [role='menuitemradio'],
+    [role='option'],
+    [role='combobox'],
+    [tabindex]:not([tabindex='-1']):not(input):not(textarea):not(select),
+    [class~='cursor-pointer']:not(input):not(select):not(textarea),
+    tbody tr
+  ):not([role='switch']):not(:disabled):not([aria-disabled='true']):not([data-disabled]):not([aria-current='page']):not([aria-selected='true']):not([aria-pressed='true']):not([data-state='active']):not([data-state='checked']):not([data-state='selected']):not([class~='bg-sidebar-active']):hover * {
+    color: inherit !important;
+  }
+
+  :is(
+    a[aria-current='page'],
+    aside nav a[aria-current='page'],
+    [class~='bg-sidebar-active'],
+    [role='tab'][data-state='active'],
+    [role='tab'][aria-selected='true'],
+    [role='option'][aria-selected='true'],
+    [role='menuitemcheckbox'][data-state='checked'],
+    [role='menuitemradio'][data-state='checked'],
+    [role='radio'][aria-checked='true'],
+    [role='checkbox'][aria-checked='true'],
+    button[aria-pressed='true'],
+    tr[data-state='selected']
+  ):not(:disabled):not([aria-disabled='true']):not([data-disabled]) {
+    background-color: #1f6e5c !important;
+    color: #ffffff !important;
+  }
+
+  :is(
+    a[aria-current='page'],
+    aside nav a[aria-current='page'],
+    [class~='bg-sidebar-active'],
+    [role='tab'][data-state='active'],
+    [role='tab'][aria-selected='true'],
+    [role='option'][aria-selected='true'],
+    [role='menuitemcheckbox'][data-state='checked'],
+    [role='menuitemradio'][data-state='checked'],
+    [role='radio'][aria-checked='true'],
+    [role='checkbox'][aria-checked='true'],
+    button[aria-pressed='true'],
+    tr[data-state='selected']
+  ):not(:disabled):not([aria-disabled='true']):not([data-disabled]) * {
+    color: inherit !important;
+  }
+
+  :is(
+    a[href],
+    button,
+    summary,
+    [role='button'],
+    [role='link'],
+    [role='tab'],
+    [role='menuitem'],
+    [role='menuitemcheckbox'],
+    [role='menuitemradio'],
+    [role='option'],
+    [role='combobox'],
+    [tabindex]:not([tabindex='-1']):not(input):not(textarea):not(select),
+    [class~='cursor-pointer']:not(input):not(select):not(textarea),
+    tbody tr
+  ):not([role='switch']):not(:disabled):not([aria-disabled='true']):not([data-disabled]):active {
+    background-color: #1f6e5c !important;
+    color: #ffffff !important;
+  }
+
+  :is(
+    a[href],
+    button,
+    summary,
+    [role='button'],
+    [role='link'],
+    [role='tab'],
+    [role='menuitem'],
+    [role='menuitemcheckbox'],
+    [role='menuitemradio'],
+    [role='option'],
+    [role='combobox'],
+    [tabindex]:not([tabindex='-1']):not(input):not(textarea):not(select),
+    [class~='cursor-pointer']:not(input):not(select):not(textarea),
+    tbody tr
+  ):not([role='switch']):not(:disabled):not([aria-disabled='true']):not([data-disabled]):active * {
+    color: inherit !important;
+  }
 }

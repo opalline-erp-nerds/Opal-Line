@@ -1032,8 +1032,8 @@ export async function recordSupplierPayment(input: {
   allocate?: string[] | null
   ref?: string | null
 }): Promise<
-  | { ok: true; ref: string; paymentId: string; allocations: SupplierAllocation[]; outstanding: number; settled: string[] }
-  | { ok: false; error: string }
+  | { ok: true; ref: string; paymentId: string; allocations: SupplierAllocation[]; outstanding: number; settled: string[]; replayed: boolean }
+  | { ok: false; error: string; status?: number }
 > {
   if (!db) return { ok: false, error: 'Database not configured' }
   const supplier = input.supplier.trim()
@@ -1049,6 +1049,19 @@ export async function recordSupplierPayment(input: {
       .where(eq(schema.supplierPayments.ref, requestedRef))
       .limit(1)
     if (existing) {
+      // A `ref` is an idempotency key, not a free-for-all: the retry must be
+      // the SAME payment. Reusing it for another supplier or a different
+      // amount is a client bug (or a replay attempt), and answering with the
+      // wrong payment would silently book it against the wrong supplier.
+      const existingSupplier = String(existing.supplier ?? '').trim()
+      const existingAmount = round2(Number(existing.amount ?? 0))
+      if (existingSupplier !== supplier || existingAmount !== amount) {
+        return {
+          ok: false,
+          status: 409,
+          error: `Payment ref "${requestedRef}" already belongs to ${existingSupplier} (${existingAmount.toFixed(2)}) and cannot be reused for ${supplier} (${amount.toFixed(2)})`,
+        }
+      }
       const saved = await db
         .select()
         .from(schema.supplierPaymentAllocations)
@@ -1068,6 +1081,8 @@ export async function recordSupplierPayment(input: {
         allocations,
         outstanding,
         settled: [],
+        // Idempotent replay: the caller must NOT re-post the journal.
+        replayed: true,
       }
     }
   }
@@ -1197,6 +1212,7 @@ export async function recordSupplierPayment(input: {
     allocations,
     outstanding: round2(outstanding - amount),
     settled: allocations.filter((a) => a.settled).map((a) => a.invoiceNumber),
+    replayed: false,
   }
 }
 

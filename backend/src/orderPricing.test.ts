@@ -241,9 +241,10 @@ test('booking lines round to the paisa across a multi-line order', () => {
 
 // ── Piece Rate: the fixed ₹/pc is the price, never weight × (rate + making) ──
 // A ₹2,000/pc toy with a 200 g net weight used to arrive as 200 × (rate + making)
-// on the manual-order screen. The stored unit price stays the catalogue's fixed
-// figure (so Σ price × qty still reproduces the order value on edit) and the
-// taxable amount is that GST-inclusive price backed out.
+// on the manual-order screen. The fixed ₹/pc stays GST-inclusive and is backed
+// out at 3%; the ex-GST variant add-on is added to that taxable base, and the
+// stored unit price carries the add-on with its GST (so Σ price × qty still
+// reproduces the order value on edit).
 
 const PIECE_RATE_PRODUCT = [
   {
@@ -312,27 +313,27 @@ test('fixedPieceRateFor reads the flag first, falls back to sellingPrice, and ne
   assert.equal(fixedPieceRateFor({}), null)
 })
 
-// ── Variant "Add to price (₹)": GST-inclusive, survives a rate change ─────────
-// The add-on rides on top of a GST-inclusive selling price. In the taxable
-// amount it is addOn × qty ÷ 1.03; totals put the 3% back, so the customer pays
-// exactly base + add-on. It must never be lost by a weight-driven reprice.
+// ── Variant "Add to price (₹)": EX-GST, survives a rate change ─────────────
+// The add-on is added directly to the taxable subtotal; totals charge 3% GST on
+// top, so the customer pays base + add-on + GST on the add-on. It must never be
+// lost by a weight-driven reprice.
 
-test('weight-based variant add-on is backed out of tax and returned by the 3% total', () => {
+test('weight-based variant add-on enters the taxable amount and gets GST on top', () => {
   const priced = buildPricedOrder(
     [{ title: 'Ring — Large', sku: 'SKU-RING-L', productSku: 'SKU-RING', quantity: 2, price: 1339, priceAdjustment: 200 }],
     PRODUCTS,
     RATE,
   )
   const [line] = priced.lines
-  // 20 g × ₹65 = 1300 taxable base; 2 × 200 ÷ 1.03 = 388.35 taxable add-on.
+  // 20 g × ₹65 = 1300 taxable base; 2 × ₹200 ex-GST = ₹400 add-on.
   assert.equal(line.priceAdjustment, 200)
-  // silverValue carries the silver + the taxable add-on; making stays in its
+  // silverValue carries the silver + the ex-GST add-on; making stays in its
   // own component (20 g × ₹5 = ₹100), so the header sums to the line amount.
-  assert.equal(line.silverValue, 1588.35)
+  assert.equal(line.silverValue, 1600)
   assert.equal(line.makingValue, 100)
-  assert.equal(line.amount, 1688.35)
-  assert.equal(line.price, 869.5, 'per-unit GST-inclusive = (650 + 200), not 650')
-  assert.equal(priced.grandTotal, 1739.0, '2 × (669.50 + 200)')
+  assert.equal(line.amount, 1700)
+  assert.equal(line.price, 875.5, 'per-unit GST-inclusive = (850 + 3%) for qty 2')
+  assert.equal(priced.grandTotal, 1751, '2 × 875.50')
   const reEdit = round2(line.price * line.quantity)
   assert.equal(reEdit, priced.grandTotal, 're-edit does not add the add-on twice')
 })
@@ -343,13 +344,13 @@ test('a scanned variant SKU gets the add-on from its catalogue alias', () => {
     { ...PRODUCTS[0], sku: 'SKU-RING-L', priceAdjustment: 200 },
   ]
   const [line] = buildPricedOrder(
-    [{ title: 'Ring — Large', sku: 'SKU-RING-L', quantity: 1, price: 869.5 }],
+    [{ title: 'Ring — Large', sku: 'SKU-RING-L', quantity: 1, price: 875.5 }],
     rows,
     RATE,
   ).lines
   assert.equal(line.priceAdjustment, 200)
-  assert.equal(line.price, 869.5)
-  assert.equal(line.amount, 844.17, '650 + 200 ÷ 1.03, rounded to the paisa')
+  assert.equal(line.price, 875.5)
+  assert.equal(line.amount, 850, '600 silver + 50 making + 200 ex-GST add-on')
 })
 
 test('Piece Rate add-on folds into the fixed price and stays out of the weight maths', () => {
@@ -358,23 +359,39 @@ test('Piece Rate add-on folds into the fixed price and stays out of the weight m
     { ...PIECE_RATE_PRODUCT[0], sku: 'SKU-TOY-RED', priceAdjustment: 200 },
   ]
   const [line] = buildPricedOrder(
-    [{ title: 'toy — red', sku: 'SKU-TOY-RED', quantity: 1, price: 2200 }],
+    [{ title: 'toy — red', sku: 'SKU-TOY-RED', quantity: 1, price: 2206 }],
     rows,
     RATE,
   ).lines
-  assert.equal(line.price, 2200, 'fixed 2000 + add-on 200')
+  assert.equal(line.price, 2206, 'fixed 2000 + add-on 200 × 1.03')
   assert.equal(line.priceAdjustment, 200)
-  assert.equal(line.amount, 2135.92, '(2000 + 200) ÷ 1.03')
+  assert.equal(line.amount, 2141.75, '2000 ÷ 1.03 + 200 ex-GST')
   assert.equal(line.makingValue, 0, 'making charge stays zero on a piece-rate line')
   assert.equal(line.silverRate, 0)
 })
 
 test('buildManualInvoiceLines carries the variant add-on onto the invoice line', () => {
   const [line] = buildManualInvoiceLines(
-    [{ title: 'Ring — Large', sku: 'SKU-RING-L', quantity: 1, price: 869.5, priceAdjustment: 200 }],
+    [{ title: 'Ring — Large', sku: 'SKU-RING-L', quantity: 1, price: 875.5, priceAdjustment: 200 }],
     3,
   )
   assert.equal(line.priceAdjustment, 200)
-  assert.equal(line.amount, 844.17, 'price-only line backs the whole GST-inclusive price out once')
-  assert.equal(line.tax, 25.33)
+  assert.equal(line.amount, 850, 'price-only line backs the whole GST-inclusive price out once')
+  assert.equal(line.tax, 25.5)
+})
+
+test('the verification example: 5g × ₹306 + 5g × ₹20 + ₹200 add-on @ 3%', () => {
+  const priced = buildPricedOrder(
+    [{ title: 'Verification ring', sku: 'SKU-VERIFY', quantity: 1, price: 1884.9, priceAdjustment: 200 }],
+    [{ sku: 'SKU-VERIFY', netWeight: 5, makingCharge: 20 }],
+    306,
+  )
+  const [line] = priced.lines
+  assert.equal(line.silverValue, 1730, '1530 silver + 200 ex-GST add-on')
+  assert.equal(line.makingValue, 100)
+  assert.equal(line.amount, 1830)
+  assert.equal(priced.subtotal, 1830)
+  assert.equal(priced.gstAmount, 54.9)
+  assert.equal(priced.grandTotal, 1884.9)
+  assert.equal(line.price, 1884.9)
 })

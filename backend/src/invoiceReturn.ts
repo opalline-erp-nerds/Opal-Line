@@ -143,16 +143,19 @@ export interface ReturnTotals {
   gst: number
   discount: number
   tds: number
-  /** Credit-note value: ex-GST line amount + its GST, less discount/TDS. */
+  /** Credit-note value: ex-GST line amount + its GST − discount + TDS/TCS — the receivable it reverses. */
   amount: number
 }
 
 /**
- * A credit note reverses the customer's PAID value, not just the ex-GST line
+ * A credit note reverses the customer's RECEIVABLE, not just the ex-GST line
  * amount. GST is taken from the stored invoice `gstAmount` pro-rata (so a full
  * return reverses every paisa of it), falling back to the invoice rate for
- * legacy headers that have no stored GST. Discount and TDS are reversed on the
- * same basis, which makes a full return credit exactly `grandTotal - tds`.
+ * legacy headers that have no stored GST. Discount and TDS/TCS are reversed on
+ * the same basis, which makes a full return credit exactly `grandTotal +
+ * tdsAmount` — the same figure `postings.ts` debits to Receivable for the sale
+ * and `outstanding.ts` counts as the invoice total, so a full return leaves ₹0
+ * due instead of a 2 × tds residue.
  */
 export function returnTotals(exGstReturned: number, invoice: ReturnInvoiceLike): ReturnTotals {
   const taxable = round2(num(exGstReturned))
@@ -167,25 +170,26 @@ export function returnTotals(exGstReturned: number, invoice: ReturnInvoiceLike):
       : gstOn(taxable, num(invoice.gst, 3))
   const discount = round2(num(invoice.discount) * ratio)
   const tds = round2(num(invoice.tdsAmount) * ratio)
-  return { taxable, gst, discount, tds, amount: round2(taxable + gst - discount - tds) }
+  return { taxable, gst, discount, tds, amount: round2(taxable + gst - discount + tds) }
 }
 
 /**
  * Journal amounts for one credit note. The return entry mirrors the invoice
- * posting (Dr Receivable `grandTotal - tds`, Dr TDS, Cr Revenue `subtotal -
+ * posting (Dr Receivable `grandTotal + tds`, Dr TDS, Cr Revenue `subtotal -
  * discount`, Cr GST Output), so all three books land back at zero.
  */
 export function returnJournalAmounts(creditAmount: number, invoice: ReturnInvoiceLike) {
   const amount = round2(num(creditAmount))
-  const invoiceReceivable = round2(num(invoice.grandTotal) - num(invoice.tdsAmount))
+  // The same receivable the sale posted (postings.ts) and outstanding.ts counts.
+  const invoiceReceivable = round2(num(invoice.grandTotal) + num(invoice.tdsAmount))
   const ratio = invoiceReceivable > 0 ? Math.min(1, Math.max(0, amount / invoiceReceivable)) : 1
   const storedGst = num(invoice.gstAmount)
   const gst = round2(storedGst > 0
     ? storedGst * ratio
     : gstOn(round2(num(invoice.subtotal) * ratio), num(invoice.gst, 3)))
   const tds = round2(num(invoice.tdsAmount) * ratio)
-  // Revenue is the balancing figure: Dr Revenue + Dr GST = Cr Receivable + Cr TDS.
-  return { amount, gst, tds, revenue: round2(amount + tds - gst) }
+  // Revenue is the balancing figure: Dr Revenue + Dr GST + Dr TDS = Cr Receivable.
+  return { amount, gst, tds, revenue: round2(amount - gst - tds) }
 }
 
 const RETURN_STATUSES_EXCLUDED = new Set(['cancelled'])
@@ -665,11 +669,11 @@ export async function applyInvoiceReturn(
   if (!returnItems) return { ok: false, status: 400, error: 'No matching items to return (SKU + qty required)' }
 
   // Calculate the credit note from the ex-GST value of the returned items.
-const returnedExGst = round2(
-  returnItems.reduce((total, item) => total + item.amount, 0),
-)
-const credit = returnTotals(returnedExGst, invoice)
-const amount = credit.amount
+  const returnedExGst = round2(
+    returnItems.reduce((total, item) => total + item.amount, 0),
+  )
+  const credit = returnTotals(returnedExGst, invoice)
+  const amount = credit.amount
 
   const restock = payload?.restock !== false
   // PHASE 4: plan the restock ONCE per SKU, then both execute it and store it
@@ -691,58 +695,66 @@ const amount = credit.amount
       }),
     )
   }
- if (restock) {
-  // Ledger-correct restock: applyStockMovement writes the stock_movements
-  // audit row and the stock_levels balance, and products.stock stays a
-  // consistent rollup.
-  const { applyStockMovement } = await import('./stock')
+  if (restock) {
+    // Ledger-correct restock: applyStockMovement writes the stock_movements
+    // audit row and the stock_levels balance, and products.stock stays a
+    // consistent rollup.
+    const { applyStockMovement } = await import('./stock')
 
-  // Resolve variant IDs to their parent product SKUs for stock movements.
-  const ledgerSkus = new Map<string, string>()
+    // Resolve variant IDs to their parent product SKUs for stock movements.
+    const ledgerSkus = new Map<string, string>()
 
-  for (const item of returnItems) {
-    const variantId = String(item.variantId ?? '').trim()
-    if (!variantId || ledgerSkus.has(variantId)) continue
+    for (const item of returnItems) {
+      const variantId = String(item.variantId ?? '').trim()
+      if (!variantId || ledgerSkus.has(variantId)) continue
 
-    const [variant] = await tx
-      .select({ productId: schema.productVariants.productId })
-      .from(schema.productVariants)
-      .where(eq(schema.productVariants.id, variantId))
-      .limit(1)
+      const [variant] = await tx
+        .select({ productId: schema.productVariants.productId })
+        .from(schema.productVariants)
+        .where(eq(schema.productVariants.id, variantId))
+        .limit(1)
 
-    if (!variant) continue
+      if (!variant) continue
 
-    const [parent] = await tx
-      .select({ sku: schema.products.sku })
-      .from(schema.products)
-      .where(eq(schema.products.id, variant.productId))
-      .limit(1)
+      const [parent] = await tx
+        .select({ sku: schema.products.sku })
+        .from(schema.products)
+        .where(eq(schema.products.id, variant.productId))
+        .limit(1)
 
-    if (parent?.sku) {
-      ledgerSkus.set(variantId, String(parent.sku))
+      if (parent?.sku) {
+        ledgerSkus.set(variantId, String(parent.sku))
+      }
     }
-  }
 
     // Execute the planned stock movements for each returned item.
-  for (const it of returnItems) {
-    for (const leg of plansBySku.get(returnIdentityKey(it.sku, it.variantId)) ?? []) {
-      await applyStockMovement({
-        sku: it.variantId ? (ledgerSkus.get(it.variantId) ?? it.sku) : it.sku,
-        ...(it.variantId ? { variantId: it.variantId } : {}),
-        qty: leg.qty,
-        type: 'sale_return_in',
-        refType: 'invoice',
-        refId: invoice.id as string,
-        ...(leg.locationId ? { locationId: leg.locationId } : {}),
-        tx,
-      })
+    for (const it of returnItems) {
+      for (const leg of plansBySku.get(returnIdentityKey(it.sku, it.variantId)) ?? []) {
+        await applyStockMovement({
+          sku: it.variantId ? (ledgerSkus.get(it.variantId) ?? it.sku) : it.sku,
+          ...(it.variantId ? { variantId: it.variantId } : {}),
+          qty: leg.qty,
+          type: 'sale_return_in',
+          refType: 'invoice',
+          refId: invoice.id as string,
+          ...(leg.locationId ? { locationId: leg.locationId } : {}),
+          tx,
+        })
+      }
     }
   }
-}
+
   // The executed plan travels with the credit note so the NEXT return on this
-  // invoice can account for it. With restock:false nothing moved, so no plan
-  // is recorded (and none is counted as prior stock later).
-  const storedReturnItems = restock
+  // invoice can account for it. With restock:false nothing moved, so an empty
+  // plan is recorded (and none is counted as prior stock later). The stored
+  // value is ALWAYS the canonical return-line array — never the `restock`
+  // boolean: `aggregateReturnedBySku` and `priorRestockLegs` both read it to
+  // cap the next partial return and to continue the restock where this one
+  // left off.
+  const storedReturnItems = returnItems.map((it) => ({
+    ...it,
+    restockPlan: restock ? plansBySku.get(returnIdentityKey(it.sku, it.variantId)) ?? [] : [],
+  }))
   const now = new Date()
   const ym = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`
   let number = `CR${ym}-${Math.floor(100000 + Math.random() * 900000)}`
@@ -769,11 +781,11 @@ const amount = credit.amount
   }).returning()
 
   // Accounting trail: negative payment against the invoice (the credit note).
-  // The credit-note amount excludes TDS (the customer withheld it), but the
-  // return reverses that liability too. Adding it back here makes a full
-  // return satisfy the invoice's ENTIRE gross balance in Dues/Receivables;
-  // the stored credit note itself stays at `grandTotal - tds`.
-  const creditTrailAmount = -round2(amount + credit.tds)
+  // The credit note carries the WHOLE receivable (`grandTotal + tds`), so the
+  // trail mirrors it exactly: a full return satisfies the invoice's ENTIRE
+  // gross balance for consumers that still read the legacy `gateway = 'return'`
+  // trail, while outstanding.ts nets the stored credit note itself.
+  const creditTrailAmount = -round2(amount)
   await tx.insert(schema.payments).values({
     id: randomUUID(),
     ref: number,

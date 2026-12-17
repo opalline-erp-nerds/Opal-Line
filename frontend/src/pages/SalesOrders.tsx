@@ -1258,9 +1258,11 @@ export default function SalesOrdersPage() {
    * itself as 200 × (rate + making) the moment qty or weight is touched.
    */
   const lineUnitPrice = (li: OrderLineItem): number | undefined => {
-    // The add-on is GST-inclusive and rides ON TOP of the recomputed base, so
-    // a live-rate or qty edit must add — never replace — it.
+    // The add-on is EX-GST and rides ON TOP of the recomputed GST-inclusive
+    // base, so a live-rate or qty edit must add `addOn × 1.03` — never replace
+    // the base or add the raw add-on twice.
     const addOn = li.priceAdjustment ?? 0
+    const gstInclusiveAddOn = Math.round((addOn * 1.03) * 100) / 100
     const base = li.pieceRate && li.pieceRate > 0
       ? li.pieceRate
       : perUnitLinePrice({
@@ -1272,7 +1274,7 @@ export default function SalesOrdersPage() {
           makingCharge: li.makingCharge,
           fallback: null,
         })
-    return base == null ? undefined : Math.round((base + addOn) * 100) / 100
+    return base == null ? undefined : Math.round((base + gstInclusiveAddOn) * 100) / 100
   }
 
   const updateLineItem = (key: string, patch: Partial<OrderLineItem>) => {
@@ -1945,8 +1947,8 @@ export default function SalesOrdersPage() {
                       // weight fields only record the physical item.
                       const isPieceRate = Boolean(li.pieceRate && li.pieceRate > 0)
                       const addOnPerPiece = li.priceAdjustment ?? 0
-                      // An add-on-only line (zero making charge) still has a
-                      // GST-inclusive variant price worth breaking out.
+                      // An add-on-only line (zero making charge) still has an
+                      // ex-GST variant add-on worth breaking out.
                       const showBreakdown =
                         !isPieceRate && Boolean(silverRate && effWeightPerPiece > 0 && (makingCharge > 0 || addOnPerPiece > 0))
                       const breakdown = orderLinePriceBreakdown({
@@ -2050,7 +2052,7 @@ export default function SalesOrdersPage() {
                                   <div>Silver: {silverRate!.toFixed(2)} × {effWeightPerPiece} × {li.qty} = ₹{breakdown.silver.toFixed(2)}</div>
                                   <div>Making: {makingCharge.toFixed(2)} × {effWeightPerPiece} × {li.qty} = ₹{breakdown.making.toFixed(2)}</div>
                                   {breakdown.addOn > 0 ? (
-                                    <div>Add-on (incl. GST): ₹{breakdown.addOn.toFixed(2)} ÷ {1 + 3 / 100} = ₹{breakdown.taxableAddOn.toFixed(2)} taxable</div>
+                                    <div>Add-on (ex-GST): ₹{breakdown.addOn.toFixed(2)} taxable</div>
                                   ) : null}
                                   <div>Subtotal: ₹{breakdown.taxable.toFixed(2)}</div>
                                   <div>GST (3%): ₹{breakdown.gst.toFixed(2)}</div>

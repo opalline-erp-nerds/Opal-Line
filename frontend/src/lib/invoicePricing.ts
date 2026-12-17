@@ -11,18 +11,18 @@ import { round2 } from '@/lib/utils'
  * instead of drifting the way the old flat-making-charge maths did.
  *
  * Keep the two in sync:
- *   line amount = (fixed + addOn) × qty ÷ 1.03             (Piece Rate lines)
- *              = weight × (rate + making) + addOn × qty ÷ 1.03  (weight-based)
+ *   line amount = fixed × qty ÷ 1.03 + addOn × qty    (Piece Rate lines)
+ *              = weight × (rate + making) + addOn × qty  (weight-based)
  *   GST is charged on the subtotal (3%); discount comes off the grand total.
  *
- * Variant "Add to price (₹)" is GST-INCLUSIVE: it is backed out of the taxable
- * value here and put back exactly once by the totals. The per-unit price in a
- * picker already contains it, so this helper must never be fed that effective
+ * Variant "Add to price (₹)" is EX-GST: it is added directly to the taxable
+ * subtotal and GST is charged on top of it. The per-unit price in a picker
+ * already contains it plus GST, so this helper must never be fed that effective
  * price as if it were the base.
  */
 
-/** Standard GST rate for silver jewellery. */
-const GST_RATE_DIVISOR = 1.03
+/** The fixed ₹/pc of a Piece Rate product is stored 3%-inclusive. */
+const PIECE_RATE_DIVISOR = 1.03
 
 /** One editable line, with numeric fields already parsed. */
 export interface InvoiceLineInput {
@@ -34,7 +34,7 @@ export interface InvoiceLineInput {
   makingChargePerGram: number
   /**
    * Fixed GST-inclusive ₹/pc for a Piece Rate line; 0/absent = weight-based.
-   * When set the line bills `(fixed + addOn) × qty ÷ 1.03` and the
+   * When set the line bills `fixed × qty ÷ 1.03 + addOn × qty` and the
    * weight/rate/making inputs are ignored — the same rule
    * `applyPieceRateItems` applies server-side, so a ₹2,000/pc toy is never
    * re-priced by silver weight here.
@@ -42,7 +42,7 @@ export interface InvoiceLineInput {
   pieceRate?: number
   /** Whole pieces; only read when `pieceRate` applies, and by the add-on. */
   qty?: number
-  /** GST-inclusive variant "Add to price (₹)" snapshotted on the line. */
+  /** EX-GST variant "Add to price (₹)" snapshotted on the line. */
   priceAdjustment?: number
 }
 
@@ -50,14 +50,14 @@ export interface InvoiceLineInput {
 export function lineAddOnValue(line: InvoiceLineInput): number {
   const addOn = round2(line.priceAdjustment ?? 0)
   const qty = Math.max(1, Math.floor(line.qty ?? 1))
-  return round2((addOn * qty) / GST_RATE_DIVISOR)
+  return round2(addOn * qty)
 }
 
 /** Line amount exactly as the backend computes it, rounded to the paisa. */
 export function lineAmount(line: InvoiceLineInput): number {
   const qty = Math.max(1, Math.floor(line.qty ?? 1))
   if (line.pieceRate != null && line.pieceRate > 0) {
-    return round2(((line.pieceRate + round2(line.priceAdjustment ?? 0)) * qty) / GST_RATE_DIVISOR)
+    return round2((line.pieceRate * qty) / PIECE_RATE_DIVISOR + lineAddOnValue(line))
   }
   const weight = line.weight
   if (weight <= 0) return 0

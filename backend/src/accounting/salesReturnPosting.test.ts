@@ -216,3 +216,103 @@ test(
     }
   },
 )
+
+test(
+  'returnTotals() feeds the return journal and outstanding.ts: a full TCS return zeroes every reader',
+  { skip: testUrl ? false : 'DASHBOARD_TEST_DATABASE_URL is not set' },
+  async () => {
+    process.env.DATABASE_URL = testUrl as string
+
+    const { db, schema } = await import('../db/client')
+    const { ensureDefaultAccounts, removeJournalEntry } = await import('./journal')
+    const { postSalesReturnJournal } = await import('./postings')
+    const { applyInvoiceReturn, returnTotals } = await import('../invoiceReturn')
+    const outstanding = await import('../outstanding')
+    const { eq, and, sql } = await import('drizzle-orm')
+    assert.ok(db, 'test database client did not initialize')
+
+    const marker = `rettotals-${Date.now()}`
+    const invoiceId = `${marker}-inv`
+    const invoiceNumber = `${marker}-INV`
+    let returnId = ''
+
+    try {
+      await ensureDefaultAccounts(db!)
+      // TCS invoice: the sale posts Dr Receivable grandTotal + tcs (1180 + 118
+      // = 1298), which is exactly what outstanding.ts counts as invoice total.
+      await db!.insert(schema.salesInvoices).values({
+        id: invoiceId, number: invoiceNumber, customer: 'TCS Totals Customer',
+        paymentStatus: 'pending', status: 'issued', date: new Date().toISOString(),
+        subtotal: 1000, gst: 18, gstAmount: 180, tdsAmount: 118, tdsType: 'TCS', grandTotal: 1180,
+      } as any)
+      await db!.insert(schema.salesInvoiceItems).values({
+        id: `${marker}-item`, invoiceId, product: 'Totals Product', sku: `${marker}-SKU`, qty: 1, amount: 1000,
+      } as any)
+
+      // The credit-note amount comes from returnTotals() — never a literal.
+      const credit = returnTotals(1000, {
+        subtotal: 1000, gst: 18, gstAmount: 180, discount: 0, tdsAmount: 118, grandTotal: 1180,
+      })
+      assert.equal(credit.amount, 1298, 'full return = grandTotal + TCS = the whole receivable')
+
+      const result = await db!.transaction(async (tx) => {
+        await tx.select({ id: schema.salesInvoices.id }).from(schema.salesInvoices).where(eq(schema.salesInvoices.id, invoiceId)).limit(1).for('update')
+        return applyInvoiceReturn(tx, invoiceId, { items: null, restock: false })
+      })
+      assert.ok(result.ok, result.ok ? '' : result.error)
+      if (!result.ok) return
+      returnId = result.result.returnId
+      // The stored credit note IS the returnTotals() output, and the legacy
+      // payment trail mirrors it one-for-one.
+      assert.equal(result.result.amount, credit.amount, 'the credit note is returnTotals() output, not a literal')
+      const [stored] = await db!.select().from(schema.salesReturns).where(eq(schema.salesReturns.id, returnId))
+      assert.equal(Number(stored?.amount), credit.amount)
+      const [trail] = await db!.select().from(schema.payments).where(eq(schema.payments.invoice, invoiceNumber))
+      assert.equal(Number(trail?.amount), -credit.amount, 'the gateway=return trail mirrors the credit note')
+
+      // Journal: the return mirrors the sale — Cr Receivable 1298, Dr GST 180,
+      // Dr TCS 118, Dr Revenue 1000 (every account back at its pre-sale value).
+      await postSalesReturnJournal(returnId)
+      const [entry] = await db!
+        .select({ id: schema.journalEntries.id })
+        .from(schema.journalEntries)
+        .where(and(eq(schema.journalEntries.referenceType, 'sales-return'), eq(schema.journalEntries.referenceId, returnId)))
+      assert.ok(entry, 'the credit note posts a journal')
+      const lines = await db!
+        .select({ code: schema.accounts.code, debit: schema.journalEntryLines.debit, credit: schema.journalEntryLines.credit })
+        .from(schema.journalEntryLines)
+        .innerJoin(schema.accounts, eq(schema.accounts.id, schema.journalEntryLines.accountId))
+        .where(eq(schema.journalEntryLines.journalEntryId, entry.id))
+        .orderBy(schema.accounts.code)
+      assert.deepEqual(lines, [
+        { code: '1003', debit: 0, credit: credit.amount },
+        { code: '2002', debit: 180, credit: 0 },
+        { code: '2004', debit: 118, credit: 0 },
+        { code: '4001', debit: 1000, credit: 0 },
+      ])
+
+      // outstanding.ts: every reader agrees the invoice now owes nothing —
+      // the legacy `gateway = 'return'` reader, the credit-note reader and the
+      // SQL receivable expression the Dues/dashboard pages use.
+      const [invoiceRow] = await db!.select().from(schema.salesInvoices).where(eq(schema.salesInvoices.id, invoiceId))
+      assert.ok(invoiceRow)
+      assert.equal(outstanding.invoiceTotal(invoiceRow!), 1298, 'invoiceTotal = grandTotal + tcs')
+      const paidMap = await outstanding.collectedByInvoice()
+      assert.equal(outstanding.invoiceOutstanding(invoiceRow!, paidMap), 0, 'legacy trail reader sees ₹0')
+      const credits = await outstanding.creditedByInvoice()
+      assert.equal(outstanding.invoiceOutstanding(invoiceRow!, new Map(), credits), 0, 'credit-note reader sees ₹0')
+      const dueRows = await db!.execute(sql`select ${outstanding.UNPAID_INVOICE} as due
+        from ${schema.salesInvoices} where ${schema.salesInvoices.id} = ${invoiceId}`)
+      assert.equal(Number((dueRows[0] as { due: string | number }).due), 0, 'SQL receivable agrees')
+    } finally {
+      if (returnId) {
+        await removeJournalEntry('sales-return', returnId).catch(() => undefined)
+        await removeJournalEntry('sales-return-cogs', returnId).catch(() => undefined)
+      }
+      await db!.delete(schema.payments).where(eq(schema.payments.invoice, invoiceNumber))
+      await db!.delete(schema.salesReturns).where(eq(schema.salesReturns.invoiceId, invoiceId))
+      await db!.delete(schema.salesInvoiceItems).where(eq(schema.salesInvoiceItems.invoiceId, invoiceId))
+      await db!.delete(schema.salesInvoices).where(eq(schema.salesInvoices.id, invoiceId))
+    }
+  },
+)

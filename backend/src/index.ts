@@ -26,7 +26,9 @@ import { dashboardRouter } from './routes/dashboard'
 import { rbacRouter } from './routes/rbac'
 import { backupRouter } from './routes/backup'
 import { printTemplatesRouter } from './routes/printTemplates'
-import { computeUserPermissions, enforceRbac, requirePermission } from './rbac'
+import { callerCan, computeUserPermissions, enforceRbac, requirePermission } from './rbac'
+import { shopifyEnrichGuard } from './routes/shopifyAccess'
+import { buildShopifyStatus } from './shopifyStatus'
 import { csrfCookieOptions, requireAuth, shutdownSessions } from './sessions'
 import { systemRouter } from './routes/systemStatus'
 import { reportsRouter } from './routes/reports'
@@ -637,22 +639,50 @@ app.post('/api/v1/shopify/flow-webhook', verifyShopifyWebhook, async (req, res) 
 
 app.use('/api/v1/shopify', requireAuth, enforceRbac)
 
-app.get('/api/v1/shopify/status', requireAuth, (_req, res) => {
-  const totals = {
-    orders: store.orders.length,
-    products: store.products.length,
-    customers: store.customers.length,
-    inventory: store.inventory.length,
-    price: store.price.length,
-  }
-  res.json({
+app.get('/api/v1/shopify/status', requireAuth, async (req, res) => {
+  const shell = {
     configured: isConfigured(),
     store: config.shop || null,
     syncing: store.syncing,
-    totals,
-    lastSync: store.lastSync,
     lastError: store.lastError ?? null,
-    logs: [],
+  }
+  // The home dashboard's "Shopify: Connected" pill and Sales → "View on
+  // Shopify" only need the store domain, so the shell stays visible to every
+  // signed-in user. Counts, last-sync stamps and the sync LOG are Shopify
+  // module data: they need `shopify:view` and are withheld without it.
+  const canView = await callerCan(req, 'shopify', 'view')
+  if (!canView) {
+    return res.json({
+      ...shell,
+      restricted: true,
+      totals: { orders: 0, products: 0, variants: 0, customers: 0, inventory: 0, price: 0 },
+      lastSync: {},
+      logs: [],
+      queue: { pending: 0, failed: 0 },
+      lastSyncAt: null,
+    })
+  }
+
+  // DB-backed: counts and logs survive a backend restart (the old answer was
+  // the in-memory store, which reset to 0 / "No syncs yet" on every boot).
+  const snapshot = await buildShopifyStatus()
+  const totals = snapshot
+    ? { ...snapshot.totals, price: store.price.length }
+    : {
+        orders: store.orders.length,
+        products: store.products.length,
+        variants: 0,
+        customers: store.customers.length,
+        inventory: store.inventory.length,
+        price: store.price.length,
+      }
+  res.json({
+    ...shell,
+    totals,
+    lastSync: { ...store.lastSync, ...snapshot?.lastSync },
+    logs: snapshot ? snapshot.logs : store.logs,
+    queue: snapshot?.queue ?? { pending: 0, failed: 0 },
+    lastSyncAt: snapshot?.lastSyncAt ?? null,
   })
 })
 
@@ -1019,11 +1049,12 @@ app.post('/api/v1/shopify/products/:id/pull', requirePermission('shopify', 'edit
 
     const price = Number(shop.price)
     await dbh.update(dbMod.schema.products).set({
-      // Shopify's `price` is the FINAL first-variant price — ERP base + the
-      // variant's "Add to price" delta. It must never overwrite the ERP BASE:
-      // doing so compounded the add-on on every pull (618+200 → base 818 →
-      // display 1018 → …). Piece-rate products were already protected; this
-      // protects every variant product the same way. The base is ERP-owned.
+      // Shopify's `price` is the FINAL first-variant price — ERP GST-inclusive
+      // base + the variant's ex-GST "Add to price" delta with 3% GST on top.
+      // It must never overwrite the ERP BASE: doing so compounded the add-on on
+      // every pull (618 + 200 × 1.03 → base 824 → display 1030 → …).
+      // Piece-rate products were already protected; this protects every
+      // variant product the same way. The base is ERP-owned.
       // Stock is deliberately NOT written here: only the difference to what
       // the ledger already holds is posted below, so per-location and
       // per-variant balances stay intact instead of being overwritten by one
@@ -2010,7 +2041,7 @@ app.post('/api/v1/shopify/recover-pii', requirePermission('shopify', 'create'), 
   }
 })
 
-app.post('/api/v1/shopify/enrich', requirePermission('shopify', 'view'), async (req, res) => {
+app.post('/api/v1/shopify/enrich', shopifyEnrichGuard, async (req, res) => {
   try {
     const { enrichAllIncompleteOrders } = await import('./shopifyDataEnhance')
     const result = await enrichAllIncompleteOrders()

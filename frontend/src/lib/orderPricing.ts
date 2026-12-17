@@ -47,7 +47,7 @@ export interface OrderLineBreakdownInput {
   /** Billable grams for the whole line (weight per piece × qty). */
   grams: number
   makingCharge: number | null | undefined
-  /** GST-inclusive variant add-on PER PIECE. */
+  /** EX-GST variant add-on PER PIECE. */
   priceAdjustment?: number | null
   qty: number
   /** Orders are priced at 3%; pass the store rate when available. */
@@ -59,9 +59,9 @@ export interface OrderLineBreakdownInput {
 export interface OrderLineBreakdown {
   silver: number
   making: number
-  /** GST-inclusive add-on for the whole line, for display. */
+  /** Ex-GST add-on for the whole line, for display. */
   addOn: number
-  /** Taxable (ex-GST) share of that add-on. */
+  /** The add-on's taxable (ex-GST) value — the same number. */
   taxableAddOn: number
   /** Taxable value = silver + making + taxable add-on. */
   taxable: number
@@ -73,11 +73,11 @@ export interface OrderLineBreakdown {
 /**
  * Silver / making / variant-add-on breakdown for one Sales Order line.
  *
- * The add-on is GST-inclusive and is added ON TOP of the GST-inclusive base,
- * so its taxable share is `addOn × qty ÷ (1 + rate/100)`. When the dialog's
- * stored per-unit price is passed in, the line total is that price × qty — the
- * GST row absorbs the paisa-level rounding so the breakdown always agrees with
- * the Total Amount shown next to it.
+ * The add-on is EX-GST and is added directly to the taxable subtotal, so its
+ * taxable value is `addOn × qty` and GST is charged on top of the sum. When
+ * the dialog's stored per-unit price is passed in, the line total is that
+ * price × qty — the GST row absorbs the paisa-level rounding so the breakdown
+ * always agrees with the Total Amount shown next to it.
  */
 export function orderLinePriceBreakdown(input: OrderLineBreakdownInput): OrderLineBreakdown {
   const rate = Number.isFinite(input.gstRate) ? Number(input.gstRate) : 3
@@ -85,7 +85,7 @@ export function orderLinePriceBreakdown(input: OrderLineBreakdownInput): OrderLi
   const silver = round2(finite(input.silverRate) * finite(input.grams))
   const making = round2(finite(input.makingCharge) * finite(input.grams))
   const addOnPerPiece = round2(finite(input.priceAdjustment))
-  const taxableAddOn = addOnPerPiece > 0 ? round2((addOnPerPiece * qty) / (1 + rate / 100)) : 0
+  const taxableAddOn = addOnPerPiece > 0 ? round2(addOnPerPiece * qty) : 0
   const taxable = round2(silver + making + taxableAddOn)
   const hasUnitPrice = input.unitPrice != null && Number.isFinite(Number(input.unitPrice))
   const gst = hasUnitPrice
