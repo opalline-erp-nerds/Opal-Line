@@ -125,6 +125,21 @@ function moneyCurrency(value: unknown): string | null {
   return /^[A-Z]{3}$/.test(text) ? text : null
 }
 
+/**
+ * The SHOP-currency side of a MoneyBag (`{ amount, currencyCode }`), or null
+ * when the payload does not carry one. Prefer this whenever its currency is
+ * the order's shop currency: it is the figure the order value, the invoices
+ * and the GL are denominated in, so no conversion is ever needed downstream.
+ */
+function shopMoneySide(value: unknown): { amount: number; currency: string | null } | null {
+  const bag = (value as { shopMoney?: { amount?: unknown; currencyCode?: unknown } } | null)?.shopMoney
+  if (!bag) return null
+  const amount = Number(bag.amount)
+  if (!Number.isFinite(amount)) return null
+  const text = String(bag.currencyCode ?? '').trim().toUpperCase()
+  return { amount: Math.round(amount * 100) / 100, currency: /^[A-Z]{3}$/.test(text) ? text : null }
+}
+
 export interface RefundableLine {
   /** Shopify LineItem gid. */
   lineItemId: string
@@ -915,7 +930,10 @@ export async function pullRefundsForOrder(orderName: string): Promise<
             id
             createdAt
             note
-            totalRefundedSet { presentmentMoney { amount currencyCode } }
+            # Both sides of the MoneyBag: shopMoney is the shop currency the
+            # order value and the GL use, presentmentMoney is what the
+            # customer paid in. The pull prefers shopMoney when it matches.
+            totalRefundedSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
             refundLineItems(first: 50) {
               nodes {
                 quantity
@@ -925,7 +943,7 @@ export async function pullRefundsForOrder(orderName: string): Promise<
               }
             }
             transactions(first: 10) {
-              nodes { id kind status gateway amountSet { presentmentMoney { amount currencyCode } } }
+              nodes { id kind status gateway amountSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } } }
             }
           }
         }
@@ -964,9 +982,26 @@ export async function pullRefundsForOrder(orderName: string): Promise<
     const nodes = refund.transactions?.nodes ?? []
     const refundTx = nodes.filter((t) => String(t.kind ?? '').toUpperCase() === 'REFUND')
     const settled = refundTx.some((t) => String(t.status ?? '').toUpperCase() === 'SUCCESS')
-    const amount = money(refund.totalRefundedSet) || refundTx.reduce((sum, t) => sum + money(t.amountSet), 0)
+    // Prefer the SHOP-currency side of the money bags (the order's own
+    // `currencyCode`): the refund is then stored in the same currency as
+    // `sales_orders.value`, so reconciliation and the journals never have to
+    // convert a foreign presentment figure. Fall back to the presentment side
+    // when Shopify does not expose it.
+    const shopCurrency = String(order.currencyCode ?? '').trim().toUpperCase() || null
+    const shopTotal = shopMoneySide(refund.totalRefundedSet)
+    const shopTx = refundTx.map((t) => shopMoneySide(t.amountSet))
+    const shopTxSum =
+      shopCurrency && shopTx.length > 0 && shopTx.every((side) => side?.currency === shopCurrency)
+        ? Math.round(shopTx.reduce((sum, side) => sum + (side?.amount ?? 0), 0) * 100) / 100
+        : null
+    const useShopMoney = Boolean(shopCurrency) && ((shopTxSum != null && shopTxSum > 0) || (shopTotal?.currency === shopCurrency && shopTotal.amount > 0))
+    const amount = useShopMoney
+      ? (shopTxSum != null && shopTxSum > 0 ? shopTxSum : (shopTotal?.amount ?? 0))
+      : money(refund.totalRefundedSet) || refundTx.reduce((sum, t) => sum + money(t.amountSet), 0)
     // The currency on the transaction is what the gateway actually refunded.
-    const currency = refundTx.map((t) => moneyCurrency(t.amountSet)).find(Boolean) ?? moneyCurrency(refund.totalRefundedSet)
+    const currency = useShopMoney
+      ? shopCurrency
+      : refundTx.map((t) => moneyCurrency(t.amountSet)).find(Boolean) ?? moneyCurrency(refund.totalRefundedSet)
     const saved = await recordRefund({
       shopifyRefundId: refund.id,
       shopifyOrder: order.name ?? ref,

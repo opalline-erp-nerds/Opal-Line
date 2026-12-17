@@ -216,3 +216,169 @@ describe('permissionActionFor', () => {
     assert.equal(permissionActionFor('DELETE', 'supplier-dues'), 'delete')
   })
 })
+
+// ─── Shopify Data Import / Enrich route guards (DB-gated) ───────────────────
+//
+// The Data Import page lives under the `shopify` module but its routes used to
+// demand `system:edit`, so a Shopify-only role could open the page and get 403
+// on every button. The guards below are the exact middleware objects the
+// routes use (routes/shopifyAccess.ts), exercised against a scratch database
+// with real users — never the installed shop's data.
+const guardTestUrl = process.env.DASHBOARD_TEST_DATABASE_URL?.trim() ?? ''
+const guardShouldProvision = Boolean(guardTestUrl) && process.env.DASHBOARD_TEST_CREATE === '1'
+
+interface GuardOutcome {
+  nextCalled: boolean
+  status: number
+  body: unknown
+}
+
+async function runGuard(
+  guard: (req: any, res: any, next: () => void) => unknown,
+  userId: string,
+): Promise<GuardOutcome> {
+  let nextCalled = false
+  const res: { statusCode: number; body: unknown; status: (code: number) => unknown; json: (payload: unknown) => unknown } = {
+    statusCode: 200,
+    body: undefined,
+    // Express' res.status()/res.json() chain — the guards call
+    // `res.status(403).json({...})`, so status must return the response.
+    status(code: number) {
+      this.statusCode = code
+      return this
+    },
+    json(payload: unknown) {
+      this.body = payload
+      return this
+    },
+  }
+  await guard({ userId }, res, () => {
+    nextCalled = true
+  })
+  return { nextCalled, status: res.statusCode, body: res.body }
+}
+
+describe('Shopify Data Import & Enrich guards', () => {
+  test(
+    'a Shopify-only role reaches Data Import & Enrich; a view-only role gets 403',
+    { skip: guardTestUrl ? false : 'DASHBOARD_TEST_DATABASE_URL is not set' },
+    async () => {
+      // This file imports rbac.ts (and therefore db/client) statically, so the
+      // client already exists: it must be pointed at the SCRATCH database —
+      // never the installed one — before any guard runs a query.
+      const { getDbUrl } = await import('./db/client')
+      const url = getDbUrl() ?? ''
+      if (url !== guardTestUrl) {
+        const masked = url.replace(/\/\/([^:]+):[^@]*@/, '//$1:***@')
+        throw new Error(
+          `DATABASE_URL must equal DASHBOARD_TEST_DATABASE_URL (the throwaway scratch database). Got "${masked || '(unset)'}". ` +
+            'Run the suite with DATABASE_URL="$DASHBOARD_TEST_DATABASE_URL" so no guard ever queries the real shop database.',
+        )
+      }
+
+      if (guardShouldProvision) {
+        const pool = (await import('postgres')).default
+        const admin = pool(guardTestUrl.replace(/\/[^/?]+(\?|$)/, '/postgres$1'), { max: 1 })
+        try {
+          const dbName = guardTestUrl.match(/\/([^/?]+)(?:[?#]|$)/)?.[1] as string
+          const [present] = await admin.unsafe('select 1 from pg_database where datname = $1', [dbName])
+          if (!present) await admin.unsafe(`create database "${dbName.replace(/"/g, '""')}"`)
+        } finally {
+          await admin.end({ timeout: 5 })
+        }
+        const { bootstrapDatabase } = await import('./db/bootstrap')
+        await bootstrapDatabase()
+      }
+
+      const { db, schema } = await import('./db/client')
+      assert.ok(db, 'scratch database must be connected')
+      const { inArray } = await import('drizzle-orm')
+      const { shopifyDataImportGuard, shopifyEnrichGuard } = await import('./routes/shopifyAccess')
+      const { backupRouter } = await import('./routes/backup')
+
+      const marker = `rbac-${Date.now()}`
+      const editorId = `${marker}-editor`
+      const viewerId = `${marker}-viewer`
+      const systemId = `${marker}-system`
+
+      try {
+        await db.insert(schema.users).values([
+          { id: editorId, name: 'Shopify Editor', email: `${marker}-editor@test.local`, username: `${marker}-editor`, passwordHash: 'x', role: 'Shopify Manager', status: 'active', permissions: { shopify: { view: true, create: true, edit: true, delete: true } } },
+          { id: viewerId, name: 'Shopify Viewer', email: `${marker}-viewer@test.local`, username: `${marker}-viewer`, passwordHash: 'x', role: 'Shopify Viewer', status: 'active', permissions: { shopify: { view: true, create: false, edit: false, delete: false } } },
+          { id: systemId, name: 'System Editor', email: `${marker}-system@test.local`, username: `${marker}-system`, passwordHash: 'x', role: 'Admin', status: 'active', permissions: { system: { view: true, create: true, edit: true, delete: true } } },
+        ])
+
+        // Data Import: a Shopify create/edit grant passes …
+        const editorImport = await runGuard(shopifyDataImportGuard, editorId)
+        assert.equal(editorImport.nextCalled, true, `a Shopify editor must pass Data Import: ${JSON.stringify(editorImport.body)}`)
+        // … a view-only role is refused …
+        const viewerImport = await runGuard(shopifyDataImportGuard, viewerId)
+        assert.equal(viewerImport.nextCalled, false, 'a view-only role must not reach Data Import')
+        assert.equal(viewerImport.status, 403)
+        assert.deepEqual(viewerImport.body, { error: 'Access denied' })
+        // … and the historical system:edit admin still passes unchanged.
+        const systemImport = await runGuard(shopifyDataImportGuard, systemId)
+        assert.equal(systemImport.nextCalled, true, 'an existing system:edit admin must keep working')
+
+        // Enrich mutates order rows: shopify:edit, not shopify:view.
+        const editorEnrich = await runGuard(shopifyEnrichGuard, editorId)
+        assert.equal(editorEnrich.nextCalled, true, 'a Shopify editor must reach Enrich')
+        const viewerEnrich = await runGuard(shopifyEnrichGuard, viewerId)
+        assert.equal(viewerEnrich.nextCalled, false, 'a view-only role must not reach Enrich')
+        assert.equal(viewerEnrich.status, 403)
+
+        // Route-level proof: mount the REAL router and hit Data Import.
+        // node:http with `agent: false` (no keep-alive pool): destroying
+        // pooled sockets on Windows trips a libuv close assertion.
+        const http = await import('node:http')
+        const express = (await import('express')).default
+        let currentUserId = editorId
+        const app = express()
+        app.use(express.json())
+        app.use((req, _res, next) => {
+          ;(req as { userId?: string }).userId = currentUserId
+          next()
+        })
+        app.use('/api/v1/backup', backupRouter)
+        const server = app.listen(0, '127.0.0.1')
+        await new Promise<void>((resolve, reject) => {
+          server.once('listening', () => resolve())
+          server.once('error', reject)
+        })
+        const port = Number((server.address() as { port: number }).port)
+        try {
+          const post = (userId: string): Promise<number> => {
+            currentUserId = userId
+            const payload = JSON.stringify({})
+            return new Promise((resolve, reject) => {
+              const request = http.request(
+                {
+                  host: '127.0.0.1',
+                  port,
+                  path: '/api/v1/backup/shopify/parse-csv',
+                  method: 'POST',
+                  agent: false,
+                  headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+                },
+                (response) => {
+                  response.resume()
+                  response.on('end', () => resolve(response.statusCode ?? 0))
+                },
+              )
+              request.on('error', reject)
+              request.end(payload)
+            })
+          }
+          // Empty body → the handler's 400, i.e. authorization already passed.
+          assert.equal(await post(editorId), 400, 'a Shopify editor passes the guard and reaches validation')
+          assert.equal(await post(viewerId), 403, 'a view-only role is refused before the handler')
+          assert.equal(await post(systemId), 400, 'a system:edit admin still passes')
+        } finally {
+          await new Promise<void>((resolve) => server.close(() => resolve()))
+        }
+      } finally {
+        await db.delete(schema.users).where(inArray(schema.users.id, [editorId, viewerId, systemId]))
+      }
+    },
+  )
+})

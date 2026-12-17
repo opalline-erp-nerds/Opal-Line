@@ -27,6 +27,7 @@ import { recordProductPrice } from '../lib/productPriceHistory'
 import { normalizeProductSetup } from '../lib/productSetup'
 import { encrypt, decrypt,  encryptSecret } from '../lib/crypto'
 import { isConfigured as isShopifyConfigured, config as shopifyConfig, normalizeShopDomain } from '../config'
+import { DEFAULT_SHOPIFY_API_VERSION, isValidShopifyApiVersion } from '../shopifyApiVersion'
 import { upsertEnvVar } from '../lib/envfile'
 import { DispatchError, dispatchOrder, confirmShipmentDelivered } from '../dispatch'
 import { logger } from '../logger'
@@ -6864,7 +6865,7 @@ dbRouter.get('/settings/connections', requirePermission('system', 'view'), async
       res.json({
         shopifyStoreUrl: shopifyConfig.shop || '',
         shopifyAccessToken: maskSecret(shopifyConfig.accessToken || ''),
-        shopifyApiVersion: shopifyConfig.apiVersion || '2025-10',
+        shopifyApiVersion: shopifyConfig.apiVersion || DEFAULT_SHOPIFY_API_VERSION,
         webhookSecret: '',
         shopifyConfigured: isShopifyConfigured(),
         dbHost: '',
@@ -6898,7 +6899,7 @@ dbRouter.get('/settings/connections', requirePermission('system', 'view'), async
     res.json({
       shopifyStoreUrl: shopifyStoreUrl || '',
       shopifyAccessToken: maskSecret(shopifyAccessToken),
-      shopifyApiVersion: row.shopifyApiVersion ?? '2025-10',
+      shopifyApiVersion: row.shopifyApiVersion ?? DEFAULT_SHOPIFY_API_VERSION,
       webhookSecret: maskSecret(webhookSecret),
       shopifyConfigured: isShopifyConfigured() || Boolean(shopifyStoreUrl && shopifyAccessToken),
       dbHost: dbHost || '',
@@ -6921,6 +6922,12 @@ dbRouter.put('/settings/connections', requirePermission('system', 'edit'), async
   if (!requireDb(res)) return
   try {
     const { shopifyStoreUrl, shopifyAccessToken, shopifyApiVersion, webhookSecret, dbHost, dbPort, dbDatabase, dbUser, dbPassword } = req.body ?? {}
+    // A malformed version would be written to .env and then silently answered
+    // by whatever API version the shop still serves — reject it up front.
+    if (shopifyApiVersion !== undefined && shopifyApiVersion !== '' && !isValidShopifyApiVersion(shopifyApiVersion)) {
+      res.status(400).json({ error: 'Invalid Shopify API version — expected YYYY-01, YYYY-04, YYYY-07 or YYYY-10 (e.g. 2026-10)' })
+      return
+    }
     const body: Record<string, unknown> = { updatedAt: new Date().toISOString() }
 
     const isMasked = (value: unknown): boolean =>
@@ -7025,8 +7032,8 @@ dbRouter.put('/settings/connections', requirePermission('system', 'edit'), async
     if (typeof shopifyAccessToken === 'string' && shopifyAccessToken.length > 0 && !isMasked(shopifyAccessToken)) {
       upsertEnvVar('SHOPIFY_ACCESS_TOKEN', encryptSecret(shopifyAccessToken))
     }
-    if (typeof shopifyApiVersion === 'string' && shopifyApiVersion.length > 0) {
-      upsertEnvVar('SHOPIFY_API_VERSION', shopifyApiVersion)
+    if (typeof shopifyApiVersion === 'string' && shopifyApiVersion.trim()) {
+      upsertEnvVar('SHOPIFY_API_VERSION', shopifyApiVersion.trim())
     }
     if (typeof webhookSecret === 'string' && webhookSecret.length > 0 && !isMasked(webhookSecret)) {
       upsertEnvVar('SHOPIFY_WEBHOOK_SECRET', encryptSecret(webhookSecret))

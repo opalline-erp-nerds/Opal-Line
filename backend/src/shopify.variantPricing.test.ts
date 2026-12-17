@@ -689,6 +689,44 @@ test(
       const [variantAfterMirror] = await db.select().from(s.productVariants).where(eq(s.productVariants.id, variantD))
       assert.equal(Number(variantAfterMirror.priceAdjustment), 200, 'the add-on survives the mirror')
 
+      // ── 8. Multi-variant silver-rate push: variants 1..n, not just the first ──
+      // The batch price list models a listing's FIRST variant, so the silver-rate
+      // push used to move variants[0] only and left the rest of a multi-variant
+      // product on the old rate until some other push path ran.
+      const pE = randomUUID()
+      await db.insert(s.products).values({
+        id: pE,
+        name: 'Multi Variant Reprice Ring',
+        sku: 'VAR-BATCH-001',
+        category: 'Rings',
+        collection: 'Rings',
+        gst: 3,
+        netWeight: 10,
+        makingCharge: 0,
+        stock: 3,
+        shopifyStatus: 'not-listed',
+        status: 'active',
+        trackInventory: true,
+        chargeOnTax: true,
+        sellingPrice: 618,
+        options: [{ name: 'Size', values: ['S', 'M', 'L'] }],
+        createdAt: '2026-12-01',
+      })
+      await db.insert(s.productVariants).values([
+        { id: randomUUID(), productId: pE, title: 'S', optionValues: ['S'], sku: 'VAR-BATCH-001-S', sellingPrice: 818, priceAdjustment: 100, stock: 1, status: 'active' },
+        { id: randomUUID(), productId: pE, title: 'M', optionValues: ['M'], sku: 'VAR-BATCH-001-M', sellingPrice: 818, priceAdjustment: 200, stock: 1, status: 'active' },
+        { id: randomUUID(), productId: pE, title: 'L', optionValues: ['L'], sku: 'VAR-BATCH-001-L', sellingPrice: 818, priceAdjustment: 300, stock: 1, status: 'active' },
+      ])
+      const pushE = await shopify.pushProductsToShopify([pE])
+      assert.equal(pushE.ok, true, `multi-variant create push failed: ${pushE.errors.join('; ')}`)
+      const [listedE] = await db.select().from(s.products).where(eq(s.products.id, pE))
+      const listingE = Number(listedE.shopifyId)
+      assert.deepEqual(
+        mock.product(listingE).variants.map((v) => [v.sku, v.price]),
+        [['VAR-BATCH-001-S', '721.00'], ['VAR-BATCH-001-M', '824.00'], ['VAR-BATCH-001-L', '927.00']],
+        'create push: base 618 + each add-on × 1.03 (100/200/300 → 721/824/927)',
+      )
+
       // A real rate change recomputes the GST-inclusive base to ₹2,060
       // (10 g × ₹200 × 1.03) and rebuilds the variant's effective price above
       // it — +₹200 × 1.03, not +₹818.
@@ -699,6 +737,22 @@ test(
       const [variantAfterReprice] = await db.select().from(s.productVariants).where(eq(s.productVariants.id, variantD))
       assert.equal(Number(variantAfterReprice.priceAdjustment), 200, 'the durable delta is unchanged')
       assert.equal(Number(variantAfterReprice.sellingPrice), 2266, 'effective = new base + add-on × 1.03')
+
+      // The same rate change must reach EVERY variant of the multi-variant
+      // listing: 2,060 + 100/200/300 × 1.03 = 2,163 / 2,266 / 2,369.
+      assert.deepEqual(
+        mock.product(listingE).variants.map((v) => [v.sku, v.price]),
+        [['VAR-BATCH-001-S', '2163.00'], ['VAR-BATCH-001-M', '2266.00'], ['VAR-BATCH-001-L', '2369.00']],
+        'the silver-rate push reprices variants 1..n, not just the first variant',
+      )
+      const variantsAfterE = await db.select().from(s.productVariants).where(eq(s.productVariants.productId, pE))
+      assert.deepEqual(
+        variantsAfterE
+          .map((v) => [v.sku, Number(v.priceAdjustment), Number(v.sellingPrice)])
+          .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+        [['VAR-BATCH-001-L', 300, 2369], ['VAR-BATCH-001-M', 200, 2266], ['VAR-BATCH-001-S', 100, 2163]],
+        'the ex-GST add-ons never drift and each effective price is rebuilt on the new base',
+      )
 
       assert.deepEqual(mock.unmatched, [], 'every Admin API endpoint the pushes touch is modelled by the mock')
     } finally {

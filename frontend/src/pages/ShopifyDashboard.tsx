@@ -4,6 +4,7 @@ import {
   Boxes,
   CheckCircle2,
   CloudOff,
+  Layers,
   Link2,
   Package,
   RefreshCw,
@@ -26,6 +27,99 @@ const resourceLabel: Record<string, string> = {
   products: 'Products',
   customers: 'Customers',
   inventory: 'Inventory',
+  price: 'Price',
+}
+
+/**
+ * The data half of the page, fed whatever `GET /shopify/status` returned.
+ * Exported so tests can render it with a real (DB-backed) payload — server
+ * rendering never runs effects, so the page itself can only show its loading
+ * state.
+ */
+export function ShopifyStatusView({
+  status,
+  dbSyncInfo,
+}: {
+  status: ShopifyStatus
+  dbSyncInfo?: Record<string, string> | null
+}) {
+  const queue = status.queue
+  const queueActive = Boolean(queue && (queue.pending > 0 || queue.failed > 0))
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-4 rounded-lg border bg-card px-4 py-3 text-sm">
+        <Badge variant="success" dot>Connected</Badge>
+        <span className="flex items-center gap-1.5 text-muted-foreground">
+          <Link2 className="h-3.5 w-3.5" />
+          <span className="font-medium text-foreground">{status.store}.myshopify.com</span>
+        </span>
+        {status.syncing ? <Badge variant="warning" dot>Syncing...</Badge> : null}
+        {queueActive && queue ? (
+          <span
+            className={cn(
+              'rounded-full border px-2 py-0.5 text-[11px] font-medium',
+              queue.failed > 0
+                ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-400'
+                : 'border-warning-100 bg-warning-50 text-warning-700',
+            )}
+            title="Outbound Shopify push queue (durable, retried by the worker)"
+          >
+            {queue.pending > 0 ? `${formatNumber(queue.pending)} queued` : null}
+            {queue.pending > 0 && queue.failed > 0 ? ' · ' : null}
+            {queue.failed > 0 ? `${formatNumber(queue.failed)} failed` : null}
+          </span>
+        ) : null}
+        {status.lastError ? (
+          <span className="ml-auto flex items-center gap-1.5 text-xs text-red-600 dark:text-red-400">
+            <AlertCircle className="h-3.5 w-3.5" /> {status.lastError}
+          </span>
+        ) : null}
+      </div>
+
+      <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-3 lg:grid-cols-5">
+        <StatCard icon={ShoppingBag} title="Orders Synced" value={formatNumber(status.totals.orders)} accent="teal" support={lastSyncLabel(status.lastSync.orders)} />
+        <StatCard icon={Package} title="Products Synced" value={formatNumber(status.totals.products)} accent="blue" support={lastSyncLabel(status.lastSync.products)} />
+        <StatCard icon={Layers} title="Variants Synced" value={formatNumber(status.totals.variants ?? 0)} accent="champagne" support={lastSyncLabel(status.lastSync.products)} />
+        <StatCard icon={Users} title="Customers Synced" value={formatNumber(status.totals.customers)} accent="green" support={lastSyncLabel(status.lastSync.customers)} />
+        <StatCard icon={Boxes} title="Inventory Lines" value={formatNumber(status.totals.inventory)} accent="orange" support={lastSyncLabel(status.lastSync.inventory)} />
+      </div>
+
+      {dbSyncInfo ? (
+        <div className="rounded-lg border bg-muted/30 px-4 py-3 text-xs text-muted-foreground">
+          <p className="font-medium text-foreground">Saved to local database</p>
+          <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1">
+            {Object.entries(dbSyncInfo).map(([k, v]) => (
+              <span key={k}>
+                <span className="font-semibold capitalize">{k}</span>: {v}
+              </span>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-sm">Recent Sync Log</CardTitle>
+        </CardHeader>
+        <CardContent>
+          {status.logs.length === 0 ? (
+            <EmptyState
+              icon={RefreshCw}
+              title="No syncs yet"
+              description="Click Sync Now to pull orders, products, customers and inventory from Shopify."
+            />
+          ) : (
+            <div className="space-y-2">
+              {status.logs.map((log) => (
+                <SyncLogRow key={log.id} log={log} />
+              ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+    </>
+  )
 }
 
 export default function ShopifyDashboardPage() {
@@ -99,7 +193,7 @@ export default function ShopifyDashboardPage() {
           <CardContent className="space-y-3 p-5">
             <div className="flex items-center gap-3">
               <div className="flex h-9 w-9 items-center justify-center rounded-md bg-warning-100 text-warning-700">
-                <CloudOff className="h-4 w-4" />
+                <CloudOff className="h-4.5 w-4.5" />
               </div>
               <div>
                 <p className="text-sm font-semibold text-foreground">Shopify is not connected yet</p>
@@ -116,68 +210,11 @@ export default function ShopifyDashboardPage() {
         </Card>
       ) : null}
 
-      {!loading && status && status.configured ? (
-        <>
-          <div className="flex flex-wrap items-center gap-4 rounded-lg border bg-card px-4 py-3 text-sm">
-            <Badge variant="success" dot>Connected</Badge>
-            <span className="flex items-center gap-1.5 text-muted-foreground">
-              <Link2 className="h-3.5 w-3.5" />
-              <span className="font-medium text-foreground">{status.store}.myshopify.com</span>
-            </span>
-            {status.syncing ? <Badge variant="warning" dot>Syncing...</Badge> : null}
-            {status.lastError ? (
-              <span className="ml-auto flex items-center gap-1.5 text-xs text-red-600 dark:text-red-400">
-                <AlertCircle className="h-3.5 w-3.5" /> {status.lastError}
-              </span>
-            ) : null}
-          </div>
-
-          <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <StatCard icon={ShoppingBag} title="Orders Synced" value={formatNumber(status.totals.orders)} accent="teal" support={lastSyncLabel(status.lastSync.orders)} />
-            <StatCard icon={Package} title="Products Synced" value={formatNumber(status.totals.products)} accent="blue" support={lastSyncLabel(status.lastSync.products)} />
-            <StatCard icon={Users} title="Customers Synced" value={formatNumber(status.totals.customers)} accent="green" support={lastSyncLabel(status.lastSync.customers)} />
-            <StatCard icon={Boxes} title="Inventory Lines" value={formatNumber(status.totals.inventory)} accent="orange" support={lastSyncLabel(status.lastSync.inventory)} />
-          </div>
-
-          {dbSyncInfo ? (
-            <div className="rounded-lg border bg-muted/30 px-4 py-3 text-xs text-muted-foreground">
-              <p className="font-medium text-foreground">Saved to local database</p>
-              <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1">
-                {Object.entries(dbSyncInfo).map(([k, v]) => (
-                  <span key={k}>
-                    <span className="font-semibold capitalize">{k}</span>: {v}
-                  </span>
-                ))}
-              </div>
-            </div>
-          ) : null}
-
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-sm">Sync Log</CardTitle>
-            </CardHeader>
-            <CardContent>
-              {status.logs.length === 0 ? (
-                <EmptyState
-                  icon={RefreshCw}
-                  title="No syncs yet"
-                  description="Click Sync Now to pull orders, products, customers and inventory from Shopify."
-                />
-              ) : (
-                <div className="space-y-2">
-                  {status.logs.map((log) => (
-                    <SyncLogRow key={log.id} log={log} />
-                  ))}
-                </div>
-              )}
-            </CardContent>
-          </Card>
-        </>
-      ) : null}
+      {!loading && status && status.configured ? <ShopifyStatusView status={status} dbSyncInfo={dbSyncInfo} /> : null}
 
       {loading ? (
-        <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          {Array.from({ length: 4 }).map((_, i) => (
+        <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-3 lg:grid-cols-5">
+          {Array.from({ length: 5 }).map((_, i) => (
             <div key={i} className="h-28 animate-pulse rounded-lg border bg-card" />
           ))}
         </div>
@@ -192,18 +229,31 @@ function lastSyncLabel(value: string | undefined) {
 
 function SyncLogRow({ log }: { log: SyncLogEntry }) {
   const ok = log.status === 'success'
+  const skipped = log.status === 'skipped'
+  const label = resourceLabel[log.resource] ?? log.resource
   return (
     <div className="flex items-center gap-3 rounded-md border bg-muted/30 px-3 py-2.5">
-      <div className={cn('flex h-7 w-7 shrink-0 items-center justify-center rounded-md', ok ? 'bg-success-50 text-success-700' : 'bg-red-50 text-red-600 dark:text-red-400')}>
+      <div
+        className={cn(
+          'flex h-7 w-7 shrink-0 items-center justify-center rounded-md',
+          ok ? 'bg-success-50 text-success-700' : skipped ? 'bg-warning-50 text-warning-700' : 'bg-red-50 text-red-600 dark:bg-red-500/10 dark:text-red-400',
+        )}
+      >
         {ok ? <CheckCircle2 className="h-3.5 w-3.5" /> : <AlertCircle className="h-3.5 w-3.5" />}
       </div>
       <div className="min-w-0 flex-1">
         <p className="text-[13px] font-medium text-foreground">
-          {resourceLabel[log.resource] ?? log.resource} <span className="text-muted-foreground">· {formatNumber(log.count)} records</span>
+          {label}
+          {log.count != null ? <span className="text-muted-foreground"> · {formatNumber(log.count)} records</span> : null}
+          {log.action ? <span className="text-muted-foreground"> · {log.action}</span> : null}
         </p>
-        {log.message ? <p className="truncate text-xs text-red-600 dark:text-red-400">{log.message}</p> : null}
+        {log.message ? (
+          <p className={cn('truncate text-xs', skipped ? 'text-warning-700' : 'text-red-600 dark:text-red-400')}>{log.message}</p>
+        ) : null}
       </div>
-      <Badge variant={ok ? 'success' : 'danger'}>{ok ? 'Success' : 'Failed'}</Badge>
+      <Badge variant={ok ? 'success' : skipped ? 'warning' : 'danger'}>
+        {ok ? 'Success' : skipped ? 'Skipped' : 'Failed'}
+      </Badge>
       <span className="shrink-0 text-[11px] text-muted-foreground">{formatDateTime(log.time)}</span>
     </div>
   )

@@ -63,7 +63,7 @@ Run **one** instance. The process starts backup, sync, mail, and rate timers in 
 | **47195** | Vite |
 | **47196 / 47197 / 47198** | Local Docker host mappings (API, nginx, Postgres) |
 
-Render assigns `PORT` (often 10000). Do not set `PORT` to anything in 47191–47198 on the hosted service. Shopify webhooks go to `https://<PUBLIC_BASE_URL>/api/v1/webhooks/shopify` (one route, topic in the header). API version **2025-10**.
+Render assigns `PORT` (often 10000). Do not set `PORT` to anything in 47191–47198 on the hosted service. Shopify webhooks go to `https://<PUBLIC_BASE_URL>/api/v1/webhooks/shopify` (one route, topic in the header). API version **2026-10**.
 
 Copy `backend/.env.example.hosted` into the Render environment. It has placeholders only.
 
@@ -94,7 +94,7 @@ ENCRYPTION_KEY=
 # Shopify
 SHOPIFY_STORE_URL=https://your-store.myshopify.com
 SHOPIFY_ACCESS_TOKEN=shpat_xxxxxxxxxxxxx
-SHOPIFY_API_VERSION=2025-10
+SHOPIFY_API_VERSION=2026-10
 
 # Backup
 BACKUP_DIR=./backups
@@ -213,7 +213,7 @@ sudo certbot --nginx -d yourdomain.com
 
 1. Set `PUBLIC_BASE_URL` to the public https origin (no trailing slash) and `SHOPIFY_WEBHOOK_SECRET`.
 2. On startup the server registers topics at `https://<PUBLIC_BASE_URL>/api/v1/webhooks/shopify`. The topic arrives in the `X-Shopify-Topic` header. There is no per-topic path.
-3. API version is `SHOPIFY_API_VERSION` (default **2025-10**).
+3. API version is `SHOPIFY_API_VERSION` (default **2026-10**).
 
 ## 8. Backups
 

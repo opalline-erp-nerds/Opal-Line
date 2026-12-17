@@ -218,7 +218,7 @@ export function sectionAllows(
 }
 
 /** Module grant plus, when a saved row exists for `pagePath`, that page's grant. */
-function permissionGuard(moduleKey: string | readonly string[], action: PermissionAction, pagePath?: string) {
+function guardWith(check: (perms: UserPermissions) => boolean) {
   return async (req: Request, res: Response, next: NextFunction) => {
     const userId = req.userId
     if (!userId) {
@@ -244,16 +244,21 @@ function permissionGuard(moduleKey: string | readonly string[], action: Permissi
       res.status(401).json({ error: 'User not found' })
       return
     }
-    const keys = typeof moduleKey === 'string' ? [moduleKey] : [...moduleKey]
-    const granted = pagePath
-      ? keys.some((key) => sectionAllows(perms.effective, key, pagePath, action))
-      : keys.some((key) => Boolean(perms.effective[key]?.[action]))
-    if (!granted) {
+    if (!check(perms)) {
       res.status(403).json({ error: 'Access denied' })
       return
     }
     next()
   }
+}
+
+function permissionGuard(moduleKey: string | readonly string[], action: PermissionAction, pagePath?: string) {
+  const keys = typeof moduleKey === 'string' ? [moduleKey] : [...moduleKey]
+  return guardWith((perms) =>
+    pagePath
+      ? keys.some((key) => sectionAllows(perms.effective, key, pagePath, action))
+      : keys.some((key) => Boolean(perms.effective[key]?.[action])),
+  )
 }
 
 export function requirePermission(moduleKey: string, action: PermissionAction) {
@@ -269,6 +274,31 @@ export function requirePermission(moduleKey: string, action: PermissionAction) {
  */
 export function requireAnyPermission(moduleKeys: readonly string[], action: PermissionAction) {
   return permissionGuard(moduleKeys, action)
+}
+
+/**
+ * Passes when the caller holds ANY of the listed module/action pairs.
+ *
+ * Used where two different roles legitimately own the same action — e.g. the
+ * Shopify Data Import page is granted under the `shopify` module while the
+ * routes historically demanded `system:edit`, which locked every Shopify-only
+ * role out of its own page.
+ */
+export function requireAnyGrant(checks: readonly { module: string; action: PermissionAction }[]) {
+  return guardWith((perms) => checks.some((check) => Boolean(perms.effective[check.module]?.[check.action])))
+}
+
+/** True when the caller holds `action` on the module; denies on any doubt. */
+export async function callerCan(req: Request, moduleKey: string, action: PermissionAction): Promise<boolean> {
+  const userId = req.userId
+  if (!userId || !db) return false
+  try {
+    const perms = await computeUserPermissions(userId)
+    return Boolean(perms?.effective[moduleKey]?.[action])
+  } catch (err) {
+    logger.error({ err: { message: err instanceof Error ? err.message : String(err) } }, 'RBAC permission check failed')
+    return false
+  }
 }
 
 /** Same check as requirePermission, narrowed to one page of the module. */
