@@ -12,7 +12,7 @@ import {
 import { findProductsBySku, generateUniqueSku, productCodeSettings } from '../lib/skuIdentity'
 import { isGenericSku, migrationWarnings, planSkuMigration, type SkuReferences } from '../lib/skuMigration'
 import { applyInvoiceReturn, aggregateReturnedBySku, nextInvoiceStatus, summarizeReturnLines } from '../invoiceReturn'
-import { computeUserPermissions, isSuperAdminUser, requireAnyPermission, requirePermission, roleGrantsAnyModule } from '../rbac'
+import { computeUserPermissions, isSuperAdminUser, requireAnyPermission, requirePagePermission, requirePermission, roleGrantsAnyModule } from '../rbac'
 import {
   validate,
   recoveryPasswordSchema,
@@ -27,6 +27,7 @@ import { recordProductPrice } from '../lib/productPriceHistory'
 import { normalizeProductSetup } from '../lib/productSetup'
 import { encrypt, decrypt,  encryptSecret } from '../lib/crypto'
 import { isConfigured as isShopifyConfigured, config as shopifyConfig, normalizeShopDomain } from '../config'
+import { DEFAULT_SHOPIFY_API_VERSION, isValidShopifyApiVersion } from '../shopifyApiVersion'
 import { upsertEnvVar } from '../lib/envfile'
 import { DispatchError, dispatchOrder, confirmShipmentDelivered } from '../dispatch'
 import { logger } from '../logger'
@@ -4709,7 +4710,9 @@ dbRouter.post('/purchase-orders/from-reorder', requirePermission('purchase', 'cr
 // against the payment ledger. A raw row has no balance, and a status that
 // outran its paid amount is exactly how a paid bill quoted its whole value as
 // still owed next to the purchase report calling it paid.
-dbRouter.get('/purchase-invoices', async (req, res) => {
+// Page-scoped: reading the bill list is the /purchase/invoices page's action,
+// so a role denied that page cannot pull the API behind the UI's back.
+dbRouter.get('/purchase-invoices', requirePagePermission('purchase', '/purchase/invoices', 'view'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const { enrichPurchaseInvoices } = await import('../purchases')
@@ -6862,7 +6865,7 @@ dbRouter.get('/settings/connections', requirePermission('system', 'view'), async
       res.json({
         shopifyStoreUrl: shopifyConfig.shop || '',
         shopifyAccessToken: maskSecret(shopifyConfig.accessToken || ''),
-        shopifyApiVersion: shopifyConfig.apiVersion || '2025-10',
+        shopifyApiVersion: shopifyConfig.apiVersion || DEFAULT_SHOPIFY_API_VERSION,
         webhookSecret: '',
         shopifyConfigured: isShopifyConfigured(),
         dbHost: '',
@@ -6896,7 +6899,7 @@ dbRouter.get('/settings/connections', requirePermission('system', 'view'), async
     res.json({
       shopifyStoreUrl: shopifyStoreUrl || '',
       shopifyAccessToken: maskSecret(shopifyAccessToken),
-      shopifyApiVersion: row.shopifyApiVersion ?? '2025-10',
+      shopifyApiVersion: row.shopifyApiVersion ?? DEFAULT_SHOPIFY_API_VERSION,
       webhookSecret: maskSecret(webhookSecret),
       shopifyConfigured: isShopifyConfigured() || Boolean(shopifyStoreUrl && shopifyAccessToken),
       dbHost: dbHost || '',
@@ -6919,6 +6922,12 @@ dbRouter.put('/settings/connections', requirePermission('system', 'edit'), async
   if (!requireDb(res)) return
   try {
     const { shopifyStoreUrl, shopifyAccessToken, shopifyApiVersion, webhookSecret, dbHost, dbPort, dbDatabase, dbUser, dbPassword } = req.body ?? {}
+    // A malformed version would be written to .env and then silently answered
+    // by whatever API version the shop still serves — reject it up front.
+    if (shopifyApiVersion !== undefined && shopifyApiVersion !== '' && !isValidShopifyApiVersion(shopifyApiVersion)) {
+      res.status(400).json({ error: 'Invalid Shopify API version — expected YYYY-01, YYYY-04, YYYY-07 or YYYY-10 (e.g. 2026-10)' })
+      return
+    }
     const body: Record<string, unknown> = { updatedAt: new Date().toISOString() }
 
     const isMasked = (value: unknown): boolean =>
@@ -7023,8 +7032,8 @@ dbRouter.put('/settings/connections', requirePermission('system', 'edit'), async
     if (typeof shopifyAccessToken === 'string' && shopifyAccessToken.length > 0 && !isMasked(shopifyAccessToken)) {
       upsertEnvVar('SHOPIFY_ACCESS_TOKEN', encryptSecret(shopifyAccessToken))
     }
-    if (typeof shopifyApiVersion === 'string' && shopifyApiVersion.length > 0) {
-      upsertEnvVar('SHOPIFY_API_VERSION', shopifyApiVersion)
+    if (typeof shopifyApiVersion === 'string' && shopifyApiVersion.trim()) {
+      upsertEnvVar('SHOPIFY_API_VERSION', shopifyApiVersion.trim())
     }
     if (typeof webhookSecret === 'string' && webhookSecret.length > 0 && !isMasked(webhookSecret)) {
       upsertEnvVar('SHOPIFY_WEBHOOK_SECRET', encryptSecret(webhookSecret))
@@ -8482,7 +8491,9 @@ dbRouter.get('/supplier-dues/:supplier', requirePermission('purchase', 'view'), 
 
 // Record a supplier payment: writes a ledger row plus per-invoice allocations
 // and advances each invoice's paid amount, so partial payments settle properly.
-dbRouter.post('/supplier-dues/pay', requirePermission('purchase', 'edit'), async (req, res) => {
+// Page-scoped to match SupplierDues.tsx: the Pay button is gated by
+// `hasPagePermission('/reports/supplier-dues', 'edit')`, so the API must be too.
+dbRouter.post('/supplier-dues/pay', requirePermission('purchase', 'edit'), requirePagePermission('reports', '/reports/supplier-dues', 'edit'), async (req, res) => {
   try {
     if (!db) return res.status(503).json({ error: 'Database not configured' })
     const { recordSupplierPayment } = await import('../purchases')
@@ -8497,11 +8508,17 @@ dbRouter.post('/supplier-dues/pay', requirePermission('purchase', 'edit'), async
       allocate,
       ref,
     })
-    if (!result.ok) return res.status(400).json({ error: result.error })
+    // 409 when a `ref` collision tried to reuse an existing payment for a
+    // different supplier or amount; every other validation failure stays 400.
+    if (!result.ok) return res.status(result.status ?? 400).json({ error: result.error })
 
     const actor = actorFromRequest(req)
-    const { postSupplierPaymentJournal } = await import('../accounting/postings')
-    await postSupplierPaymentJournal(result.paymentId, actor.userId ?? null)
+    // An idempotent replay already has its journal — reposting would duplicate
+    // the ledger entry for one payment.
+    if (!result.replayed) {
+      const { postSupplierPaymentJournal } = await import('../accounting/postings')
+      await postSupplierPaymentJournal(result.paymentId, actor.userId ?? null)
+    }
     recordCrud('purchase-invoices', 'Payment recorded', req, {
       supplier: String(req.body?.supplier ?? ''),
       ref: result.ref,

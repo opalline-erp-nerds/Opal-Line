@@ -50,13 +50,16 @@ test(
         id: `${marker}-item`, invoiceId, product: 'GST Return Product', sku, qty: 1, amount: 1000,
       })
 
-      // Invoice: Dr AR 920, Dr TDS 10 / Cr Revenue 900, Cr GST 30.
+      // Invoice: Dr AR 940 (930 + 10 TDS), Cr Revenue 900, Cr GST 30, Cr TDS 10.
+      // Accounts are stored debit-positive: a CREDIT lowers the balance, so the
+      // liability accounts move negative here and the return journal below
+      // debits them back to zero.
       await postings.postSalesInvoiceJournal(invoiceId)
       const afterSale = await balances()
-      assert.equal(money(afterSale[codes.receivable] - before[codes.receivable]), 920)
+      assert.equal(money(afterSale[codes.receivable] - before[codes.receivable]), 940)
       assert.equal(money(afterSale[codes.salesRevenue] - before[codes.salesRevenue]), -900)
       assert.equal(money(afterSale[codes.gstOutput] - before[codes.gstOutput]), -30)
-      assert.equal(money(afterSale[codes.tdsPayable] - before[codes.tdsPayable]), 10)
+      assert.equal(money(afterSale[codes.tdsPayable] - before[codes.tdsPayable]), -10)
 
       const result = await db!.transaction(async (tx) => {
         await tx.select({ id: schema.salesInvoices.id }).from(schema.salesInvoices).where(eq(schema.salesInvoices.id, invoiceId)).limit(1).for('update')
@@ -65,19 +68,21 @@ test(
       assert.ok(result.ok, result.ok ? '' : result.error)
       if (!result.ok) return
       returnId = result.result.returnId
-      // Credit note is inclusive: 1000 ex-GST + 30 GST − 100 discount − 10 TDS.
-      assert.equal(result.result.amount, 920)
+      // Credit note is GST-inclusive AND carries the TDS the customer withheld:
+      // 1000 ex-GST + 30 GST − 100 discount + 10 TDS = 940 = grandTotal + tds,
+      // the exact receivable the invoice journal debited above.
+      assert.equal(result.result.amount, 940)
       const [ret] = await db!.select().from(schema.salesReturns).where(eq(schema.salesReturns.id, returnId))
-      assert.equal(Number(ret.amount), 920, 'stored credit note is GST-inclusive')
+      assert.equal(Number(ret.amount), 940, 'stored credit note is the whole receivable')
       // Drizzle parses jsonb columns into objects/arrays already.
       const rawItems: unknown = ret.returnItems
       const items = (Array.isArray(rawItems) ? rawItems : [rawItems]).filter(Boolean) as Array<Record<string, unknown>>
       assert.equal(items.reduce((sum, it) => sum + Number(it.amount ?? 0), 0), 1000, 'return_items stay ex-GST')
       const [trail] = await db!.select().from(schema.payments).where(eq(schema.payments.invoice, `${marker}-INV`))
       paymentId = trail?.id as string
-      // The trail reverses the invoice's full gross (credit note + TDS) so
-      // Dues sees zero; the stored credit note remains ₹920.
-      assert.equal(Number(trail?.amount), -930)
+      // The trail mirrors the stored credit note, so the legacy
+      // `gateway = 'return'` readers see the whole receivable (940) reversed.
+      assert.equal(Number(trail?.amount), -940)
       assert.equal(String(trail?.gateway), 'return')
 
       // Return journal mirrors the invoice: every account is back at baseline.
@@ -98,7 +103,7 @@ test(
       // Dues/netting: a fully returned unpaid invoice owes nothing.
       const paidMap = await outstanding.collectedByInvoice()
       assert.equal(outstanding.invoiceOutstanding({
-        number: `${marker}-INV`, grandTotal: 930, paymentStatus: 'pending', status: 'issued',
+        number: `${marker}-INV`, grandTotal: 930, tdsAmount: 10, paymentStatus: 'pending', status: 'issued',
       }, paidMap), 0, 'credit note must zero the dues without flipping paymentStatus')
       const dueRows = await db!.execute(sql`select ${outstanding.INVOICE_OUTSTANDING_SQL} as due
         from ${schema.salesInvoices} where ${schema.salesInvoices.id} = ${invoiceId}`)

@@ -18,6 +18,7 @@ import type { SilverRateStepLog, SilverRateStepRecord } from './db/schema'
 import type { SyncCustomer, SyncLogEntry, SyncOrder, SyncPrice, SyncProduct, SyncResource, SyncStore } from './types'
 import { CONSTANTS } from './constants'
 import { logger } from './logger'
+import { noteShopifyVersionDrift } from './shopifyApiVersion'
 import { FetchTimeoutError, fetchWithTimeout } from './lib/fetchTimeout'
 import { recordAudit } from './activity'
 import { listLocationMappings, resolveErpLocationForShopify } from './shopifyLocations'
@@ -168,7 +169,18 @@ const SHOPIFY_REQUEST_TIMEOUT_MS = 20_000
 /** Every Admin API call gets a deadline; a timeout becomes a clear 502-class error. */
 async function shopifyFetch(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
   try {
-    return await fetchWithTimeout(input, init, SHOPIFY_REQUEST_TIMEOUT_MS, 'Shopify')
+    const res = await fetchWithTimeout(input, init, SHOPIFY_REQUEST_TIMEOUT_MS, 'Shopify')
+    // Shopify reports the version it actually served in this header; when it
+    // differs from the configured one the store silently fell forward (our
+    // version is retired) or the config is wrong. Log it (rate-limited) so the
+    // drift is visible long before a sunsetting date. Never let the header
+    // read break the call itself (test doubles ship no header map).
+    try {
+      noteShopifyVersionDrift(config.apiVersion, res.headers.get('x-shopify-api-version'))
+    } catch {
+      /* a Response without a usable header map is not a transport failure */
+    }
+    return res
   } catch (err) {
     if (err instanceof FetchTimeoutError) throw new ShopifyError(err.message, 504)
     throw err
@@ -1919,12 +1931,58 @@ function buildMatcher(catalog: LocalCatalogEntry[]) {
   }
 }
 
+/**
+ * Every listing variant we can tie back to a local variant row, priced with
+ * the SAME rule the create/content pushes use (base + add-on × 1.03, with a
+ * Default-Title mirror row sending the base alone). A listing variant with no
+ * local match is left out — the push must never invent a price for a row the
+ * ERP does not own.
+ */
+function buildListingVariantTargets(
+  local: LocalCatalogEntry,
+  listingVariants: Array<{ id?: number | string; sku?: string | null; price?: string | number }> | undefined,
+): Array<{ variantId: number; sku: string; currentPrice: number; targetPrice: number }> {
+  if (!Array.isArray(listingVariants) || listingVariants.length === 0) return []
+  const targets: Array<{ variantId: number; sku: string; currentPrice: number; targetPrice: number }> = []
+  for (const listing of listingVariants) {
+    const variantId = Number(listing?.id ?? 0)
+    if (!Number.isFinite(variantId) || variantId <= 0) continue
+    // Same precedence as the single-product price push: Shopify variant id
+    // first (immutable), then SKU.
+    const row =
+      local.variants.find((v) => Number(v.shopifyVariantId ?? 0) === variantId) ??
+      (String(listing?.sku ?? '').trim()
+        ? local.variants.find((v) => v.sku.trim().toLowerCase() === String(listing.sku).trim().toLowerCase())
+        : undefined)
+    if (!row) continue
+    const targetPrice = variantPushPrice(local.sellingPrice || 0, {
+      title: row.title,
+      optionValues: row.optionValues,
+      priceAdjustment: row.additional,
+    })
+    if (!Number.isFinite(targetPrice) || targetPrice <= 0) continue
+    targets.push({
+      variantId,
+      sku: String(listing?.sku ?? row.sku ?? ''),
+      currentPrice: Number(listing?.price) || 0,
+      targetPrice,
+    })
+  }
+  return targets
+}
+
 async function syncPrices(): Promise<number> {
+  let listingVariantsByProduct = new Map<number, Array<{ id?: number | string; sku?: string | null; price?: string | number }>>()
   try {
     const fresh = await paginate<any>('products', 'status=active')
     const priceById = new Map<string, string>()
     for (const raw of fresh) {
       priceById.set(String(raw.id), String(raw.variants?.[0]?.price ?? 0))
+      // The full variant list travels with the product payload; keep it so the
+      // price push can reach variants 2..n, not just the first one.
+      if (Array.isArray(raw.variants) && raw.variants.length > 0) {
+        listingVariantsByProduct.set(Number(raw.id), raw.variants)
+      }
     }
     if (store.products.length === 0) {
       store.products = fresh.map(normalizeProduct)
@@ -1936,6 +1994,9 @@ async function syncPrices(): Promise<number> {
     }
   } catch (err) {
     if (store.products.length === 0) throw err
+    // The catalog refresh failed but we already hold a store snapshot: keep it
+    // (and its first-variant prices) rather than failing the whole price list.
+    listingVariantsByProduct = new Map()
   }
   const catalog = await getLocalCatalog()
   const matcher = buildMatcher(catalog)
@@ -1953,8 +2014,30 @@ async function syncPrices(): Promise<number> {
     // base plus that row's additional amount (0 for a Default-Title mirror).
     const additional = firstListingVariantAdditional(local, p)
     const targetPrice = finalVariantPrice(local.sellingPrice || 0, additional)
-    const status: SyncPrice['status'] = Math.abs(currentPrice - targetPrice) > 0.005 ? 'update' : 'up-to-date'
-    list.push({ productId: p.id, variantId: p.variantId, title: p.title, sku: p.sku, handle: p.handle, currentPrice, targetPrice, status })
+    // …but a multi-variant listing must be repriced variant by variant: the
+    // silver-rate push used to update variants[0] only and leave the rest of
+    // the product on the old rate until some other push path ran.
+    const variantTargets = buildListingVariantTargets(local, listingVariantsByProduct.get(Number(p.id)))
+    const differs = (t: { currentPrice: number; targetPrice: number }) => Math.abs(t.currentPrice - t.targetPrice) > 0.005
+    const status: SyncPrice['status'] =
+      variantTargets.length > 0
+        ? variantTargets.some(differs)
+          ? 'update'
+          : 'up-to-date'
+        : Math.abs(currentPrice - targetPrice) > 0.005
+          ? 'update'
+          : 'up-to-date'
+    list.push({
+      productId: p.id,
+      variantId: p.variantId,
+      title: p.title,
+      sku: p.sku,
+      handle: p.handle,
+      currentPrice,
+      targetPrice,
+      status,
+      ...(variantTargets.length > 0 ? { variantTargets } : {}),
+    })
   }
 
   store.price = list
@@ -2094,38 +2177,77 @@ export async function applyPriceSync(onProgress?: (done: number, total: number) 
 
   try {
     for (const [index, p] of pending.entries()) {
-      if (!p.variantId) {
+      // The row's own variant plus every other mapped variant of the same
+      // listing: a silver-rate reprice has to reach variants 1..n, not only
+      // the first variant the price list models. Rows built without targets
+      // (single-variant listings, hand-built test rows) keep the old shape.
+      const targets: Array<{ variantId: number; price: number; label: string }> = p.variantTargets?.length
+        ? p.variantTargets.map((t) => ({ variantId: t.variantId, price: t.targetPrice, label: t.sku || p.sku }))
+        : p.variantId
+          ? [{ variantId: p.variantId, price: p.targetPrice, label: p.sku }]
+          : []
+      if (targets.length === 0) {
         p.status = 'no-match'
         skipped++
         continue
       }
+      const overCap = targets.filter((t) => exceedsShopifyPriceCap(t.price))
       // A local price above Shopify's variant cap can never be accepted — push
       // failures would only burn API calls and mark every silver-rate run
-      // "failed". Skip this row safely, keep it out of the retry queue and let
-      // the other (valid) products continue syncing.
-      if (exceedsShopifyPriceCap(p.targetPrice)) {
+      // "failed". Skip these rows safely, keep them out of the retry queue and
+      // let the other (valid) products continue syncing.
+      if (overCap.length === targets.length) {
         p.status = 'skipped'
         skipped++
-        const label = p.sku || p.title || `variant ${p.variantId}`
-        const message = `Skipped ${label}: price ${p.targetPrice.toFixed(2)} exceeds Shopify's $10,000 USD variant cap`
-        addLog('price', 'skipped', 1, message)
-        await persistLog({ entity: 'Price', shopifyId: p.sku, direction: 'out', action: 'Price Update (skipped: over Shopify price cap)', status: 'skipped', error: message })
+        for (const target of overCap) {
+          const label = target.label || `variant ${target.variantId}`
+          const message = `Skipped ${label}: price ${target.price.toFixed(2)} exceeds Shopify's $10,000 USD variant cap`
+          addLog('price', 'skipped', 1, message)
+          await persistLog({ entity: 'Price', shopifyId: label, direction: 'out', action: 'Price Update (skipped: over Shopify price cap)', status: 'skipped', error: message })
+        }
         continue
       }
-      try {
-        await setVariantPrice(p.variantId, p.targetPrice)
-        p.status = 'updated'
-        updated++
-        onProgress?.(index + 1, pending.length)
-        addLog('price', 'success', 1, `Price updated: ${p.sku}`)
-        await persistLog({ entity: 'Price', shopifyId: p.sku, direction: 'out', action: 'Price Update', status: 'success' })
-      } catch (err) {
-        const message = err instanceof Error ? err.message : 'Unknown error'
+
+      let pushed = 0
+      const rowErrors: string[] = []
+      for (const target of targets) {
+        if (exceedsShopifyPriceCap(target.price)) {
+          // Only SOME variants are over the cap: report those, keep pushing the
+          // ones Shopify will accept (the row itself stays out of the retry
+          // queue for the capped variants — they can never succeed either).
+          const label = target.label || `variant ${target.variantId}`
+          const message = `Skipped ${label}: price ${target.price.toFixed(2)} exceeds Shopify's $10,000 USD variant cap`
+          addLog('price', 'skipped', 1, message)
+          await persistLog({ entity: 'Price', shopifyId: label, direction: 'out', action: 'Price Update (skipped: over Shopify price cap)', status: 'skipped', error: message })
+          continue
+        }
+        try {
+          await setVariantPrice(target.variantId, target.price)
+          pushed++
+        } catch (err) {
+          rowErrors.push(`${target.label}: ${err instanceof Error ? err.message : 'Unknown error'}`)
+        }
+      }
+      onProgress?.(index + 1, pending.length)
+
+      if (rowErrors.length > 0) {
+        // Keep the row queued: the targets that failed must be retried.
         p.status = 'update'
-        errors.push(`${p.sku}: ${message}`)
+        const message = rowErrors.join('; ')
+        errors.push(...rowErrors)
         addLog('price', 'failed', 1, message)
         store.lastError = message
         await persistLog({ entity: 'Price', shopifyId: p.sku, direction: 'out', action: 'Price Update', status: 'failed', error: message, retry: true })
+      } else if (pushed > 0) {
+        p.status = 'updated'
+        updated++
+        const detail = targets.length > 1 ? ` (${pushed} of ${targets.length} variants)` : ''
+        addLog('price', 'success', 1, `Price updated: ${p.sku}${detail}`)
+        await persistLog({ entity: 'Price', shopifyId: p.sku, direction: 'out', action: 'Price Update', status: 'success' })
+      } else {
+        // Every target was a capped skip — the row must leave the retry queue.
+        p.status = 'skipped'
+        skipped++
       }
     }
     onProgress?.(pending.length, pending.length)
@@ -4521,7 +4643,15 @@ export interface ShopifyOrdersImportResult {
   coalesced?: boolean
 }
 
-function mapImportedPayment(status: string | null | undefined): string {
+/**
+ * Coarse ERP payment state for an imported order.
+ *
+ * `voided` (and `expired`) mean the authorization never settled: NO money ever
+ * moved, so they map to `failed` — the same rule the webhook pipeline applies
+ * in `erpPaymentFor`. They used to be read as `refunded`, which reported cash
+ * the store never collected.
+ */
+export function mapImportedPayment(status: string | null | undefined): string {
   switch (String(status ?? '').toLowerCase()) {
     case 'paid':
     case 'partially_refunded':
@@ -4532,8 +4662,10 @@ function mapImportedPayment(status: string | null | undefined): string {
       // Partly collected — the invoice must not be reported as fully paid.
       return 'partial'
     case 'refunded':
-    case 'voided':
       return 'refunded'
+    case 'voided':
+    case 'expired':
+      return 'failed'
     default:
       return 'pending'
   }
@@ -4771,7 +4903,7 @@ async function importShopifyOrdersUncoalesced(options?: { updatedAtMin?: string 
       const date = new Date(o.created_at ?? Date.now()).toISOString()
       const payment = mapImportedPayment(o.financial_status)
       const fulfillment = mapImportedFulfillment(o.fulfillment_status)
-      const lineItems =
+      const rawLineItems =
         o.line_items
           ?.map((li: any) => ({
             title: String(li.title ?? '').trim(),
@@ -4787,8 +4919,24 @@ async function importShopifyOrdersUncoalesced(options?: { updatedAtMin?: string 
             // so its Shopify variant id is what pins the local variant when a
             // store renames SKUs.
             shopifyVariantId: li.variant_id != null ? String(li.variant_id) : null,
-          }))
-          .filter((li: { title: string }) => li.title) ?? []
+          })) ?? []
+      // A title-less line still carries stock and money. The old `.filter(li =>
+      // li.title)` dropped it silently, so its quantity never reached the
+      // ledger: keep it, name it after its SKU (or "Unnamed item") and report
+      // it. Lines with no identity at all (no title, SKU, quantity or price)
+      // remain worthless and are still dropped.
+      const lineItems: typeof rawLineItems = []
+      const blankTitleLines: Array<{ title: string; sku: string; variantId: string | null }> = []
+      for (const li of rawLineItems) {
+        if (li.title) {
+          lineItems.push(li)
+          continue
+        }
+        if (!li.sku && li.quantity <= 0 && li.price <= 0) continue
+        li.title = li.sku || 'Unnamed item'
+        blankTitleLines.push({ title: li.title, sku: li.sku, variantId: li.shopifyVariantId })
+        lineItems.push(li)
+      }
       const tags = String(o.tags ?? '').trim() || null
       const currency = String(o.currency ?? 'INR') || 'INR'
       const discount = Math.round(Number(o.total_discounts ?? 0) * 100) / 100
@@ -4891,10 +5039,17 @@ async function importShopifyOrdersUncoalesced(options?: { updatedAtMin?: string 
           // lineItems then carry the parent SKU even when Shopify sent a blank
           // SKU, so a later cancellation restock can find the same bucket.
           const stockTargets: Array<ResolvedOrderStockTarget | null> = []
+          const unmappedLines: Array<{ title: string; sku: string; variantId: string | null; quantity: number }> = []
           for (const li of lineItems) {
             const target = await resolveOrderStockTarget(db!, li)
             stockTargets.push(target)
             if (target) li.sku = target.sku
+            else if (Math.max(0, Math.floor(Number(li.quantity ?? 0))) > 0) {
+              // A line we cannot tie to any ERP product/variant: its stock is
+              // NOT deducted below. Record it (after the insert succeeds) so
+              // the gap is visible in Sync Logs instead of silently drifting.
+              unmappedLines.push({ title: li.title, sku: li.sku, variantId: li.shopifyVariantId, quantity: li.quantity })
+            }
           }
           // The order's Shopify location, mapped to an ERP stock location by
           // ID (never by name). Unmapped or absent → null, which resolves to
@@ -5029,6 +5184,43 @@ async function importShopifyOrdersUncoalesced(options?: { updatedAtMin?: string 
               status: 'skipped',
               error: message,
             })
+          }
+          // Newly imported order: surface every line we could not map (its
+          // stock was never deducted) and every line that arrived without a
+          // title. Both are warnings — the import itself succeeded.
+          if (insertedRow) {
+            for (const line of unmappedLines) {
+              const message = `Order ${shopifyId}: line "${line.title}" (SKU: ${line.sku || '—'}, Shopify variant: ${line.variantId ?? '—'}, qty ${line.quantity}) has no matching ERP product or variant — stock was NOT deducted`
+              logger.warn(
+                { shopifyId, orderNumber, sku: line.sku, shopifyVariantId: line.variantId, quantity: line.quantity, title: line.title },
+                'Shopify order line has no ERP SKU match — stock deduction skipped',
+              )
+              addLog('orders', 'skipped', 1, message)
+              await persistLog({
+                entity: 'Order',
+                shopifyId,
+                direction: 'in',
+                action: 'Order Import (unmapped SKU)',
+                status: 'skipped',
+                error: message,
+              })
+            }
+            for (const line of blankTitleLines) {
+              const message = `Order ${shopifyId}: line without a title imported as "${line.title}" (SKU: ${line.sku || '—'}, Shopify variant: ${line.variantId ?? '—'})`
+              logger.warn(
+                { shopifyId, orderNumber, sku: line.sku, shopifyVariantId: line.variantId, title: line.title },
+                'Shopify order line arrived with no title',
+              )
+              addLog('orders', 'skipped', 1, message)
+              await persistLog({
+                entity: 'Order',
+                shopifyId,
+                direction: 'in',
+                action: 'Order Import (line without title)',
+                status: 'skipped',
+                error: message,
+              })
+            }
           }
           knownShopifyIds.add(shopifyId)
           imported++

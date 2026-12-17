@@ -218,7 +218,7 @@ export function sectionAllows(
 }
 
 /** Module grant plus, when a saved row exists for `pagePath`, that page's grant. */
-function permissionGuard(moduleKey: string | readonly string[], action: PermissionAction, pagePath?: string) {
+function guardWith(check: (perms: UserPermissions) => boolean) {
   return async (req: Request, res: Response, next: NextFunction) => {
     const userId = req.userId
     if (!userId) {
@@ -244,16 +244,21 @@ function permissionGuard(moduleKey: string | readonly string[], action: Permissi
       res.status(401).json({ error: 'User not found' })
       return
     }
-    const keys = typeof moduleKey === 'string' ? [moduleKey] : [...moduleKey]
-    const granted = pagePath
-      ? keys.some((key) => sectionAllows(perms.effective, key, pagePath, action))
-      : keys.some((key) => Boolean(perms.effective[key]?.[action]))
-    if (!granted) {
+    if (!check(perms)) {
       res.status(403).json({ error: 'Access denied' })
       return
     }
     next()
   }
+}
+
+function permissionGuard(moduleKey: string | readonly string[], action: PermissionAction, pagePath?: string) {
+  const keys = typeof moduleKey === 'string' ? [moduleKey] : [...moduleKey]
+  return guardWith((perms) =>
+    pagePath
+      ? keys.some((key) => sectionAllows(perms.effective, key, pagePath, action))
+      : keys.some((key) => Boolean(perms.effective[key]?.[action])),
+  )
 }
 
 export function requirePermission(moduleKey: string, action: PermissionAction) {
@@ -271,12 +276,37 @@ export function requireAnyPermission(moduleKeys: readonly string[], action: Perm
   return permissionGuard(moduleKeys, action)
 }
 
+/**
+ * Passes when the caller holds ANY of the listed module/action pairs.
+ *
+ * Used where two different roles legitimately own the same action — e.g. the
+ * Shopify Data Import page is granted under the `shopify` module while the
+ * routes historically demanded `system:edit`, which locked every Shopify-only
+ * role out of its own page.
+ */
+export function requireAnyGrant(checks: readonly { module: string; action: PermissionAction }[]) {
+  return guardWith((perms) => checks.some((check) => Boolean(perms.effective[check.module]?.[check.action])))
+}
+
+/** True when the caller holds `action` on the module; denies on any doubt. */
+export async function callerCan(req: Request, moduleKey: string, action: PermissionAction): Promise<boolean> {
+  const userId = req.userId
+  if (!userId || !db) return false
+  try {
+    const perms = await computeUserPermissions(userId)
+    return Boolean(perms?.effective[moduleKey]?.[action])
+  } catch (err) {
+    logger.error({ err: { message: err instanceof Error ? err.message : String(err) } }, 'RBAC permission check failed')
+    return false
+  }
+}
+
 /** Same check as requirePermission, narrowed to one page of the module. */
 export function requirePagePermission(moduleKey: string, pagePath: string, action: PermissionAction) {
   return permissionGuard(moduleKey, action, pagePath)
 }
 
-const RESOURCE_MODULE: Record<string, string> = {
+export const RESOURCE_MODULE: Record<string, string> = {
   products: 'inventory',
   customers: 'sales',
   suppliers: 'purchase',
@@ -287,6 +317,11 @@ const RESOURCE_MODULE: Record<string, string> = {
   'purchase-invoices': 'purchase',
   'sales-returns': 'sales',
   'purchase-returns': 'purchase',
+  // The Supplier Dues API belongs to the /reports/supplier-dues PAGE (the
+  // reports module owns that path — see SECTION_PATHS.reports). Its route
+  // decorators keep the purchase-module gate as well, so both halves of the
+  // UI (page entry + Pay button) are enforced.
+  'supplier-dues': 'reports',
   inventory: 'inventory',
   'bank-accounts': 'accounts',
   ledger: 'accounts',
@@ -309,19 +344,49 @@ const RESOURCE_MODULE: Record<string, string> = {
  * Resources whose API surface belongs to exactly one page. Shared resources
  * (products, customers, stats, search, settings…) stay module-level so denying
  * a page's Edit cannot break another page that writes through the same table.
+ *
+ * Every value must be a page listed in SECTION_PATHS for the resource's module
+ * above — the invariant `rbac.test.ts` pins — otherwise no saved section row
+ * could ever match it and the mapping would silently degrade to module-level.
  */
-const RESOURCE_PAGE: Record<string, string> = {
+export const RESOURCE_PAGE: Record<string, string> = {
   expenses: '/accounts/expenses',
   payments: '/accounts/payments',
   'bank-accounts': '/accounts/bank',
   ledger: '/accounts/ledger',
   'purchase-orders': '/purchase/orders',
+  // Reading the bill list is the /purchase/invoices page's action — the same
+  // path PurchaseInvoices.tsx and the route-level guard use.
+  'purchase-invoices': '/purchase/invoices',
   'purchase-returns': '/purchase/return',
   'sales-orders': '/sales/orders',
+  // SupplierDues.tsx gates its Pay button by this page path.
+  'supplier-dues': '/reports/supplier-dues',
+  // Supplier CRUD is owned by the Suppliers list page (Suppliers.tsx gates its
+  // row Delete by /suppliers/list).
+  suppliers: '/suppliers/list',
   'audit-logs': '/system/audit',
   'activity-logs': '/system/activity',
   // print-templates is deliberately absent: invoices of every module print
   // through it, so it must not depend on the Print Designer page.
+}
+
+/**
+ * Resources whose WRITE endpoints are edits of existing rows rather than
+ * creates: recording or sweeping supplier dues changes money that is already
+ * on the books, exactly as its route decorators declare (`edit`, not
+ * `create`). Without this, enforceRbac would demand `create` on a POST whose
+ * UI only checks `edit`.
+ */
+const WRITE_IS_EDIT = new Set(['supplier-dues'])
+
+/** HTTP method → permission action for `enforceRbac`. */
+export function permissionActionFor(method: string, resource: string): PermissionAction {
+  const m = method.toLowerCase()
+  if (m === 'get') return 'view'
+  if (m === 'delete') return 'delete'
+  if (WRITE_IS_EDIT.has(resource)) return 'edit'
+  return m === 'post' ? 'create' : 'edit'
 }
 
 export function enforceRbac(req: Request, res: Response, next: NextFunction) {
@@ -340,9 +405,7 @@ export function enforceRbac(req: Request, res: Response, next: NextFunction) {
   const moduleKey = RESOURCE_MODULE[first]
   if (!moduleKey) return next()
 
-  const method = req.method.toLowerCase()
-  const action: PermissionAction =
-    method === 'get' ? 'view' : method === 'post' ? 'create' : method === 'delete' ? 'delete' : 'edit'
+  const action = permissionActionFor(req.method, first)
 
   computeUserPermissions(userId)
     .then((perms) => {

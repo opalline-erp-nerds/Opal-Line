@@ -23,6 +23,7 @@ import { randomUUID } from 'node:crypto'
 import { db } from './db/client'
 import * as s from './db/schema'
 import { logger } from './logger'
+import { toShopCurrencyAmount } from './shopifyMoney'
 import { resolveReturnIdentity, returnIdentityKey } from './invoiceReturn'
 
 // ─── Vocabulary ─────────────────────────────────────────────────────────────
@@ -1208,23 +1209,45 @@ export async function logRefundSync(entry: {
  * `refunded`; a partial refund leaves the order's existing payment state alone
  * (the money is still mostly collected, and the Sales page's filters are built
  * around paid/pending/refunded only).
+ *
+ * Every refund is normalised to the ORDER's shop currency first: a CAD refund
+ * of an USD order must never be summed against an INR `sales_orders.value`.
+ * A refund whose currency cannot be converted is excluded (and logged) rather
+ * than compared raw.
  */
 export async function reconcileOrderPaymentAfterRefund(orderRef: string): Promise<{ payment: string | null; refunded: number }> {
   if (!db) return { payment: null, refunded: 0 }
   const ref = normalizeOrderRef(orderRef)
   if (!ref) return { payment: null, refunded: 0 }
   const [order] = await db
-    .select({ id: s.salesOrders.id, value: s.salesOrders.value, payment: s.salesOrders.payment, status: s.salesOrders.status })
+    .select({ id: s.salesOrders.id, value: s.salesOrders.value, payment: s.salesOrders.payment, status: s.salesOrders.status, currency: s.salesOrders.currency })
     .from(s.salesOrders)
     .where(eq(s.salesOrders.shopifyId, ref))
     .limit(1)
   if (!order) return { payment: null, refunded: 0 }
 
-  const [row] = await db
-    .select({ total: sql<string>`coalesce(sum(${s.refunds.refundedAmount}), 0)` })
+  const refundRows = await db
+    .select({ amount: s.refunds.refundedAmount, currency: s.refunds.currency, number: s.refunds.number })
     .from(s.refunds)
     .where(and(eq(s.refunds.shopifyOrder, ref), eq(s.refunds.status, 'completed')))
-  const refunded = round2(num(row?.total))
+
+  let refunded = 0
+  const unconverted: string[] = []
+  for (const row of refundRows) {
+    const converted = await toShopCurrencyAmount({ amount: num(row.amount), currency: row.currency, orderCurrency: order.currency })
+    if (!converted.converted) {
+      unconverted.push(`${row.number} (${row.currency ?? 'unknown'})`)
+      continue
+    }
+    refunded += converted.amount
+  }
+  if (unconverted.length > 0) {
+    logger.warn(
+      { orderRef: ref, orderCurrency: order.currency, unconverted },
+      'refunds excluded from the payment reconcile: no exchange rate for their currency',
+    )
+  }
+  refunded = round2(refunded)
   const orderValue = round2(num(order.value))
   if (orderValue > 0 && refunded >= orderValue - 0.01 && order.payment !== 'refunded') {
     await db

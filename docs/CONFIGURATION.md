@@ -89,7 +89,7 @@ only a fallback:
 |---|---|---|
 | `SHOPIFY_STORE_URL` | `your-store` (or full `https://your-store.myshopify.com`) | Store identifier |
 | `SHOPIFY_ACCESS_TOKEN` | `shpat_xxxxxxxxxxxxxxxx` | Custom-app Admin API token |
-| `SHOPIFY_API_VERSION` | `2025-10` | Admin API version |
+| `SHOPIFY_API_VERSION` | `2026-10` | Admin API version (`YYYY-01/04/07/10`; Shopify retires a version 12 months after release) |
 | `SHOPIFY_WEBHOOK_SECRET` | random hex | Verifies `/api/v1/webhooks/shopify` + Flow webhook HMAC |
 | `PUBLIC_BASE_URL` | `https://erp.example.com` | When set, order/product/customer webhooks are **auto-registered** at startup to point here. Unset/localhost is skipped — the order poll covers it |
 | `ORDER_AUTO_SYNC_INTERVAL_SECONDS` | `90` | Background Shopify order pull (30–3600s, `0` disables). Needed because webhooks never reach the desktop app and are dropped while a free-tier server sleeps |
@@ -505,7 +505,7 @@ TRUST_PROXY=               # only behind a reverse proxy
 # ── Shopify (or set in System → Connections) ────────────────────────────
 # SHOPIFY_STORE_URL=your-store
 # SHOPIFY_ACCESS_TOKEN=shpat_xxxxxxxxxxxx
-# SHOPIFY_API_VERSION=2025-10
+# SHOPIFY_API_VERSION=2026-10
 # SHOPIFY_WEBHOOK_SECRET=some-random-hex
 PUBLIC_BASE_URL=           # https://erp.example.com → auto-registers webhooks
 # ORDER_AUTO_SYNC_INTERVAL_SECONDS=90   # background order pull (0 = off)

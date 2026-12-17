@@ -57,6 +57,13 @@ export interface SyncInventory {
 
 export type SyncPriceStatus = 'up-to-date' | 'update' | 'updated' | 'skipped' | 'no-match'
 
+export interface SyncPriceVariantTarget {
+  variantId: number
+  sku: string
+  currentPrice: number
+  targetPrice: number
+}
+
 export interface SyncPrice {
   productId: number
   variantId: number
@@ -66,6 +73,8 @@ export interface SyncPrice {
   currentPrice: number
   targetPrice: number
   status: SyncPriceStatus
+  /** Every mapped variant of the listing (absent for single-variant rows). */
+  variantTargets?: SyncPriceVariantTarget[]
 }
 
 export type SyncResource = 'orders' | 'products' | 'customers' | 'inventory' | 'price'
@@ -73,21 +82,42 @@ export type SyncLogStatus = 'success' | 'failed' | 'skipped'
 
 export interface SyncLogEntry {
   id: string
-  resource: SyncResource
+  /** Display bucket; the DB-backed feed may carry a raw lower-cased entity name. */
+  resource: string
   status: SyncLogStatus
-  count: number
+  /** Absent on rows read from `sync_logs`, which store no per-row count. */
+  count?: number
   time: string
+  /** What operation produced the row (e.g. "Price Update", "Imported"). */
+  action?: string
   message?: string
+}
+
+export interface ShopifyStatusTotals {
+  orders: number
+  products: number
+  variants: number
+  customers: number
+  inventory: number
+  price: number
 }
 
 export interface ShopifyStatus {
   configured: boolean
   store: string | null
   syncing: boolean
-  totals: Record<SyncResource, number>
+  /** DB-backed: survives a backend restart (the old answer was in-memory). */
+  totals: ShopifyStatusTotals
   lastSync: Partial<Record<SyncResource, string>>
   lastError: string | null
+  /** Recent `sync_logs` rows, newest first. */
   logs: SyncLogEntry[]
+  /** Durable outbound push queue. */
+  queue?: { pending: number; failed: number }
+  /** Most recent sync activity of any kind (DB-backed). */
+  lastSyncAt?: string | null
+  /** True when the caller lacks `shopify:view`: shell fields only, no sync data. */
+  restricted?: boolean
 }
 
 export interface SyncResult {
