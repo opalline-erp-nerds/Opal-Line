@@ -28,6 +28,7 @@ const PAYMENT_ALIASES: Record<string, string> = {
   cod: 'Cash on delivery',
   'cash on delivery': 'Cash on delivery',
   card: 'Card',
+  split: 'Split',
   online: 'Online',
   netbanking: 'Net banking',
   'net banking': 'Net banking',

@@ -88,6 +88,19 @@ export interface InvoiceTotalsPreview {
  * Invoice totals mirroring the backend `invoiceTotals`: GST on the subtotal,
  * discount deducted from the grand total, each step rounded to the paisa.
  */
+/**
+ * Header discount plus each line's own discount. Matches the backend
+ * `invoiceDiscountTotal`: negatives count as zero, and the result is the
+ * figure taken off the grand total. It does not change line amounts or GST.
+ */
+export function invoiceDiscountTotal(headerDiscount: number, lineDiscounts: number[]): number {
+  const header = Number.isFinite(headerDiscount) ? Math.max(0, round2(headerDiscount)) : 0
+  const lines = lineDiscounts.reduce((sum, value) => {
+    return sum + (Number.isFinite(value) ? Math.max(0, round2(value)) : 0)
+  }, 0)
+  return round2(header + lines)
+}
+
 export function invoiceTotalsPreview(
   lines: InvoiceLineInput[],
   gstRate: number,

@@ -1,12 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { gstOn, invoiceTotals, roundMoney, splitGstEvenly } from './invoiceTotals'
+import { gstOn, invoiceDiscountTotal, invoiceTotals, roundMoney, splitGstEvenly } from './invoiceTotals'
 
 // Canonical money path for every sales invoice (order-raised, manual,
 // duplicated and edited) and every quotation: GST on the subtotal, discount
 // off the grand total. The invoice screen, the printable HTML and the PDF all
 // render these STORED fields, so these pins are what keep them agreeing with
 // each other.
+
+test('line discounts add to the header discount and never reduce the taxable subtotal', () => {
+  assert.equal(invoiceDiscountTotal(100, [40, -5, 0]), 140)
+  const { gstAmount, grandTotal } = invoiceTotals(1000, 3, invoiceDiscountTotal(100, [40]))
+  assert.equal(gstAmount, 30)
+  assert.equal(grandTotal, 890)
+})
 
 test('GST is charged on the subtotal and the discount comes off the grand total', () => {
   const { gstAmount, grandTotal } = invoiceTotals(2000, 3, 100)

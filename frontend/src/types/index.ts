@@ -1136,6 +1136,10 @@ export interface InvoiceItem {
   makingCharge: number
   tax: number
   amount: number
+  /** Rupee discount on this line. The header discount already includes it. */
+  discount?: number | null
+  /** Hallmark HUID captured when the invoice was raised. */
+  huid?: string | null
   /**
    * The store this line's units were fulfilled from (Phase 4). Present on new
    * invoices that moved stock — a booking line split across stores becomes one

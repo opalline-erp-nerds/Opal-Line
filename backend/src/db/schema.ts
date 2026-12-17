@@ -463,6 +463,15 @@ export const salesInvoiceItems = pgTable('sales_invoice_items', {
   tax: numericNumber('tax'),
   amount: numericNumber('amount'),
   /**
+   * Rupee discount on this line. It does not change the line's taxable amount
+   * or its GST — those stay on the silver-rate / piece-rate formula. The
+   * invoice header stores the sum of these plus the header discount, and that
+   * total is what comes off the grand total. NULL means no line discount.
+   */
+  discount: numericNumber('discount'),
+  /** Hallmark HUID typed at the counter. NULL when the piece has none. */
+  huid: text('huid'),
+  /**
    * Where THIS line's units were fulfilled from (Phase 4, Option A). Written
    * on new invoices whenever this call moved stock — one row per allocated
    * store when a booking line was split across stores — and left NULL on every

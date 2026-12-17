@@ -152,6 +152,22 @@ describe('normalizeInvoiceItems (invoice line pricing)', () => {
     assert.equal(rows[0].tax, 152.85)
   })
 
+  test('line discount and HUID are stored without changing the line amount or tax', () => {
+    const [row] = dbRoutes.normalizeInvoiceItems([
+      { product: 'Ring', sku: 'R1', qty: 1, weight: 10, silverRate: 100, makingCharge: 0, discount: 40, huid: ' abc123 ' },
+    ])
+    assert.equal(row.amount, 1000)
+    assert.equal(row.tax, 30)
+    assert.equal(row.discount, 40)
+    assert.equal(row.huid, 'abc123')
+    const [blank] = dbRoutes.normalizeInvoiceItems([
+      { product: 'Ring', sku: 'R2', qty: 1, weight: 10, silverRate: 100, makingCharge: 0, discount: -5, huid: '   ' },
+    ])
+    assert.equal(blank.amount, 1000)
+    assert.equal(blank.discount, null)
+    assert.equal(blank.huid, null)
+  })
+
   test('a non-3% quotation backs its add-on out at the quotation rate', () => {
     const [row] = quotations.normalizeQuotationItems([
       { product: 'Ring', sku: 'Q-ADD12', qty: 1, weight: 10, silverRate: 100, makingCharge: 0, priceAdjustment: 336 },

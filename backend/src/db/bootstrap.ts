@@ -128,6 +128,18 @@ const INVOICE_VARIANT_DDL: string[] = [
 ]
 
 /**
+ * Line discount and hallmark HUID on a sales invoice item.
+ *
+ * Applied from both createSchema and applyUpgrades. Additive only: existing
+ * lines stay NULL, which means "no line discount" and "no HUID". The line
+ * amount and its GST are not rewritten. No backfill runs.
+ */
+const INVOICE_LINE_DETAIL_DDL: string[] = [
+  `ALTER TABLE sales_invoice_items ADD COLUMN IF NOT EXISTS discount numeric`,
+  `ALTER TABLE sales_invoice_items ADD COLUMN IF NOT EXISTS huid text`,
+]
+
+/**
  * Razorpay payment-link reconciliation state. Applied only from applyUpgrades
  * (which also runs on fresh installs after every table exists): the payments
  * table is created later in createSchema, so running these ALTERs in that
@@ -1060,6 +1072,7 @@ async function createSchema(sql: postgres.Sql): Promise<void> {
     for (const stmt of COLLECTIONS_DDL) await tx.unsafe(stmt)
     for (const stmt of BOOKING_FULFILMENT_DDL) await tx.unsafe(stmt)
     for (const stmt of INVOICE_VARIANT_DDL) await tx.unsafe(stmt)
+    for (const stmt of INVOICE_LINE_DETAIL_DDL) await tx.unsafe(stmt)
 
     // ── Finance ───────────────────────────────────────────────────────────
     await tx.unsafe(`
@@ -1739,6 +1752,7 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
     ...SHOPIFY_OUTBOUND_DDL,
     ...BOOKING_FULFILMENT_DDL,
     ...INVOICE_VARIANT_DDL,
+    ...INVOICE_LINE_DETAIL_DDL,
     ...RAZORPAY_RECONCILIATION_DDL,
       // Quotations carry the same durable variant add-on as invoices. Existing
       // installs need the column too, or a saved add-on is silently dropped.

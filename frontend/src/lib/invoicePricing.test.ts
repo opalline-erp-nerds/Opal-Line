@@ -4,6 +4,7 @@ import {
   lineAmount,
   lineMakingValue,
   lineSilverValue,
+  invoiceDiscountTotal,
   invoiceTotalsPreview,
 } from './invoicePricing'
 
@@ -115,6 +116,17 @@ test('a piece-rate add-on folds into the fixed price before backing out GST', ()
   assert.equal(t.subtotal, 2135.92) // 2200 ÷ 1.03
   assert.equal(t.gstAmount, 64.08)
   assert.equal(t.grandTotal, 2200)
+})
+
+test('a line discount comes off the grand total and leaves the line amount and GST alone', () => {
+  const line = { weight: 10, silverRatePerGram: 100, makingChargePerGram: 0 }
+  assert.equal(lineAmount(line), 1000)
+  assert.equal(invoiceDiscountTotal(100, [40, -5]), 140)
+  const totals = invoiceTotalsPreview([line], 3, invoiceDiscountTotal(100, [40]))
+  assert.equal(totals.subtotal, 1000)
+  assert.equal(totals.gstAmount, 30)
+  assert.equal(totals.discount, 140)
+  assert.equal(totals.grandTotal, 890)
 })
 
 test('a zero add-on never zeroes a line', () => {
