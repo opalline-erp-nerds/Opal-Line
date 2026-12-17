@@ -6,7 +6,7 @@
 // runner reports as a failed file even when every test passed.
 import { describe, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { MODULE_KEYS, SECTION_PATHS, defaultRolePermissions, emptyPermissions, mergePermissions, sanitizePermissions, sectionAllows } from './rbac'
+import { MODULE_KEYS, RESOURCE_MODULE, RESOURCE_PAGE, SECTION_PATHS, defaultRolePermissions, emptyPermissions, mergePermissions, permissionActionFor, sanitizePermissions, sectionAllows } from './rbac'
 
 describe('defaultRolePermissions', () => {
   test('no role except Super Admin ships with any module access', () => {
@@ -141,5 +141,78 @@ describe('sectionAllows', () => {
       },
     })
     assert.equal(sectionAllows(perms, 'purchase', '/purchase/orders', 'view'), false)
+  })
+})
+
+describe('RESOURCE_PAGE mappings', () => {
+  test('every mapped resource points at a grantable page of its own module', () => {
+    // The invariant behind enforceRbac: a page path that is not in the
+    // module's SECTION_PATHS can never have a saved section row, so the
+    // mapping would silently degrade to a module-level check.
+    for (const [resource, page] of Object.entries(RESOURCE_PAGE)) {
+      const moduleKey = RESOURCE_MODULE[resource]
+      assert.ok(moduleKey, `${resource} has a RESOURCE_MODULE entry`)
+      assert.ok(
+        SECTION_PATHS[moduleKey]?.includes(page),
+        `${resource} → ${page} must be a grantable page of ${moduleKey}`,
+      )
+    }
+  })
+
+  test('purchase invoices, supplier dues and suppliers map to their pages', () => {
+    assert.equal(RESOURCE_PAGE['purchase-invoices'], '/purchase/invoices')
+    assert.equal(RESOURCE_PAGE['supplier-dues'], '/reports/supplier-dues')
+    assert.equal(RESOURCE_PAGE['suppliers'], '/suppliers/list')
+    assert.equal(RESOURCE_MODULE['purchase-invoices'], 'purchase')
+    assert.equal(RESOURCE_MODULE['suppliers'], 'purchase')
+    // SupplierDues.tsx gates its Pay button by /reports/supplier-dues, a page
+    // the REPORTS module owns — so the API is enforced through that module and
+    // its section row, while the route keeps the purchase-module gate too.
+    assert.equal(RESOURCE_MODULE['supplier-dues'], 'reports')
+    assert.ok(SECTION_PATHS.reports?.includes('/reports/supplier-dues'))
+    assert.ok(SECTION_PATHS.purchase?.includes('/purchase/invoices'))
+    assert.ok(SECTION_PATHS.purchase?.includes('/suppliers/list'))
+  })
+
+  test('the mapped pages are enforced by sectionAllows the same way the UI reads them', () => {
+    const perms = sanitizePermissions({
+      purchase: {
+        view: true, create: true, edit: true, delete: true,
+        sections: { '/purchase/invoices': { view: false, create: false, edit: false, delete: false } },
+      },
+      reports: {
+        view: true, create: true, edit: true, delete: true,
+        sections: { '/reports/supplier-dues': { view: true, create: false, edit: false, delete: true } },
+      },
+    })
+    // A role denied the Purchase Invoices page cannot read the bill list API.
+    assert.equal(sectionAllows(perms, 'purchase', RESOURCE_PAGE['purchase-invoices']!, 'view'), false)
+    assert.equal(sectionAllows(perms, 'purchase', RESOURCE_PAGE['purchase-invoices']!, 'edit'), false)
+    // Supplier Dues follows its page row under the reports module — the exact
+    // predicate hasPagePermission('/reports/supplier-dues', …) evaluates.
+    assert.equal(sectionAllows(perms, 'reports', RESOURCE_PAGE['supplier-dues']!, 'view'), true)
+    assert.equal(sectionAllows(perms, 'reports', RESOURCE_PAGE['supplier-dues']!, 'edit'), false)
+    // No saved row for the Suppliers list page → the purchase module applies.
+    assert.equal(sectionAllows(perms, 'purchase', RESOURCE_PAGE['suppliers']!, 'delete'), true)
+  })
+})
+
+describe('permissionActionFor', () => {
+  test('keeps the generic method mapping and treats supplier-dues writes as edits', () => {
+    assert.equal(permissionActionFor('GET', 'purchase-invoices'), 'view')
+    assert.equal(permissionActionFor('POST', 'purchase-invoices'), 'create')
+    assert.equal(permissionActionFor('PATCH', 'purchase-invoices'), 'edit')
+    assert.equal(permissionActionFor('DELETE', 'purchase-invoices'), 'delete')
+    assert.equal(permissionActionFor('GET', 'suppliers'), 'view')
+    assert.equal(permissionActionFor('POST', 'suppliers'), 'create')
+    assert.equal(permissionActionFor('post', 'expenses'), 'create', 'case-insensitive, unchanged for other resources')
+    assert.equal(permissionActionFor('delete', 'expenses'), 'delete')
+    // Recording or sweeping supplier dues edits money already on the books:
+    // the route decorators demand `edit`, so enforceRbac must too — a POST
+    // would otherwise demand `create` and lock out every editor.
+    assert.equal(permissionActionFor('GET', 'supplier-dues'), 'view')
+    assert.equal(permissionActionFor('POST', 'supplier-dues'), 'edit')
+    assert.equal(permissionActionFor('PATCH', 'supplier-dues'), 'edit')
+    assert.equal(permissionActionFor('DELETE', 'supplier-dues'), 'delete')
   })
 })

@@ -12,7 +12,7 @@ import {
 import { findProductsBySku, generateUniqueSku, productCodeSettings } from '../lib/skuIdentity'
 import { isGenericSku, migrationWarnings, planSkuMigration, type SkuReferences } from '../lib/skuMigration'
 import { applyInvoiceReturn, aggregateReturnedBySku, nextInvoiceStatus, summarizeReturnLines } from '../invoiceReturn'
-import { computeUserPermissions, isSuperAdminUser, requireAnyPermission, requirePermission, roleGrantsAnyModule } from '../rbac'
+import { computeUserPermissions, isSuperAdminUser, requireAnyPermission, requirePagePermission, requirePermission, roleGrantsAnyModule } from '../rbac'
 import {
   validate,
   recoveryPasswordSchema,
@@ -4665,7 +4665,9 @@ dbRouter.post('/purchase-orders/from-reorder', requirePermission('purchase', 'cr
 // against the payment ledger. A raw row has no balance, and a status that
 // outran its paid amount is exactly how a paid bill quoted its whole value as
 // still owed next to the purchase report calling it paid.
-dbRouter.get('/purchase-invoices', async (req, res) => {
+// Page-scoped: reading the bill list is the /purchase/invoices page's action,
+// so a role denied that page cannot pull the API behind the UI's back.
+dbRouter.get('/purchase-invoices', requirePagePermission('purchase', '/purchase/invoices', 'view'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const { enrichPurchaseInvoices } = await import('../purchases')
@@ -8438,7 +8440,9 @@ dbRouter.get('/supplier-dues/:supplier', requirePermission('purchase', 'view'), 
 
 // Record a supplier payment: writes a ledger row plus per-invoice allocations
 // and advances each invoice's paid amount, so partial payments settle properly.
-dbRouter.post('/supplier-dues/pay', requirePermission('purchase', 'edit'), async (req, res) => {
+// Page-scoped to match SupplierDues.tsx: the Pay button is gated by
+// `hasPagePermission('/reports/supplier-dues', 'edit')`, so the API must be too.
+dbRouter.post('/supplier-dues/pay', requirePermission('purchase', 'edit'), requirePagePermission('reports', '/reports/supplier-dues', 'edit'), async (req, res) => {
   try {
     if (!db) return res.status(503).json({ error: 'Database not configured' })
     const { recordSupplierPayment } = await import('../purchases')
@@ -8453,11 +8457,17 @@ dbRouter.post('/supplier-dues/pay', requirePermission('purchase', 'edit'), async
       allocate,
       ref,
     })
-    if (!result.ok) return res.status(400).json({ error: result.error })
+    // 409 when a `ref` collision tried to reuse an existing payment for a
+    // different supplier or amount; every other validation failure stays 400.
+    if (!result.ok) return res.status(result.status ?? 400).json({ error: result.error })
 
     const actor = actorFromRequest(req)
-    const { postSupplierPaymentJournal } = await import('../accounting/postings')
-    await postSupplierPaymentJournal(result.paymentId, actor.userId ?? null)
+    // An idempotent replay already has its journal — reposting would duplicate
+    // the ledger entry for one payment.
+    if (!result.replayed) {
+      const { postSupplierPaymentJournal } = await import('../accounting/postings')
+      await postSupplierPaymentJournal(result.paymentId, actor.userId ?? null)
+    }
     recordCrud('purchase-invoices', 'Payment recorded', req, {
       supplier: String(req.body?.supplier ?? ''),
       ref: result.ref,

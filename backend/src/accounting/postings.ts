@@ -391,6 +391,11 @@ export async function postSalesReturnJournal(returnId: string, createdBy?: strin
       : await db.select().from(schema.salesInvoices).where(eq(schema.salesInvoices.number, orderKey)).limit(1)
     invoice = byOrder[0] ?? byNumber[0] ?? null
   }
+  // The receivable this return has to cancel: exactly the `grandTotal +
+  // tdsAmount` that the invoice journal debited (above) and outstanding.ts
+  // counts as the invoice total. `returnTotals()` credits that figure on a full
+  // return, so the pro-rata below reverses 100% of GST, TDS and revenue with
+  // no residue — a full credit note lands every account back at zero.
   const base = invoice ? Math.max(amount, 0.01, round2(n(invoice.grandTotal) + n(invoice.tdsAmount))) : amount
   const gstTotal = invoice ? invoiceGstAmount(invoice) : 0
   const gstPortion = invoice ? round2(Math.min(gstTotal, (amount / base) * gstTotal)) : 0

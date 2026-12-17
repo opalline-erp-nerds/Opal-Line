@@ -8,6 +8,7 @@ import {
   applyPageToggle,
   emptyPermissions,
   materializePermissions,
+  moduleForPath,
   pageAllows,
   pagesForModule,
 } from './permissions'
@@ -76,4 +77,41 @@ test('Select all and Remove all cover every module and every sub-section', () =>
     }
   }
   assert.equal(rows, PAGE_SECTIONS.length)
+})
+
+test('Supplier Dues and Purchase Invoices page guards resolve through their own modules', () => {
+  // SupplierDues.tsx gates its Pay button by hasPagePermission(
+  // '/reports/supplier-dues', 'edit'); the backend's route guard must read the
+  // SAME row (that path belongs to the reports module), or the button and the
+  // API would disagree about who may record a payment.
+  assert.equal(moduleForPath('/reports/supplier-dues'), 'reports')
+  assert.equal(moduleForPath('/purchase/invoices'), 'purchase')
+  assert.equal(moduleForPath('/suppliers/list'), 'purchase')
+
+  const perms = emptyPermissions()
+  perms.reports = {
+    view: true,
+    create: true,
+    edit: true,
+    delete: true,
+    sections: { '/reports/supplier-dues': { view: true, create: false, edit: false, delete: true } },
+  }
+  perms.purchase = {
+    view: true,
+    create: true,
+    edit: true,
+    delete: true,
+    sections: { '/purchase/invoices': { view: true, create: true, edit: false, delete: true } },
+  }
+
+  // The Pay button shows only with the page's own Edit row…
+  assert.equal(pageAllows(perms, '/reports/supplier-dues', 'view'), true)
+  assert.equal(pageAllows(perms, '/reports/supplier-dues', 'edit'), false)
+  // …and reading the bill list follows its page row too.
+  assert.equal(pageAllows(perms, '/purchase/invoices', 'view'), true)
+  assert.equal(pageAllows(perms, '/purchase/invoices', 'edit'), false)
+  // A denied page hides only itself: the rest of the module still opens.
+  const denied = applyPageToggle(perms, 'purchase', '/purchase/invoices', 'view')
+  assert.equal(pageAllows(denied, '/purchase/invoices', 'view'), false)
+  assert.equal(pageAllows(denied, '/purchase/orders', 'view'), true)
 })
