@@ -14,6 +14,7 @@ import { accountingApi, dbApi } from '@/lib/api'
 import type { LedgerRow } from '@/lib/api'
 import { exportTable } from '@/lib/export'
 import { DialogFooter } from '@/components/ui/dialog'
+import { Select } from '@/components/ui/select'
 import { AppDialog } from '@/components/ui/app-dialog'
 import type { LedgerEntry } from '@/types'
 import { formatCurrency, formatDate, todayIST } from '@/lib/format'
@@ -465,17 +466,11 @@ export default function LedgerPage() {
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <Label htmlFor="debitAccount">Debit Account</Label>
-                  <select id="debitAccount" value={form.debitAccount} onChange={(e) => setForm((f) => ({ ...f, debitAccount: e.target.value }))} className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm" required>
-                    <option value="">Select account</option>
-                    {accounts.map((account) => <option key={account.id} value={account.id}>{account.code} — {account.name}</option>)}
-                  </select>
+                  <Select id="debitAccount" value={form.debitAccount} onValueChange={(value) => setForm((f) => ({ ...f, debitAccount: value }))} placeholder="Select account" options={accounts.map((account) => ({ value: account.id, label: `${account.code} — ${account.name}` }))} className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm" />
                 </div>
                 <div>
                   <Label htmlFor="creditAccount">Credit Account</Label>
-                  <select id="creditAccount" value={form.creditAccount} onChange={(e) => setForm((f) => ({ ...f, creditAccount: e.target.value }))} className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm" required>
-                    <option value="">Select account</option>
-                    {accounts.map((account) => <option key={account.id} value={account.id}>{account.code} — {account.name}</option>)}
-                  </select>
+                  <Select id="creditAccount" value={form.creditAccount} onValueChange={(value) => setForm((f) => ({ ...f, creditAccount: value }))} placeholder="Select account" options={accounts.map((account) => ({ value: account.id, label: `${account.code} — ${account.name}` }))} className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm" />
                 </div>
               </div>
             )}

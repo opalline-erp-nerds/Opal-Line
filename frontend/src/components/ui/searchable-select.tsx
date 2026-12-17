@@ -112,6 +112,8 @@ export function SearchableSelect({
               <button
                 key={o.value}
                 type="button"
+                role="option"
+                aria-selected={o.value === value && o.value !== ''}
                 onClick={() => {
                   onValueChange(o.value)
                   setOpen(false)

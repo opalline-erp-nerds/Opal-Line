@@ -157,6 +157,8 @@ export function SupplierPicker({
                     <button
                       key={s.id}
                       type="button"
+                      role="option"
+                      aria-selected={s.id === value}
                       onClick={() => {
                         onValueChange(s.id)
                         setOpen(false)
