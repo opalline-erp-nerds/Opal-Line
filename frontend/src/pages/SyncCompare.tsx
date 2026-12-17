@@ -15,6 +15,7 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { shopifyApi, type SyncCompareRow } from '@/lib/api'
+import { useAuth } from '@/auth/auth-context'
 
 const fmt = (n: number | null) => (n == null ? '—' : n.toLocaleString('en-IN'))
 
@@ -48,6 +49,12 @@ function draftFromSeconds(seconds: number): { value: string; unit: IntervalUnit 
 }
 
 export default function SyncComparePage() {
+  const { hasPagePermission } = useAuth()
+  // Full Sync Now POSTs /shopify/products/auto-sync (create); Save Interval and
+  // the per-row Pull are edits. A view-only role never sees those buttons —
+  // the API would only answer 403.
+  const canRunSync = hasPagePermission('/shopify/compare', 'create')
+  const canEdit = hasPagePermission('/shopify/compare', 'edit')
   const [rows, setRows] = useState<SyncCompareRow[]>([])
   const [syncedAt, setSyncedAt] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
@@ -326,29 +333,48 @@ export default function SyncComparePage() {
                   { value: 'hours', label: 'Hours' },
                 ]}
               />
-              <span className="text-xs text-muted-foreground">0 = off · min 1 min when on</span>
-              <Button size="sm" variant="outline" onClick={saveInterval} disabled={autoBusy}>Save Interval</Button>
-              <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                <input
-                  type="checkbox"
-                  checked={removeMissing}
-                  onChange={(e) => setRemoveMissing(e.target.checked)}
-                  disabled={autoBusy}
-                />
-                Remove missing from ERP (manual only)
-              </label>
+              {canEdit ? (
+                <span className="text-xs text-muted-foreground">0 = off · min 1 min when on</span>
+              ) : null}
+              {canEdit ? (
+                <Button size="sm" variant="outline" onClick={saveInterval} disabled={autoBusy}>Save Interval</Button>
+              ) : null}
+              {canRunSync ? (
+                <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={removeMissing}
+                    onChange={(e) => setRemoveMissing(e.target.checked)}
+                    disabled={autoBusy}
+                  />
+                  Remove missing from ERP (manual only)
+                </label>
+              ) : null}
               <Button size="sm" variant="outline" onClick={() => void previewStock()} disabled={autoBusy}>
                 Preview stock push
               </Button>
-              <Button size="sm" variant="outline" onClick={() => void runNow()} disabled={autoBusy}>
-                <RefreshCw className={autoBusy ? 'h-3.5 w-3.5 animate-spin' : 'h-3.5 w-3.5'} /> Full Sync Now
-              </Button>
+              {canRunSync ? (
+                <Button size="sm" variant="outline" onClick={() => void runNow()} disabled={autoBusy}>
+                  <RefreshCw className={autoBusy ? 'h-3.5 w-3.5 animate-spin' : 'h-3.5 w-3.5'} /> Full Sync Now
+                </Button>
+              ) : null}
             </div>
             <p className="text-xs text-muted-foreground">
-              Every <strong>10 minutes</strong> (or whatever interval you save), the sync runs both ways. An ERP edit is
-              pushed to Shopify. A Shopify edit of name, description, price, or stock is written into the ERP when that
-              store edit is newer than a pending ERP change. Orders and customers changed since the last run are pulled
-              in on the same timer. Issued invoices are not rewritten. Set the interval to <strong>10 minutes</strong>.
+              {auto.enabled ? (
+                <>
+                  Every <strong>{auto.intervalLabel}</strong>, the sync runs both ways. An ERP edit is pushed to Shopify.
+                  A Shopify edit of name, description, price, or stock is written into the ERP when that store edit is
+                  newer than a pending ERP change. Orders and customers changed since the last run are pulled in on the
+                  same timer. Issued invoices are not rewritten.
+                </>
+              ) : (
+                <>
+                  Auto-sync is <strong>off</strong> ({auto.intervalLabel}) — nothing runs on a timer until you save an
+                  interval above. Use <strong>Full Sync Now</strong> for a one-off run: an ERP edit is pushed to Shopify,
+                  and a newer Shopify edit of name, description, price, or stock is written into the ERP. Issued
+                  invoices are not rewritten.
+                </>
+              )}{' '}
               Removing products that Shopify no longer lists stays a separate, manual choice.
             </p>
             {stockPreview && stockPreview.samples.length > 0 && (
@@ -454,7 +480,7 @@ export default function SyncComparePage() {
                       <TableCell className="text-right text-sm">{fmt(r.shopifyStock)}</TableCell>
                       <TableCell>{stateBadge(r.state)}</TableCell>
                       <TableCell className="text-right">
-                        {r.localId && r.shopifyId && !['in-sync'].includes(r.state) ? (
+                        {r.localId && r.shopifyId && !['in-sync'].includes(r.state) && canEdit ? (
                           <Button size="sm" variant="outline" onClick={() => void pull(r)} disabled={pulling === r.localId}>
                             <ArrowDownUp className="h-3 w-3" />
                             {pulling === r.localId ? 'Pulling…' : 'Pull'}

@@ -1,8 +1,9 @@
-import { useMemo } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { LogOut, Gem, ShieldCheck } from 'lucide-react'
 import { navSections, sectionForPath } from '@/config/navigation'
 import { useAuth } from '@/auth/auth-context'
+import { shopifyApi } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 
@@ -15,6 +16,25 @@ export function Sidebar({ collapsed, onNavigate }: SidebarProps) {
   const location = useLocation()
   const navigate = useNavigate()
   const { hasPagePermission, currentUser, logout } = useAuth()
+
+  // The chip used to claim "Shopify Connected" unconditionally; it now reads
+  // the shell fields of GET /shopify/status once (available to every signed-in
+  // user) and says what is actually true.
+  const [shopifyChip, setShopifyChip] = useState<'loading' | 'on' | 'off' | 'unknown'>('loading')
+  useEffect(() => {
+    let cancelled = false
+    shopifyApi
+      .getStatus()
+      .then((s) => {
+        if (!cancelled) setShopifyChip(s.configured ? 'on' : 'off')
+      })
+      .catch(() => {
+        if (!cancelled) setShopifyChip('unknown')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   const activeSection = sectionForPath(location.pathname)
 
@@ -66,7 +86,20 @@ export function Sidebar({ collapsed, onNavigate }: SidebarProps) {
       {!collapsed && (
         <div className="mx-4 mt-4 rounded-2xl border border-sidebar-border bg-card px-3.5 py-2.5">
           <p className="text-[11px] font-medium text-sidebar-foreground/70">92.5 Sterling Silver</p>
-          <p className="mt-0.5 text-[11px] text-primary-600">Ecommerce · Shopify Connected</p>
+          <p
+            className={cn(
+              'mt-0.5 text-[11px]',
+              shopifyChip === 'on' ? 'text-primary-600' : 'text-muted-foreground',
+            )}
+          >
+            {shopifyChip === 'on'
+              ? 'Ecommerce · Shopify Connected'
+              : shopifyChip === 'off'
+                ? 'Ecommerce · Shopify not configured'
+                : shopifyChip === 'loading'
+                  ? 'Ecommerce · Checking Shopify…'
+                  : 'Ecommerce · Shopify status unavailable'}
+          </p>
         </div>
       )}
 

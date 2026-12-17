@@ -102,6 +102,19 @@ export interface ShopifyStatusTotals {
   price: number
 }
 
+export interface OrderAutoSyncStatus {
+  running: boolean
+  lastRunAt: string | null
+  nextRunAt: string | null
+  consecutiveFailures: number
+  /** Resolved interval (env/DB precedence applied); 0 = off. */
+  intervalSeconds: number
+  enabled: boolean
+  /** True when `ORDER_AUTO_SYNC_INTERVAL_SECONDS=0` is what switched it off. */
+  hardOffByEnv: boolean
+  lastResult?: { ok: boolean; message?: string } | null
+}
+
 export interface ShopifyStatus {
   configured: boolean
   store: string | null
@@ -116,6 +129,8 @@ export interface ShopifyStatus {
   queue?: { pending: number; failed: number }
   /** Most recent sync activity of any kind (DB-backed). */
   lastSyncAt?: string | null
+  /** Live background order-poll state; null for callers without `shopify:view`. */
+  orderAutoSync?: OrderAutoSyncStatus | null
   /** True when the caller lacks `shopify:view`: shell fields only, no sync data. */
   restricted?: boolean
 }

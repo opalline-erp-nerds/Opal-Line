@@ -100,6 +100,7 @@ export default function ShopifyOrdersPage() {
       subtitle="Orders imported from Shopify, ready to be reconciled with invoices and Razorpay payments."
       resourceLabel="Orders"
       resource="orders"
+      path="/shopify/orders"
       icon={ShoppingBag}
       loader={shopifyApi.getOrders}
       columns={columns}

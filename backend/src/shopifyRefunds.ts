@@ -32,6 +32,7 @@ import { db } from './db/client'
 import * as s from './db/schema'
 import { eq, or, sql } from 'drizzle-orm'
 import { logger } from './logger'
+import { shopifyHttpFetch } from './lib/shopifyHttp'
 import { reverseAward } from './loyalty'
 
 const GRAPHQL_TIMEOUT_MS = 20_000
@@ -788,12 +789,15 @@ export interface ShopifyRefundWebhook {
 }
 
 /** Resolve a Shopify order's `#name` from its numeric id (webhooks carry both, but not always the name). */
-async function orderNameFromShopifyOrderId(orderId: number | string): Promise<string | null> {
+export async function orderNameFromShopifyOrderId(orderId: number | string): Promise<string | null> {
   if (!isConfigured()) return null
   try {
-    const res = await fetch(
+    // Read-only lookup: deadline + bounded transient retries (was a bare
+    // fetch with neither).
+    const res = await shopifyHttpFetch(
       `https://${config.shop}.myshopify.com/admin/api/${config.apiVersion}/orders/${encodeURIComponent(String(orderId))}.json?fields=id,name`,
       { headers: { 'X-Shopify-Access-Token': config.accessToken, Accept: 'application/json' } },
+      { attempts: 3, retry5xx: true, retryNetwork: true, baseDelayMs: 500 },
     )
     if (!res.ok) return null
     const json = (await res.json()) as { order?: { name?: string } }

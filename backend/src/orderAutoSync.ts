@@ -220,8 +220,38 @@ let nextRunAt: string | null = null
 let lastResult: OrderAutoSyncRunResult | null = null
 let consecutiveFailures = 0
 
+/**
+ * Where the scheduler reads its interval from. Defaults to the real
+ * env/DB resolution; tests inject an env-driven one so a scheduler test never
+ * depends on whatever a developer's database happens to store.
+ */
+let resolveIntervalSeconds: () => Promise<number> = () => getOrderSyncIntervalSeconds()
+
+/** @internal test seam — pass null to restore the real resolver. */
+export function __setOrderSyncIntervalResolver(fn: (() => Promise<number>) | null): void {
+  resolveIntervalSeconds = fn ?? (() => getOrderSyncIntervalSeconds())
+}
+
+/**
+ * Interval resolution and its precedence (documented once, here):
+ *
+ *   1. `ORDER_AUTO_SYNC_INTERVAL_SECONDS=0` → hard off. The env value wins over
+ *      EVERYTHING (a stored UI setting cannot re-enable it): no boot pull, no
+ *      ticks, `enabled: false` on the status endpoint.
+ *   2. Otherwise the stored UI setting (`notificationSettings
+ *      .orderAutoSyncIntervalSeconds`) wins over the env value.
+ *   3. Otherwise `ORDER_AUTO_SYNC_INTERVAL_SECONDS` (clamped 30–3600), else 90s.
+ *
+ * A non-zero env value is therefore only a *default*: once the UI has saved an
+ * interval, the stored value drives the scheduler (the env var keeps acting as
+ * the fallback for a fresh install).
+ */
+export function isOrderAutoSyncHardOff(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.ORDER_AUTO_SYNC_INTERVAL_SECONDS?.trim() === '0'
+}
+
 export async function getOrderSyncIntervalSeconds(): Promise<number> {
-  if (process.env.ORDER_AUTO_SYNC_INTERVAL_SECONDS?.trim() === '0') return 0
+  if (isOrderAutoSyncHardOff()) return 0
   try {
     const settings = await readNotificationSettings()
     const stored = settings[ORDER_SYNC_INTERVAL_KEY]
@@ -235,24 +265,27 @@ export async function getOrderSyncIntervalSeconds(): Promise<number> {
 async function tick(generation: number, deps: OrderAutoSyncDeps): Promise<void> {
   if (generation !== schedulerGeneration) return
   timer = null
+  // Read the interval BEFORE running: `0` (env hard-off or the stored setting)
+  // must skip the RUN itself — including the boot catch-up pull — not merely
+  // the reschedule that used to happen afterwards.
+  let seconds = DEFAULT_ORDER_SYNC_INTERVAL_SECONDS
+  try {
+    seconds = await resolveIntervalSeconds()
+  } catch {
+    /* keep the default */
+  }
+  if (seconds <= 0 || generation !== schedulerGeneration) {
+    nextRunAt = null
+    logger.debug('Order auto-sync disabled (interval = 0) — run skipped')
+    return
+  }
+
   lastRunAt = new Date().toISOString()
   lastResult = await runOrderAutoSync(deps)
   if (generation !== schedulerGeneration) return
   consecutiveFailures = lastResult.ok ? 0 : consecutiveFailures + 1
   if (consecutiveFailures > 0 && consecutiveFailures % 5 === 0) {
     logger.error({ consecutiveFailures, reason: lastResult.reason }, 'Order auto-sync has failed repeatedly — check Shopify connectivity')
-  }
-
-  let seconds = DEFAULT_ORDER_SYNC_INTERVAL_SECONDS
-  try {
-    seconds = await getOrderSyncIntervalSeconds()
-  } catch {
-    /* keep the default */
-  }
-  if (seconds <= 0 || generation !== schedulerGeneration) {
-    nextRunAt = null
-    logger.debug('Order auto-sync disabled (interval = 0)')
-    return
   }
   schedule(seconds * 1000, generation, deps)
 }
@@ -266,13 +299,21 @@ function schedule(delayMs: number, generation: number, deps: OrderAutoSyncDeps):
 
 /**
  * Start the timer. Called after secrets are loaded so DB-stored credentials
- * count; a no-op when Shopify is not configured or the interval is 0.
- * `deps` is a test seam that keeps the timer's import off the network.
+ * count; a no-op when Shopify is not configured, when the env hard-off
+ * (`ORDER_AUTO_SYNC_INTERVAL_SECONDS=0`) is set — that must skip the 10s boot
+ * catch-up pull too, or "0 disables" would still import once per restart — or
+ * when a timer already runs. `deps` is a test seam that keeps the timer's
+ * import off the network.
  */
 export function startOrderAutoSync(options?: { startupDelayMs?: number; deps?: OrderAutoSyncDeps }): void {
   if (timer) return
   if (!isConfigured()) {
     logger.debug('Order auto-sync not started — Shopify is not configured')
+    return
+  }
+  if (isOrderAutoSyncHardOff()) {
+    nextRunAt = null
+    logger.debug('Order auto-sync not started — ORDER_AUTO_SYNC_INTERVAL_SECONDS=0 (hard off, no boot pull)')
     return
   }
   const generation = ++schedulerGeneration
@@ -295,4 +336,29 @@ export function getOrderAutoSyncStatus(): {
   consecutiveFailures: number
 } {
   return { running: isOrderAutoSyncRunning(), lastRunAt, nextRunAt, lastResult, consecutiveFailures }
+}
+
+/**
+ * Status shaped for the UI: the scheduler state plus the RESOLVED interval and
+ * whether the env hard-off is what switched it off, so the dashboard can say
+ * "Disabled by ORDER_AUTO_SYNC_INTERVAL_SECONDS=0" instead of guessing from
+ * an absent `nextRunAt`.
+ */
+export async function getOrderAutoSyncPublicStatus(): Promise<{
+  running: boolean
+  lastRunAt: string | null
+  nextRunAt: string | null
+  lastResult: OrderAutoSyncRunResult | null
+  consecutiveFailures: number
+  intervalSeconds: number
+  enabled: boolean
+  hardOffByEnv: boolean
+}> {
+  const intervalSeconds = await resolveIntervalSeconds()
+  return {
+    ...getOrderAutoSyncStatus(),
+    intervalSeconds,
+    enabled: intervalSeconds > 0,
+    hardOffByEnv: isOrderAutoSyncHardOff(),
+  }
 }

@@ -16,10 +16,10 @@ import {
 } from './shopifyCustomerData'
 import type { SilverRateStepLog, SilverRateStepRecord } from './db/schema'
 import type { SyncCustomer, SyncLogEntry, SyncOrder, SyncPrice, SyncProduct, SyncResource, SyncStore } from './types'
-import { CONSTANTS } from './constants'
+import { CONSTANTS, shopifyMaxPages } from './constants'
 import { logger } from './logger'
-import { noteShopifyVersionDrift } from './shopifyApiVersion'
-import { FetchTimeoutError, fetchWithTimeout } from './lib/fetchTimeout'
+import { FetchTimeoutError } from './lib/fetchTimeout'
+import { shopifyHttpFetch } from './lib/shopifyHttp'
 import { recordAudit } from './activity'
 import { listLocationMappings, resolveErpLocationForShopify } from './shopifyLocations'
 import { importedErpStatus } from './shopifyOrderPipeline'
@@ -164,23 +164,42 @@ class ShopifyError extends Error {
   }
 }
 
-const SHOPIFY_REQUEST_TIMEOUT_MS = 20_000
-
-/** Every Admin API call gets a deadline; a timeout becomes a clear 502-class error. */
+/**
+ * Every Admin API call gets a deadline; a timeout becomes a clear 502-class
+ * error. Single attempt — the callers that already retry (shopifyRequest,
+ * the GraphQL clients) keep owning their own loop so retries are never
+ * doubled. `shopifyMutationFetch` below is the retrying variant.
+ */
 async function shopifyFetch(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
   try {
-    const res = await fetchWithTimeout(input, init, SHOPIFY_REQUEST_TIMEOUT_MS, 'Shopify')
-    // Shopify reports the version it actually served in this header; when it
-    // differs from the configured one the store silently fell forward (our
-    // version is retired) or the config is wrong. Log it (rate-limited) so the
-    // drift is visible long before a sunsetting date. Never let the header
-    // read break the call itself (test doubles ship no header map).
-    try {
-      noteShopifyVersionDrift(config.apiVersion, res.headers.get('x-shopify-api-version'))
-    } catch {
-      /* a Response without a usable header map is not a transport failure */
-    }
-    return res
+    return await shopifyHttpFetch(input, init, { attempts: 1 })
+  } catch (err) {
+    if (err instanceof FetchTimeoutError) throw new ShopifyError(err.message, 504)
+    throw err
+  }
+}
+
+/**
+ * A Shopify mutation with bounded transient retries.
+ *
+ * 429 is always safe to replay (Shopify rejected the request before running
+ * it). 5xx and transport errors are replayed only when the caller marks the
+ * mutation safe: a full-document update (orderUpdate) is idempotent, while a
+ * create (draftOrderCreate / draftOrderComplete) must never be replayed after
+ * an ambiguous timeout or it would duplicate work.
+ */
+async function shopifyMutationFetch(
+  input: Parameters<typeof fetch>[0],
+  init?: RequestInit,
+  options: { retry5xx?: boolean; retryNetwork?: boolean; attempts?: number } = {},
+): Promise<Response> {
+  try {
+    return await shopifyHttpFetch(input, init, {
+      attempts: options.attempts ?? 3,
+      baseDelayMs: 500,
+      retry5xx: options.retry5xx ?? false,
+      retryNetwork: options.retryNetwork ?? false,
+    })
   } catch (err) {
     if (err instanceof FetchTimeoutError) throw new ShopifyError(err.message, 504)
     throw err
@@ -390,16 +409,93 @@ export async function testShopifyConnection(overrides?: {
   }
 }
 
-async function paginate<T>(resource: string, initialQuery = '', maxPages = CONSTANTS.SHOPIFY_MAX_PAGES): Promise<T[]> {
+/** One page of a Shopify cursor walk plus whether the walk was cut short. */
+export interface ShopifyPagination<T> {
+  items: T[]
+  /** true when the page cap stopped the walk while Shopify still had a next page. */
+  truncated: boolean
+  pages: number
+  maxPages: number
+}
+
+/**
+ * The most recent truncation, kept so tests (and any caller) can read the
+ * warning that was logged instead of guessing. Cleared by every walk that
+ * completes inside its cap.
+ */
+let lastTruncationRecord: {
+  resource: string
+  message: string
+  pages: number
+  maxPages: number
+  items: number
+  at: string
+} | null = null
+
+export function lastPaginationTruncation(): typeof lastTruncationRecord {
+  return lastTruncationRecord
+}
+
+/** `sync_logs.entity` for a Shopify resource name. */
+function paginationEntity(resource: string): string {
+  const known: Record<string, string> = {
+    products: 'Product',
+    orders: 'Order',
+    customers: 'Customer',
+    inventory_levels: 'Inventory',
+    collects: 'Collection',
+    custom_collections: 'Collection',
+    smart_collections: 'Collection',
+  }
+  return known[resource] ?? resource.charAt(0).toUpperCase() + resource.slice(1)
+}
+
+/**
+ * Walk a Shopify collection resource through its cursor pages.
+ *
+ * The old walk stopped at `SHOPIFY_MAX_PAGES` and returned whatever it had,
+ * so a catalogue larger than the cap lost its tail with no trace. The cap is
+ * now env-tunable (`SHOPIFY_MAX_PAGES`, default 100 pages = 25,000 records,
+ * hard-clamped) and hitting it records an explicit `truncated` result, a
+ * `logger.warn` and a `sync_logs` warning naming the resource and the cap.
+ */
+export async function paginateDetailed<T>(
+  resource: string,
+  initialQuery = '',
+  maxPages = shopifyMaxPages(),
+): Promise<ShopifyPagination<T>> {
+  const cap = Math.max(1, Math.floor(Number(maxPages) || 1))
   const out: T[] = []
   let query = initialQuery
-  for (let page = 0; page < maxPages; page++) {
+  let pages = 0
+  for (let page = 0; page < cap; page++) {
     const res = await shopifyRequest<Record<string, T[]>>(resource, query)
+    pages++
     out.push(...(res.json[resource] ?? []))
-    if (!res.nextPageToken) break
+    if (!res.nextPageToken) {
+      lastTruncationRecord = null
+      return { items: out, truncated: false, pages, maxPages: cap }
+    }
     query = `page_info=${encodeURIComponent(res.nextPageToken)}`
   }
-  return out
+  // Every page in the walk ended with a next cursor, so the cap — not the
+  // store — ended it: records past this point were NOT fetched.
+  const message = `Shopify ${resource} pull stopped at the ${cap}-page cap after ${out.length} records — the rest of the store was not fetched (raise SHOPIFY_MAX_PAGES to reach it)`
+  lastTruncationRecord = { resource, message, pages, maxPages: cap, items: out.length, at: new Date().toISOString() }
+  logger.warn({ resource, truncated: true, pages, maxPages: cap, items: out.length }, 'Shopify pagination cap hit — results truncated')
+  await persistLog({
+    entity: paginationEntity(resource),
+    direction: 'in',
+    action: 'Pull (truncated at page cap)',
+    status: 'skipped',
+    error: message,
+  })
+  return { items: out, truncated: true, pages, maxPages: cap }
+}
+
+async function paginate<T>(resource: string, initialQuery = '', maxPages = shopifyMaxPages()): Promise<T[]> {
+  const result = await paginateDetailed<T>(resource, initialQuery, maxPages)
+  return result.items
 }
 
 export function normalizeProduct(raw: any): SyncProduct {
@@ -2994,7 +3090,7 @@ export async function purgeProducts(): Promise<ShopifyPurgeResult> {
 
   let all: any[] = []
   try {
-    all = await paginate<any>('products', '', CONSTANTS.SHOPIFY_MAX_PAGES * 4)
+    all = await paginate<any>('products', '', shopifyMaxPages() * 4)
   } catch (err) {
     errors.push(err instanceof Error ? err.message : 'Failed to list Shopify products')
   }
@@ -4375,7 +4471,8 @@ export async function createShopifyDraftOrder(payload: DraftOrderPayload): Promi
   }`
 
   try {
-    const res = await shopifyFetch(url, {
+    // 429-only replay: a create must never be duplicated by a late retry.
+    const res = await shopifyMutationFetch(url, {
       method: 'POST',
       headers: {
         'X-Shopify-Access-Token': config.accessToken,
@@ -4425,7 +4522,8 @@ export async function createShopifyDraftOrder(payload: DraftOrderPayload): Promi
     let completionError: string | null = null
 
     try {
-      const completeRes = await shopifyFetch(url, {
+      // Completing is a create too: replay only a rejected (429) request.
+      const completeRes = await shopifyMutationFetch(url, {
         method: 'POST',
         headers: {
           'X-Shopify-Access-Token': config.accessToken,
@@ -4581,23 +4679,29 @@ export async function updateShopifyOrder(payload: ShopifyOrderUpdateInput): Prom
     if (Object.keys(input).length <= 1) return { ok: true, errors: [] }
 
     const url = `https://${config.shop}.myshopify.com/admin/api/${config.apiVersion}/graphql.json`
-    const res = await shopifyFetch(url, {
-      method: 'POST',
-      headers: {
-        'X-Shopify-Access-Token': config.accessToken,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
+    // orderUpdate writes the same document every time — idempotent, so a 5xx
+    // or a dropped connection may be retried safely (unlike the creates).
+    const res = await shopifyMutationFetch(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'X-Shopify-Access-Token': config.accessToken,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          query: `mutation orderUpdate($input: OrderInput!) {
+            orderUpdate(input: $input) {
+              order { id }
+              userErrors { field message }
+            }
+          }`,
+          variables: { input },
+        }),
       },
-      body: JSON.stringify({
-        query: `mutation orderUpdate($input: OrderInput!) {
-          orderUpdate(input: $input) {
-            order { id }
-            userErrors { field message }
-          }
-        }`,
-        variables: { input },
-      }),
-    })
+      { retry5xx: true, retryNetwork: true },
+    )
     const json = (await res.json().catch(() => null)) as
       | {
           data?: { orderUpdate?: { userErrors?: Array<{ field?: string[]; message?: string }> } }
@@ -4836,7 +4940,8 @@ async function importShopifyOrdersUncoalesced(options?: { updatedAtMin?: string 
     const orderQuery = since
       ? `status=any&updated_at_min=${encodeURIComponent(since)}`
       : 'status=any&fulfillment_status=any'
-    const raw = await paginate<any>('orders', orderQuery)
+    const orderPages = await paginateDetailed<any>('orders', orderQuery)
+    const raw = orderPages.items
     const existing = await db
       .select({
         id: schema.salesOrders.id,
@@ -5382,9 +5487,9 @@ async function importShopifyOrdersUncoalesced(options?: { updatedAtMin?: string 
     // Orders the connected shop no longer returns were left behind by an
     // earlier Shopify connection (or deleted in Shopify). Nothing is deleted:
     // tag them so dashboards stop counting them as the connected shop's sales.
-    // Skip the tag when the fetch may have been truncated at the page cap — an
+    // Skip the tag when the fetch was truncated at the page cap - an
     // order beyond the cap is not evidence of a different shop.
-    const fetchComplete = raw.length < CONSTANTS.SHOPIFY_MAX_PAGES * CONSTANTS.SHOPIFY_API_LIMIT
+    const fetchComplete = !orderPages.truncated
     if (fetchComplete && seenInBatch.size > 0) {
       try {
         await db

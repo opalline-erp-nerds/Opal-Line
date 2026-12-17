@@ -9,6 +9,7 @@ import { Badge } from '@/components/ui/badge'
 import { DataTable, type ColumnDef } from '@/components/ui/data-table'
 import { Input } from '@/components/ui/input'
 import { useShopifyResource } from '@/lib/useShopifyResource'
+import { useAuth } from '@/auth/auth-context'
 import type { SyncResource } from '@/types/shopify'
 import { formatDateTime, formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -19,6 +20,8 @@ interface SyncPageProps<TData extends RowData> {
   subtitle: string
   resourceLabel: string
   resource: SyncResource
+  /** Page path this view is rendered under — drives the action gating. */
+  path: string
   icon: LucideIcon
   loader: () => Promise<{ syncedAt: string | null; data: TData[] }>
   columns: ColumnDef<TData>[]
@@ -33,6 +36,7 @@ export function ShopifySyncPage<TData extends RowData>({
   subtitle,
   resourceLabel,
   resource,
+  path,
   icon: Icon,
   loader,
   columns,
@@ -42,6 +46,10 @@ export function ShopifySyncPage<TData extends RowData>({
   actions,
 }: SyncPageProps<TData>) {
   const { data, syncedAt, loading, syncing, error, configured, load, syncNow } = useShopifyResource(resource, loader)
+  const { hasPagePermission } = useAuth()
+  // Sync Now POSTs /shopify/sync (a `create` action): a view-only role must
+  // never see a button that can only answer 403.
+  const canSync = hasPagePermission(path, 'create')
   const [query, setQuery] = useState('')
 
   const filtered = useMemo(() => {
@@ -61,10 +69,12 @@ export function ShopifySyncPage<TData extends RowData>({
             <Button variant="outline" size="sm" onClick={() => load()} disabled={loading || syncing}>
               <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} /> Refresh
             </Button>
-            <Button size="sm" onClick={syncNow} disabled={syncing || loading || !configured}>
-              <RefreshCw className={cn('h-4 w-4', syncing && 'animate-spin')} />
-              {syncing ? 'Syncing...' : 'Sync Now'}
-            </Button>
+            {canSync ? (
+              <Button size="sm" onClick={syncNow} disabled={syncing || loading || !configured}>
+                <RefreshCw className={cn('h-4 w-4', syncing && 'animate-spin')} />
+                {syncing ? 'Syncing...' : 'Sync Now'}
+              </Button>
+            ) : null}
           </>
         }
       />

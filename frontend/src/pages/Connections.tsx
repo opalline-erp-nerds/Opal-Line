@@ -607,6 +607,23 @@ function ConnectionsTab() {
             <p className="text-xs text-muted-foreground">Set PUBLIC_BASE_URL in backend/.env (a public https URL) so Shopify can reach the webhook endpoint.</p>
           )}
 
+          {hooks && (
+            <div className="space-y-1.5 rounded-md border bg-muted/30 p-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-foreground">Shopify Flow endpoint (PII recovery)</span>
+                <Badge variant="success">Flow</Badge>
+              </div>
+              <p className="break-all font-mono text-muted-foreground">{`${window.location.origin}/api/v1/shopify/flow-webhook`}</p>
+              <p className="text-muted-foreground">
+                Sent by a Shopify <strong>Flow workflow</strong>, not by the Admin API, so it is
+                <em> not</em> registered here and never appears in the list above. It requires
+                <code className="mx-1 rounded bg-card px-1 py-0.5">SHOPIFY_WEBHOOK_SECRET</code>
+                — without it the endpoint answers <code className="mx-1 rounded bg-card px-1 py-0.5">503</code>
+                (fail-closed). Setup: <code className="rounded bg-card px-1 py-0.5">docs/shopify-flow-webhook.md</code>.
+              </p>
+            </div>
+          )}
+
           <Button size="sm" variant="outline" onClick={runWebhookRepair} disabled={repairingHooks}>
             {repairingHooks ? <Loader2 className="h-4 w-4 animate-spin" /> : <Webhook className="h-4 w-4" />}
             {repairingHooks ? 'Repairing...' : 'Verify & Repair Webhooks'}

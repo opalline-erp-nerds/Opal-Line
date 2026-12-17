@@ -7,11 +7,30 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/com
 import { Badge } from '@/components/ui/badge'
 import { Separator } from '@/components/ui/separator'
 import { backupApi } from '@/lib/api'
+import { useAuth } from '@/auth/auth-context'
 
 type ImportType = 'customers' | 'orders'
 type Step = 'upload' | 'preview' | 'import' | 'done'
 
 export default function ShopifyDataImportPage() {
+  const { hasPagePermission, hasPermission } = useAuth()
+  // Every action on this page POSTs, so each button is gated at the exact
+  // level its backend route demands (a view-only role must never be offered a
+  // button that can only answer 403):
+  //   Poll Emails → POST /shopify/email-ingest/poll  → shopify:create (index.ts)
+  //   Enrich      → POST /backup/shopify/enrich-*    → shopify:edit floor
+  //                 (same level as shopifyEnrichGuard on POST /shopify/enrich;
+  //                 the routes themselves also accept shopify:create or
+  //                 system:edit via shopifyDataImportGuard, so edit is never
+  //                 wider than the API allows)
+  //   Parse/Import→ POST /backup/shopify/parse-csv, import-* → shopifyDataImportGuard
+  //                 = shopify create|edit OR system:edit
+  const canPoll = hasPagePermission('/shopify/data-import', 'create')
+  const canEnrich = hasPagePermission('/shopify/data-import', 'edit')
+  const canImport =
+    hasPagePermission('/shopify/data-import', 'create') ||
+    hasPagePermission('/shopify/data-import', 'edit') ||
+    hasPermission('system', 'edit')
   const [importType, setImportType] = useState<ImportType>('customers')
   const [step, setStep] = useState<Step>('upload')
   const [csvText, setCsvText] = useState('')
@@ -144,15 +163,17 @@ export default function ShopifyDataImportPage() {
         </CardHeader>
         <CardContent>
           <div className="flex flex-wrap items-center gap-3">
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={busy !== null}
-              onClick={doPollEmails}
-            >
-              {busy === 'email-poll' ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Mail className="h-3.5 w-3.5" />}
-              Poll Emails Now
-            </Button>
+            {canPoll ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busy !== null}
+                onClick={doPollEmails}
+              >
+                {busy === 'email-poll' ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Mail className="h-3.5 w-3.5" />}
+                Poll Emails Now
+              </Button>
+            ) : null}
             <span className="text-xs text-muted-foreground">
               {emailStatus?.configured
                 ? `Mailbox connected: ${emailStatus.mailbox ?? ''} (${emailStatus.host})`
@@ -188,24 +209,33 @@ export default function ShopifyDataImportPage() {
         </CardHeader>
         <CardContent>
           <div className="flex flex-wrap gap-3">
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={busy !== null}
-              onClick={() => doEnrich('customers')}
-            >
-              {busy === 'enrich-customers' ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Users className="h-3.5 w-3.5" />}
-              Enrich Customers
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={busy !== null}
-              onClick={() => doEnrich('orders')}
-            >
-              {busy === 'enrich-orders' ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <ShoppingCart className="h-3.5 w-3.5" />}
-              Enrich Orders
-            </Button>
+            {canEnrich ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busy !== null}
+                onClick={() => doEnrich('customers')}
+              >
+                {busy === 'enrich-customers' ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Users className="h-3.5 w-3.5" />}
+                Enrich Customers
+              </Button>
+            ) : null}
+            {canEnrich ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busy !== null}
+                onClick={() => doEnrich('orders')}
+              >
+                {busy === 'enrich-orders' ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <ShoppingCart className="h-3.5 w-3.5" />}
+                Enrich Orders
+              </Button>
+            ) : null}
+            {!canEnrich ? (
+              <p className="text-xs text-muted-foreground">
+                Enriching needs the Shopify module&apos;s edit permission — ask an admin to grant it on this page.
+              </p>
+            ) : null}
           </div>
           {enrichResult && (
             <div className="mt-3 rounded-lg border border-success-200 bg-success-50 p-3 text-sm">
@@ -260,6 +290,13 @@ export default function ShopifyDataImportPage() {
             <Badge variant={step === 'import' || step === 'done' ? 'default' : 'muted'}>3. Import</Badge>
           </div>
 
+          {!canImport ? (
+            <p className="text-xs text-muted-foreground">
+              Parsing and importing need the Shopify module&apos;s create/edit permission (or System → edit) — ask an
+              admin to grant it on this page.
+            </p>
+          ) : null}
+
           {/* Step 1: Upload */}
           {step === 'upload' && (
             <div className="space-y-3">
@@ -283,10 +320,12 @@ export default function ShopifyDataImportPage() {
                 value={csvText}
                 onChange={(e) => setCsvText(e.target.value)}
               />
-              <Button onClick={parseCSV} disabled={!csvText.trim() || busy !== null}>
-                {busy === 'parse' ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <ArrowRight className="h-3.5 w-3.5" />}
-                Parse & Preview
-              </Button>
+              {canImport ? (
+                <Button onClick={parseCSV} disabled={!csvText.trim() || busy !== null}>
+                  {busy === 'parse' ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <ArrowRight className="h-3.5 w-3.5" />}
+                  Parse & Preview
+                </Button>
+              ) : null}
             </div>
           )}
 
@@ -323,10 +362,12 @@ export default function ShopifyDataImportPage() {
               </div>
               <div className="flex gap-2">
                 <Button variant="outline" size="sm" onClick={reset}>Back</Button>
-                <Button onClick={doImport} disabled={busy !== null}>
-                  {busy === 'import' ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
-                  Import {parsedRows.length} Rows
-                </Button>
+                {canImport ? (
+                  <Button onClick={doImport} disabled={busy !== null}>
+                    {busy === 'import' ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+                    Import {parsedRows.length} Rows
+                  </Button>
+                ) : null}
               </div>
             </div>
           )}

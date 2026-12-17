@@ -1,7 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { ShopifyStatusView } from './ShopifyDashboard'
+import { ShoppingBag } from 'lucide-react'
+import ShopifyDashboardPage, { ShopifyStatusView, SyncNote } from './ShopifyDashboard'
+import { formatIntervalSeconds } from '@/lib/shopifyAutoSync'
+import { ShopifySyncPage } from '@/components/shopify/sync-page'
+import { AuthContext, type AuthContextValue } from '@/auth/auth-context'
 import type { ShopifyStatus } from '@/types/shopify'
 
 // The dashboard's data half, fed the payload GET /api/v1/shopify/status now
@@ -96,4 +100,131 @@ test('the store domain and connection badge come from the shell fields', () => {
   const html = render()
   assert.match(html, />Connected</)
   assert.match(html, /opal-line-test\.myshopify\.com/)
+})
+
+// ── Order auto-sync truthfulness (P1-6) ──────────────────────────────────────
+
+test('a disabled order auto-sync names the env hard-off instead of implying a schedule', () => {
+  const html = render({
+    orderAutoSync: {
+      running: false,
+      lastRunAt: null,
+      nextRunAt: null,
+      consecutiveFailures: 0,
+      intervalSeconds: 0,
+      enabled: false,
+      hardOffByEnv: true,
+    },
+  })
+  assert.match(html, /Order auto-sync: off \(ORDER_AUTO_SYNC_INTERVAL_SECONDS=0\)/, 'the cause is named')
+  assert.doesNotMatch(html, /Order auto-sync: every/, 'no fake schedule')
+})
+
+test('an enabled order auto-sync shows the resolved interval', () => {
+  const html = render({
+    orderAutoSync: {
+      running: false,
+      lastRunAt: '2026-12-17T10:00:00.000Z',
+      nextRunAt: '2026-12-17T10:01:30.000Z',
+      consecutiveFailures: 0,
+      intervalSeconds: 90,
+      enabled: true,
+      hardOffByEnv: false,
+    },
+  })
+  assert.match(html, /Order auto-sync: every 90s/)
+  assert.doesNotMatch(html, /ORDER_AUTO_SYNC_INTERVAL_SECONDS/)
+})
+
+test('no auto-sync field yet → the badge stays out of the way', () => {
+  const html = render({ orderAutoSync: undefined })
+  assert.doesNotMatch(html, /Order auto-sync/)
+})
+
+test('formatIntervalSeconds renders human units', () => {
+  assert.equal(formatIntervalSeconds(0), 'off')
+  assert.equal(formatIntervalSeconds(45), '45s')
+  assert.equal(formatIntervalSeconds(90), '90s')
+  assert.equal(formatIntervalSeconds(900), '15m')
+  assert.equal(formatIntervalSeconds(7200), '2h')
+})
+
+// ── Sync Now feedback (P2-1) ─────────────────────────────────────────────────
+
+test('a refused sync (ok: false) is shown as a clear notice', () => {
+  const html = renderToStaticMarkup(<SyncNote note={{ ok: false, message: 'A sync is already in progress' }} />)
+  assert.match(html, /A sync is already in progress/, 'the refusal reaches the user')
+  assert.match(html, /bg-amber-500\/10/, 'refusals read as a warning, not a success')
+})
+
+test('a confirmed sync reads as a success and no note renders nothing', () => {
+  const ok = renderToStaticMarkup(<SyncNote note={{ ok: true, message: 'Shopify sync complete — 12 products up to date.' }} />)
+  assert.match(ok, /Shopify sync complete/)
+  assert.match(ok, /bg-success-50/)
+  assert.equal(renderToStaticMarkup(<SyncNote note={null} />), '')
+})
+
+// ── View-only action gating (P1-13) ──────────────────────────────────────────
+
+/** Minimal AuthProvider stand-in: `view` always, everything else per grant. */
+function fakeAuth(grant: { create?: boolean; edit?: boolean } = {}): AuthContextValue {
+  return {
+    currentUser: null,
+    permissions: {},
+    permissionsMeta: null,
+    users: [],
+    loading: false,
+    sessionUnavailable: false,
+    login: async () => {},
+    logout: () => {},
+    hasPermission: () => true,
+    hasPagePermission: (_path, action) =>
+      action === 'view' ? true : action === 'create' ? Boolean(grant.create) : Boolean(grant.edit),
+    refresh: async () => {},
+  }
+}
+
+function renderDashboard(grant: { create?: boolean; edit?: boolean } = {}): string {
+  return renderToStaticMarkup(
+    <AuthContext.Provider value={fakeAuth(grant)}>
+      <ShopifyDashboardPage />
+    </AuthContext.Provider>,
+  )
+}
+
+test('a view-only role never sees the dashboard Sync Now button', () => {
+  const html = renderDashboard()
+  assert.doesNotMatch(html, /Sync Now/, 'a view-only click would only 403')
+  assert.match(html, /Refresh/, 'view actions stay available')
+})
+
+test('a create-granted role sees Sync Now', () => {
+  const html = renderDashboard({ create: true })
+  assert.match(html, /Sync Now/)
+})
+
+function renderOrdersSyncPage(grant: { create?: boolean; edit?: boolean } = {}): string {
+  return renderToStaticMarkup(
+    <AuthContext.Provider value={fakeAuth(grant)}>
+      <ShopifySyncPage
+        title="Orders Sync"
+        subtitle="Orders imported from Shopify."
+        resourceLabel="Orders"
+        resource="orders"
+        path="/shopify/orders"
+        icon={ShoppingBag}
+        loader={() => Promise.resolve({ syncedAt: null, data: [] })}
+        columns={[]}
+      />
+    </AuthContext.Provider>,
+  )
+}
+
+test('the shared sync page gates Sync Now on the page create grant', () => {
+  const viewOnly = renderOrdersSyncPage()
+  assert.doesNotMatch(viewOnly, /Sync Now/, 'view-only: no button that can only 403')
+  assert.match(viewOnly, /Refresh/, 'Refresh is a view action')
+
+  const editor = renderOrdersSyncPage({ create: true })
+  assert.match(editor, /Sync Now/)
 })
