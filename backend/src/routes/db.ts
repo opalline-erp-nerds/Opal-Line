@@ -1693,6 +1693,50 @@ dbRouter.get('/suppliers/:id/ledger', requirePermission('purchase', 'view'), asy
     res.status(500).json({ error: 'Failed to load supplier ledger' })
   }
 })
+/** Bills and returns for one supplier, one row per product line. */
+dbRouter.get('/suppliers/:id/purchases', requirePermission('purchase', 'view'), async (req, res) => {
+  if (!requireDb(res)) return
+  try {
+    const { buildSupplierStatement } = await import('../supplierPurchases')
+    const id = routeParam(req.params.id)
+    const [supplier] = await db!.select().from(s.suppliers).where(eq(s.suppliers.id, id)).limit(1)
+    if (!supplier) return res.status(404).json({ error: 'Supplier not found' })
+    const key = String(supplier.name ?? '').trim().toLowerCase()
+    const [invoices, returns, payments] = await Promise.all([
+      db!.select().from(s.purchaseInvoices).where(sql`lower(trim(${s.purchaseInvoices.supplier})) = ${key}`),
+      db!.select().from(s.purchaseReturns).where(sql`lower(trim(${s.purchaseReturns.supplier})) = ${key}`),
+      db!.select().from(s.supplierPayments).where(sql`lower(trim(${s.supplierPayments.supplier})) = ${key}`),
+    ])
+    const invoiceIds = invoices.map((row) => row.id)
+    const returnIds = returns.map((row) => row.id)
+    const paymentIds = payments.map((row) => row.id)
+    const [items, returnItems, allocations] = await Promise.all([
+      invoiceIds.length
+        ? db!.select().from(s.purchaseInvoiceItems).where(inArray(s.purchaseInvoiceItems.invoiceId, invoiceIds))
+        : Promise.resolve([]),
+      returnIds.length
+        ? db!.select().from(s.purchaseReturnItems).where(inArray(s.purchaseReturnItems.returnId, returnIds))
+        : Promise.resolve([]),
+      paymentIds.length
+        ? db!.select().from(s.supplierPaymentAllocations).where(inArray(s.supplierPaymentAllocations.paymentId, paymentIds))
+        : Promise.resolve([]),
+    ])
+    res.json({
+      supplier: {
+        id: supplier.id,
+        name: supplier.name,
+        phone: supplier.phone ?? '',
+        gstin: supplier.gstin ?? null,
+        address: supplier.address ?? '',
+        status: supplier.status === 'inactive' ? 'inactive' : 'active',
+      },
+      ...buildSupplierStatement({ invoices, items, returns, returnItems, payments, allocations }),
+    })
+  } catch (err) {
+    logger.error({ err }, 'Supplier purchases failed')
+    res.status(500).json({ error: 'Failed to load supplier purchases' })
+  }
+})
 dbRouter.get('/suppliers/unmatched-products', requirePermission('purchase', 'view'), async (_req, res) => {
   if (!requireDb(res)) return
   try {

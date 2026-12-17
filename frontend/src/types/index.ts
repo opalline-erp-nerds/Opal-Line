@@ -1494,6 +1494,80 @@ export interface SupplierSummary {
   suppliers: SupplierBalance[]
 }
 
+/** One saved product line on a supplier bill. Purity and making charge are not stored. */
+export interface SupplierViewPurchaseLine {
+  invoiceId: string
+  billNo: string
+  date: string | null
+  status: string
+  product: string
+  sku: string
+  qty: number
+  weight: number
+  purity: null
+  rate: number
+  makingCharge: null
+  taxable: number
+  cgst: number
+  sgst: number
+  igst: number
+  gstType: 'IGST' | 'CGST + SGST' | ''
+  total: number
+  returnedQty: number
+  paid: number
+  balance: number
+}
+
+export interface SupplierViewReturnLine {
+  returnId: string
+  returnNo: string
+  date: string | null
+  status: string
+  counts: boolean
+  invoiceNumber: string
+  product: string
+  sku: string
+  qty: number
+  weight: number
+  reason: null
+  amount: number
+}
+
+export interface SupplierViewPayment {
+  paymentId: string
+  date: string | null
+  invoiceNumber: string
+  mode: string
+  reference: string
+  amount: number
+}
+
+export interface SupplierPurchases {
+  supplier: {
+    id: string
+    name: string
+    phone: string
+    gstin: string | null
+    address: string
+    status: 'active' | 'inactive'
+  }
+  purchases: SupplierViewPurchaseLine[]
+  returns: SupplierViewReturnLine[]
+  payments: SupplierViewPayment[]
+  summary: {
+    totalPurchase: number
+    totalReturn: number
+    netPurchase: number
+    totalPaid: number
+    outstanding: number
+    supplierCredit: boolean
+    purchasedQty: number
+    purchasedWeight: number
+    returnedQty: number
+    returnedWeight: number
+  }
+}
+
 export interface SupplierLedgerLine {
   date: string | null
   kind: 'opening' | 'invoice' | 'payment' | 'return'

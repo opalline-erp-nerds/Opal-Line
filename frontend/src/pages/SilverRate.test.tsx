@@ -53,9 +53,12 @@ test('three compact cards render with a badge, one line and one action', () => {
   assert.doesNotMatch(html, />Scheduled rate changes</)
 })
 
-test('amber rate-source banner only renders when the source is known-missing', () => {
-  // autoStatus starts unknown (the fetch runs in an effect), so no banner yet.
-  assert.doesNotMatch(renderPage(), /Rate source not configured/)
+test('rate-source warning banner is not rendered', () => {
+  // The spot-rate API is optional and may be configured later; the page must
+  // not nag about a missing source.
+  const html = renderPage()
+  assert.doesNotMatch(html, /Rate source not configured/)
+  assert.doesNotMatch(html, /SILVER_RATE_API_URL/)
 })
 
 test('history table wraps in an overflow container with the slim columns', () => {
