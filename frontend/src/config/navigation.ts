@@ -20,7 +20,6 @@ import {
   LayoutDashboard,
   ListOrdered,
   Package,
-  PackagePlus,
   Plug,
   PackageSearch,
   PackageX,
@@ -130,7 +129,6 @@ export const navSections: NavSection[] = [
     path: '/products',
     icon: Gem,
     items: [
-      { title: 'Add product', path: '/products/new', icon: PackagePlus },
       { title: 'Product list', path: '/products', icon: Gem },
       { title: 'Collections & categories', path: '/products/collections', icon: Layers },
       { title: 'QR labels', path: '/products/labels', icon: QrCode },
