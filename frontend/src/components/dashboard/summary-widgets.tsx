@@ -30,6 +30,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { OrderSummaryBarChart, StatusDonutChart, WidgetBarChart } from '@/components/charts/dashboard-widget-charts'
 import { SERIES_COLORS } from '@/components/charts/chart-theme'
 import { StatusPill } from '@/components/ui/status-pill'
+import { Select } from '@/components/ui/select'
 import { humanizeStatus } from '@/lib/status'
 import { compactCurrency, formatDate, formatDateTime, formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -149,16 +150,17 @@ export function OrderSummaryCard() {
           >
             <ChevronRight className="h-4 w-4" />
           </Button>
-          <select
+          <Select
             aria-label="Order summary grain"
             value={grain}
-            onChange={(e) => setGrain(e.target.value as 'week' | 'month' | 'year')}
-            className="h-9 rounded-full border border-border bg-card px-3 text-xs font-medium text-foreground shadow-sm focus:outline-none focus:ring-2 focus:ring-ring/30"
-          >
-            <option value="week">Week</option>
-            <option value="month">Month</option>
-            <option value="year">Year</option>
-          </select>
+            onValueChange={(value) => setGrain(value as 'week' | 'month' | 'year')}
+            options={[
+              { value: 'week', label: 'Week' },
+              { value: 'month', label: 'Month' },
+              { value: 'year', label: 'Year' },
+            ]}
+            className="h-9 w-auto rounded-full border border-border bg-card px-3 text-xs font-medium text-foreground shadow-sm focus:outline-none focus:ring-2 focus:ring-ring/30"
+          />
         </div>
       </CardHeader>
       <CardContent>

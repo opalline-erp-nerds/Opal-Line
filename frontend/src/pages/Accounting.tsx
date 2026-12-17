@@ -22,6 +22,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
+import { Select } from '@/components/ui/select'
 import { Label } from '@/components/ui/label'
 import { Separator } from '@/components/ui/separator'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
@@ -298,9 +299,7 @@ function TransactionsTab() {
           <RangeFilters dateFrom={dateFrom} dateTo={dateTo} onFrom={setDateFrom} onTo={setDateTo} />
           <div className="space-y-1">
             <Label className="text-xs text-muted-foreground">Source</Label>
-            <select value={source} onChange={(event) => setSource(event.target.value as 'all' | 'shopify' | 'erp')} className={selectClass}>
-              <option value="all">All</option><option value="shopify">Shopify</option><option value="erp">ERP</option>
-            </select>
+            <Select value={source} onValueChange={(value) => setSource(value as 'all' | 'shopify' | 'erp')} className={selectClass} options={[{ value: 'all', label: 'All' }, { value: 'shopify', label: 'Shopify' }, { value: 'erp', label: 'ERP' }]} />
           </div>
           <Button variant="outline" size="sm" onClick={load}>Refresh</Button>
           <div className="ml-auto text-xs text-muted-foreground">{rows.length} transactions</div>
@@ -646,10 +645,7 @@ function JournalEntriesTab() {
             <div key={line.key} className="flex flex-wrap items-end gap-3">
               <div className="space-y-1 flex-1 min-w-[220px]">
                 <Label className="text-xs text-muted-foreground">Account</Label>
-                <select value={line.accountId} onChange={(event) => updateLine(index, { accountId: event.target.value })} className={`${selectClass} w-full`}>
-                  <option value="">Select account</option>
-                  {accounts.map((account) => <option key={account.id} value={account.id}>{account.code} — {account.name}</option>)}
-                </select>
+                <Select value={line.accountId} onValueChange={(value) => updateLine(index, { accountId: value })} placeholder="Select account" options={accounts.map((account) => ({ value: account.id, label: `${account.code} — ${account.name}` }))} className={`${selectClass} w-full`} />
               </div>
               <div className="space-y-1"><Label className="text-xs text-muted-foreground">Debit</Label><Input type="number" min="0" step="0.01" value={line.debit} onChange={(event) => updateLine(index, { debit: event.target.value })} className="w-[130px]" /></div>
               <div className="space-y-1"><Label className="text-xs text-muted-foreground">Credit</Label><Input type="number" min="0" step="0.01" value={line.credit} onChange={(event) => updateLine(index, { credit: event.target.value })} className="w-[130px]" /></div>
@@ -666,7 +662,7 @@ function JournalEntriesTab() {
       <Card>
         <CardContent className="flex flex-wrap items-end gap-3 p-4">
           <RangeFilters dateFrom={dateFrom} dateTo={dateTo} onFrom={setDateFrom} onTo={setDateTo} />
-          <div className="space-y-1"><Label className="text-xs text-muted-foreground">Source</Label><select value={source} onChange={(event) => setSource(event.target.value as typeof source)} className={selectClass}><option value="all">All</option><option value="shopify">Shopify</option><option value="erp">ERP</option><option value="manual">Manual</option><option value="system">System</option></select></div>
+          <div className="space-y-1"><Label className="text-xs text-muted-foreground">Source</Label><Select value={source} onValueChange={(value) => setSource(value as typeof source)} className={selectClass} options={[{ value: 'all', label: 'All' }, { value: 'shopify', label: 'Shopify' }, { value: 'erp', label: 'ERP' }, { value: 'manual', label: 'Manual' }, { value: 'system', label: 'System' }]} /></div>
           <div className="space-y-1"><Label className="text-xs text-muted-foreground">Search</Label><Input value={searchInput} onChange={(event) => setSearchInput(event.target.value)} placeholder="ref / entry / account" className="w-[180px]" /></div>
           <Button variant="outline" size="sm" onClick={load}>Apply</Button>
           <div className="ml-auto text-xs text-muted-foreground">{entries.length} entries</div>
