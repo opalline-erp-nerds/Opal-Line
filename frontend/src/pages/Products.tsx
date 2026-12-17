@@ -479,7 +479,7 @@ export default function ProductsPage() {
         actions={
           <div className="flex flex-wrap gap-2">
             <Button size="sm" onClick={() => setAddOpen(true)}>
-              <Plus className="h-4 w-4" /> Add product
+              <Plus className="h-4 w-4" /> Add
             </Button>
             <Button variant="outline" size="sm" onClick={() => pushProducts()} disabled={pushing || syncing}>
               <Upload className={cn('h-3.5 w-3.5', pushing && 'animate-pulse')} /> <span className="hidden sm:inline">{pushing ? 'Pushing...' : 'Push to Shopify'}</span><span className="sm:hidden">Push</span>

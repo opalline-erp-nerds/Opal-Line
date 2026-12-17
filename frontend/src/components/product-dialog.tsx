@@ -1397,8 +1397,8 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
                   options={collectionSelectOptions}
                   value={categoryFieldValue}
                   onValueChange={commitCollection}
-                  placeholder="Select a category…"
-                  createLabel="Add category"
+                  placeholder="Select a collection…"
+                  createLabel="Add collection"
                   className={CONTROL}
                 />
               </Field>
@@ -1562,6 +1562,10 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
                 )}
               </div>
               {hasVariants ? (
+                <div className="space-y-1">
+                  <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                    {variants.length} variant{variants.length === 1 ? '' : 's'}
+                  </p>
                 <div className="max-h-[92px] overflow-auto rounded-md border">
                   <table className="w-full text-[11px]">
                     <thead>
@@ -1611,6 +1615,7 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
                       ))}
                     </tbody>
                   </table>
+                </div>
                 </div>
               ) : null}
             </div>
