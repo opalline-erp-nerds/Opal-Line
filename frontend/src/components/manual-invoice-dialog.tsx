@@ -18,29 +18,8 @@ import type { Invoice, Product } from '@/types'
 /** Sentinel: the line's product is typed by hand, not picked from the catalogue. */
 const CUSTOM_SKU = '__custom__'
 
-/** One editable line in the manual-invoice form. */
-interface DraftLine {
-  product: string
-  sku: string
-  /** Catalogue row the line points at — empty on a hand-typed line. */
-  productId: string
-  /** The exact variant when the picked row was one; '' = the product itself. */
-  variantId: string
-  qty: string
-  /** Per-PIECE net weight in grams (from the catalogue). */
-  netWeight: string
-  /** Making charge PER GRAM (from the catalogue, editable). */
-  makingCharge: string
-  /**
-   * Fixed GST-inclusive ₹/pc when the picked row is a Piece Rate product,
-   * else ''. A line carrying it bills `fixed × qty ÷ 1.03 + addOn × qty` and
-   * never touches the silver maths — `applyPieceRateItems` applies this
-   * server-side.
-   */
-  pieceRate: string
-  /** EX-GST variant "Add to price (₹)" snapshotted from the picked row. */
-  priceAdjustment: string
-}
+/** One editable line. Stock, discount and HUID live on the shared scan line. */
+type DraftLine = InvoiceDraftLine
 
 function emptyLine(): DraftLine {
   return emptyInvoiceLine()
@@ -273,20 +252,22 @@ export function ManualInvoiceDialog({
   }
 
   const totals = useMemo(() => {
-    const priced = lines
-      .filter((l) => l.sku.trim() !== '' || l.product.trim() !== '')
-      .map((l) => ({
-        weight: lineTotalWeight(l),
-        silverRatePerGram: ratePerGram,
-        makingChargePerGram: Number(l.makingCharge) || 0,
-        // A Piece Rate line bills fixed × qty ÷ 1.03 + addOn × qty; weight and
-        // rates are ignored there (the server applies the same rule).
-        pieceRate: isPieceRateLine(l) ? Number(l.pieceRate) : undefined,
-        qty: Math.max(1, Math.floor(Number(l.qty) || 1)),
-        priceAdjustment: Number(l.priceAdjustment) || 0,
-      }))
-    return invoiceTotalsPreview(priced, Number(form.gst) || 0, Number(form.discount) || 0)
-  }, [lines, form.gst, form.discount, ratePerGram])
+    const filled = lines.filter((l) => l.sku.trim() !== '' || l.product.trim() !== '')
+    const priced = filled.map((l) => ({
+      weight: lineTotalWeight(l),
+      silverRatePerGram: ratePerGram,
+      makingChargePerGram: Number(l.makingCharge) || 0,
+      // A Piece Rate line bills fixed × qty ÷ 1.03 + addOn × qty; weight and
+      // rates are ignored there (the server applies the same rule).
+      pieceRate: isPieceRateLine(l) ? Number(l.pieceRate) : undefined,
+      qty: Math.max(1, Math.floor(Number(l.qty) || 1)),
+      priceAdjustment: Number(l.priceAdjustment) || 0,
+    }))
+    const discount = invoiceDiscountTotal(0, filled.map((l) => Number(l.discount) || 0))
+    return invoiceTotalsPreview(priced, Number(form.gst) || 0, discount)
+  }, [lines, form.gst, ratePerGram])
+
+  const stockError = useMemo(() => invoiceStockError(lines), [lines])
 
   const submit = async () => {
     const customer = form.customer.trim()
