@@ -181,7 +181,6 @@ describe('normalizeInvoiceItems (invoice line pricing)', () => {
     assert.equal(blank.huid, null)
   })
 
-  test('a non-3% quotation backs its add-on out at the quotation rate', () => {
   test('a non-3% quotation adds the ex-GST add-on directly to the taxable amount', () => {
     const [row] = quotations.normalizeQuotationItems([
       { product: 'Ring', sku: 'Q-ADD12', qty: 1, weight: 10, silverRate: 100, makingCharge: 0, priceAdjustment: 336 },
