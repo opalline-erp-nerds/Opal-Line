@@ -41,8 +41,8 @@ function newState(hasPriceDiff: boolean, hasStockDiff: boolean): string {
   return 'in-sync'
 }
 
-export async function compareProductsWithShopify(): Promise<{ ok: boolean; rows: ProductSyncRow[]; syncedAt: string | null; error?: string }> {
-  if (!isConfigured()) return { ok: false, rows: [], syncedAt: null, error: 'Shopify is not configured' }
+export async function compareProductsWithShopify(): Promise<{ ok: boolean; rows: ProductSyncRow[]; syncedAt: string | null; error?: string; configured?: boolean }> {
+  if (!isConfigured()) return { ok: true, rows: [], syncedAt: null, configured: false }
   if (!db) return { ok: false, rows: [], syncedAt: null, error: 'Database is not configured' }
 
   // Fresh catalog fetch using the sync pipeline (ensureSynced refreshes the

@@ -1,4 +1,5 @@
 import { config, isConfigured } from './config'
+import { shopifyHttpFetch } from './lib/shopifyHttp'
 import { getRawClient } from './db/client'
 import {
   isPlaceholderName,
@@ -43,15 +44,20 @@ async function graphqlRequest<T>(query: string, variables?: Record<string, any>)
 
   const url = `https://${config.shop}.myshopify.com/admin/api/${config.apiVersion}/graphql.json`
   try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'X-Shopify-Access-Token': config.accessToken,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
+    // Read-only query: a timeout, a 429 or a 5xx may all be retried safely.
+    const res = await shopifyHttpFetch(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'X-Shopify-Access-Token': config.accessToken,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ query, variables }),
       },
-      body: JSON.stringify({ query, variables }),
-    })
+      { attempts: 3, retry5xx: true, retryNetwork: true, baseDelayMs: 500 },
+    )
 
     if (!res.ok) {
       logger.error({ status: res.status }, 'Shopify GraphQL request failed')

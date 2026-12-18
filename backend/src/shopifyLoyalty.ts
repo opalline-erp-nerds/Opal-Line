@@ -4,6 +4,7 @@ import { db } from './db/client'
 import * as s from './db/schema'
 import { config, isConfigured } from './config'
 import { logger } from './logger'
+import { shopifyHttpFetch } from './lib/shopifyHttp'
 import {
   earnForShopifyOrder,
   getBalance,
@@ -65,7 +66,12 @@ async function adminGraphQL<T>(query: string, variables: Record<string, unknown>
       }
       if (!res.ok) {
         lastError = `Shopify responded HTTP ${res.status}`
-        if (res.status >= 500) continue
+        if (res.status >= 500) {
+          // Bounded backoff: the old `continue` retried instantly and burned
+          // every attempt in a tight loop.
+          await new Promise((resolve) => setTimeout(resolve, Math.min(8000, 500 * 2 ** attempt)))
+          continue
+        }
         return { ok: false, error: lastError }
       }
       const json = (await res.json()) as {
@@ -504,7 +510,12 @@ export async function readShopifyLoyaltyBalance(shopifyId: string): Promise<{ ok
   const keys = loyaltyMetafieldKeys(cfg)
   const url = `https://${config.shop}.myshopify.com/admin/api/${config.apiVersion}/customers/${encodeURIComponent(shopifyId)}/metafields.json?namespace=${encodeURIComponent(cfg.metafieldNamespace)}`
   try {
-    const res = await fetch(url, { headers: { 'X-Shopify-Access-Token': config.accessToken } })
+    // Read-only: deadline + bounded transient retries (was a bare fetch).
+    const res = await shopifyHttpFetch(
+      url,
+      { headers: { 'X-Shopify-Access-Token': config.accessToken } },
+      { attempts: 3, retry5xx: true, retryNetwork: true, baseDelayMs: 500 },
+    )
     if (!res.ok) return { ok: false, value: null, error: `Shopify responded HTTP ${res.status}` }
     const json = (await res.json()) as { metafields?: Array<{ key?: string; value?: string }> }
     const found = (json.metafields ?? []).find((m) => m.key === keys.points)

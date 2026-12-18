@@ -7,7 +7,11 @@ import {
   MIN_ORDER_SYNC_INTERVAL_SECONDS,
   ORDER_SYNC_OVERLAP_MS,
   __resetOrderAutoSyncState,
+  __setOrderSyncIntervalResolver,
+  getOrderAutoSyncPublicStatus,
   getOrderAutoSyncStatus,
+  getOrderSyncIntervalSeconds,
+  isOrderAutoSyncHardOff,
   orderSyncUpdatedAtMin,
   parseOrderSyncIntervalSeconds,
   runOrderAutoSync,
@@ -228,19 +232,27 @@ describe('order auto-sync scheduler', () => {
     __resetOrderAutoSyncState()
     config.shop = 'test-store.myshopify.com'
     config.accessToken = 'shpat_test'
-    // One tick only: tick() sees 0 and does not schedule another.
+    // Hard off by default in this block: the env value must skip the boot
+    // pull AND every tick (tests that need a schedule opt in with '60').
     process.env.ORDER_AUTO_SYNC_INTERVAL_SECONDS = '0'
+    // Env-driven interval so a scheduler test never depends on whatever a
+    // developer's database stores (the real resolver reads the settings row).
+    __setOrderSyncIntervalResolver(async () =>
+      isOrderAutoSyncHardOff() ? 0 : Number(process.env.ORDER_AUTO_SYNC_INTERVAL_SECONDS ?? 90),
+    )
   })
 
   // Restore the mutable config/env so other test files are unaffected.
   function restore() {
     config.shop = previous.shop
     config.accessToken = previous.accessToken
+    __setOrderSyncIntervalResolver(null)
     if (previous.interval === undefined) delete process.env.ORDER_AUTO_SYNC_INTERVAL_SECONDS
     else process.env.ORDER_AUTO_SYNC_INTERVAL_SECONDS = previous.interval
   }
 
   test('a tick uses the injected importer and publishes its status', async () => {
+    process.env.ORDER_AUTO_SYNC_INTERVAL_SECONDS = '60'
     const h = harness()
     try {
       startOrderAutoSync({ startupDelayMs: 5, deps: h.deps })
@@ -249,9 +261,70 @@ describe('order auto-sync scheduler', () => {
       const status = getOrderAutoSyncStatus()
       assert.equal(h.imports.length, 1, 'exactly one scheduled run')
       assert.equal(status.lastResult?.ok, true)
-      assert.equal(status.nextRunAt, null, 'interval 0 does not schedule another tick')
+      assert.ok(status.nextRunAt, 'a live interval schedules the next tick')
     } finally {
       stopOrderAutoSync()
+      restore()
+    }
+  })
+
+  test('ORDER_AUTO_SYNC_INTERVAL_SECONDS=0 skips the boot pull entirely', async () => {
+    // The old scheduler still ran the 10s catch-up pull once per restart, so
+    // "0 disables" was only half true — the dashboard could show a fresh
+    // import right after an operator turned auto-sync off.
+    const h = harness()
+    try {
+      startOrderAutoSync({ startupDelayMs: 5, deps: h.deps })
+      await new Promise((resolve) => setTimeout(resolve, 80))
+      assert.equal(h.imports.length, 0, 'no boot pull when the env hard-off is set')
+      assert.equal(getOrderAutoSyncStatus().nextRunAt, null, 'nothing is scheduled')
+      assert.equal(getOrderAutoSyncStatus().lastResult, null, 'no run ever happened')
+    } finally {
+      stopOrderAutoSync()
+      restore()
+    }
+  })
+
+  test('flipping the env to 0 between schedule and tick skips that run too', async () => {
+    process.env.ORDER_AUTO_SYNC_INTERVAL_SECONDS = '60'
+    const h = harness()
+    try {
+      startOrderAutoSync({ startupDelayMs: 40, deps: h.deps })
+      assert.ok(getOrderAutoSyncStatus().nextRunAt, 'scheduled while enabled')
+      process.env.ORDER_AUTO_SYNC_INTERVAL_SECONDS = '0'
+      await new Promise((resolve) => setTimeout(resolve, 90))
+      assert.equal(h.imports.length, 0, 'the tick re-reads the interval before running')
+      assert.equal(getOrderAutoSyncStatus().nextRunAt, null, 'and stops scheduling')
+    } finally {
+      stopOrderAutoSync()
+      restore()
+    }
+  })
+
+  test('the public status reports the resolved interval and the env hard-off', async () => {
+    try {
+      const off = await getOrderAutoSyncPublicStatus()
+      assert.equal(off.enabled, false)
+      assert.equal(off.intervalSeconds, 0)
+      assert.equal(off.hardOffByEnv, true, 'the UI can name the env var as the cause')
+
+      process.env.ORDER_AUTO_SYNC_INTERVAL_SECONDS = '120'
+      const on = await getOrderAutoSyncPublicStatus()
+      assert.equal(on.enabled, true)
+      assert.equal(on.intervalSeconds, 120)
+      assert.equal(on.hardOffByEnv, false)
+    } finally {
+      restore()
+    }
+  })
+
+  test('the real interval resolver short-circuits on the env hard-off', async () => {
+    // The precedence rule that makes "0 disables" deterministic: the env
+    // check runs BEFORE the settings-row read, so no database is involved.
+    process.env.ORDER_AUTO_SYNC_INTERVAL_SECONDS = '0'
+    try {
+      assert.equal(await getOrderSyncIntervalSeconds(), 0)
+    } finally {
       restore()
     }
   })

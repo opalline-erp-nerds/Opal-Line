@@ -60,6 +60,25 @@ export function outboundJobKey(kind: OutboundKind, productId: string): string {
   return `${kind}:${productId}`
 }
 
+/**
+ * `OPAL_DISABLE_SHOPIFY_PUSH=1` stops EVERY outbound Shopify write — the
+ * queued worker included. The immediate push paths already honour it
+ * (`returns.ts`), so without this check a local/staging run would still push
+ * through the durable queue and the flag would be a half-truth.
+ */
+export function isShopifyPushDisabled(): boolean {
+  return process.env.OPAL_DISABLE_SHOPIFY_PUSH === '1'
+}
+
+let pushDisabledNoted = false
+
+/** Log the pause once per process instead of on every 15s tick. */
+function notePushDisabled(): void {
+  if (pushDisabledNoted) return
+  pushDisabledNoted = true
+  logger.warn('OPAL_DISABLE_SHOPIFY_PUSH=1 — Shopify outbound worker paused; queued jobs stay pending until it is unset')
+}
+
 /** Exponential backoff from an attempt count (1 → 30s, 2 → 1m, … capped at 1h). */
 export function retryDelayMs(attempts: number): number {
   const n = Math.max(1, Math.floor(Number(attempts) || 1))
@@ -92,6 +111,12 @@ export async function enqueueShopifyJob(input: QueueShopifyJobInput): Promise<bo
   const client = input.tx ?? db
   if (!client) return false
   if (!isConfigured()) return false
+  // Disabled pushes never even queue: a job created here would only sit until
+  // the flag is lifted (or, worse, fire on a staging store).
+  if (isShopifyPushDisabled()) {
+    notePushDisabled()
+    return false
+  }
   const productId = String(input.productId ?? '').trim()
   if (!productId) return false
   const at = nowIso()
@@ -433,6 +458,13 @@ async function recordJobLog(job: JobRow, outcome: JobOutcome & { sku?: string | 
 export async function runOutboundShopifyJobs(limit = BATCH): Promise<OutboundTickResult> {
   const result: OutboundTickResult = { processed: 0, failed: 0, deferred: 0 }
   if (!db) return result
+  // One switch stops the whole worker: nothing is claimed, nothing is pushed,
+  // and pending jobs simply wait for the flag to be lifted.
+  if (isShopifyPushDisabled()) {
+    notePushDisabled()
+    return result
+  }
+  pushDisabledNoted = false
   // Safety net for a claim that outlived its worker: the boot pass only runs
   // once, so an interruption that happens while this process is already up is
   // picked up here once the row stops making progress. Runs before the

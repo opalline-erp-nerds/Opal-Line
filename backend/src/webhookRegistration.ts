@@ -10,8 +10,15 @@ import { logger } from './logger'
  *
  * Topics handled by /api/v1/webhooks/shopify:
  *   orders/create, orders/updated, orders/edited, orders/paid,
- *   orders/cancelled, orders/fulfilled, fulfillments/create, fulfillments/update,
- *   refunds/create, products/update, customers/create
+ *   orders/cancelled, orders/fulfilled, orders/partially_fulfilled,
+ *   fulfillments/create, fulfillments/update,
+ *   refunds/create, products/update, products/delete,
+ *   customers/create, customers/update
+ *
+ * Every handled topic is registered here: "Verify & Repair Webhooks" (and the
+ * Connections page) compare the store against THIS list, so a topic the
+ * backend processes but never subscribes would read as "All registered" while
+ * the deliveries never arrived.
  *
  * There is no `fulfillments/cancelled` topic in Shopify's API; a cancelled
  * fulfillment arrives as `fulfillments/update` and as `orders/updated`.
@@ -28,11 +35,18 @@ export const WEBHOOK_TOPICS = [
   'orders/paid',
   'orders/cancelled',
   'orders/fulfilled',
+  // Handled since the order pipeline gained partial fulfilment — until now it
+  // was processed but never subscribed, so it could never fire.
+  'orders/partially_fulfilled',
   'fulfillments/create',
   'fulfillments/update',
   'refunds/create',
   'products/update',
+  // products/delete flags the local row inactive (shopifyProductWebhook).
+  'products/delete',
   'customers/create',
+  // customers/update re-runs the customer import (index.ts customers/*).
+  'customers/update',
 ] as const
 
 interface ShopifyWebhook {
@@ -43,6 +57,9 @@ interface ShopifyWebhook {
 
 /** Backoff between attempts. A cold Render instance often fails the first call. */
 export const WEBHOOK_RETRY_DELAYS_MS = [500, 2000, 5000] as const
+
+/** Deadline for one Admin API call during registration (was unbounded). */
+export const WEBHOOK_REQUEST_TIMEOUT_MS = 20_000
 
 /**
  * The public base URL Shopify may call, or null when this instance cannot be
@@ -139,11 +156,17 @@ async function shopifyApi<T>(
         method,
         headers: { 'X-Shopify-Access-Token': token, 'Content-Type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body),
+        // Deadline: a hung admin.myshopify.com must not stall boot forever
+        // (the old call had no timeout at all).
+        signal: AbortSignal.timeout(WEBHOOK_REQUEST_TIMEOUT_MS),
       })
       const json = (await res.json().catch(() => null)) as T | null
       if (isTransientStatus(res.status) && attempt < WEBHOOK_RETRY_DELAYS_MS.length) {
         lastError = new Error(`Shopify API ${method} ${resource} answered HTTP ${res.status}`)
-        await sleep(WEBHOOK_RETRY_DELAYS_MS[attempt])
+        // Honour Retry-After when Shopify sends one; fall back to the fixed
+        // ladder so a 429 storm still backs off.
+        const retryAfter = Number(res.headers?.get?.('retry-after') ?? '')
+        await sleep(Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter * 1000 : WEBHOOK_RETRY_DELAYS_MS[attempt])
         continue
       }
       return { status: res.status, json }

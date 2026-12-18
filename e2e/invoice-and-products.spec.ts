@@ -430,14 +430,20 @@ test.describe('invoice mutations round-trip', () => {
       await page.keyboard.press('Escape')
 
       // First line, typed by hand (no SKU): stock is left alone without one.
-      // Columns: Product / SKU · Qty · Net wt / pc · Rate / gm (locked to the
-      // managed silver rate, no input) · Making / gm · Amount · actions. The
-      // amount line = weight × (rate + making), so driving making/gram alone
-      // guarantees a positive total whatever the environment's silver rate.
+      // Columns: Product / SKU · HUID · Qty · Discount · Stock · Net wt / pc ·
+      // Rate / gm (locked to the managed silver rate, no input) · Making / gm ·
+      // Amount · actions. The amount line = weight × (rate + making), so
+      // driving making/gram alone guarantees a positive total whatever the
+      // environment's silver rate.
+      //
+      // Address the two inputs by their aria-labels, never by td position:
+      // PR #208 inserted HUID/Discount/Stock ahead of Net wt / pc and made
+      // td.nth(4) the input-less Stock cell. `getByLabel` pins the real
+      // column whatever is added next.
       const line = dialog.locator('table tbody tr').first()
       await line.getByPlaceholder('Search name or SKU…').fill(itemName)
-      await line.locator('td').nth(2).locator('input').fill('10') // net wt / pc (gm)
-      await line.locator('td').nth(4).locator('input').fill('90') // making / gm (₹)
+      await line.getByLabel(/^Net weight per piece for line/).fill('10') // net wt / pc (gm)
+      await line.getByLabel(/^Making charge for line/).fill('90') // making / gm (₹)
 
       // Variant line: the picker must carry the durable ₹200 ex-GST add-on
       // into the preview. Fixed ₹2,000 stays GST-inclusive (backed out at 3%)

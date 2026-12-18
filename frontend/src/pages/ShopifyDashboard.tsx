@@ -18,6 +18,9 @@ import { Badge } from '@/components/ui/badge'
 import { StatCard } from '@/components/ui/stat-card'
 import { EmptyState } from '@/components/ui/empty-state'
 import { shopifyApi } from '@/lib/api'
+import { useAuth } from '@/auth/auth-context'
+import { describeSyncResult } from '@/lib/syncResult'
+import { formatIntervalSeconds } from '@/lib/shopifyAutoSync'
 import type { ShopifyStatus, SyncLogEntry } from '@/types/shopify'
 import { formatDateTime, formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -28,6 +31,28 @@ const resourceLabel: Record<string, string> = {
   customers: 'Customers',
   inventory: 'Inventory',
   price: 'Price',
+}
+
+/**
+ * Outcome of a Sync Now click. The server refuses a sync with
+ * `{ ok: false, message }` (e.g. "A sync is already in progress") and no
+ * results — that must be shown, not swallowed as a silent success.
+ */
+export function SyncNote({ note }: { note: { ok: boolean; message: string } | null }) {
+  if (!note) return null
+  return (
+    <div
+      className={cn(
+        'rounded-lg border px-4 py-3 text-sm',
+        note.ok
+          ? 'border-success-100 bg-success-50 text-success-700'
+          : 'border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200',
+      )}
+      role="status"
+    >
+      {note.message}
+    </div>
+  )
 }
 
 /**
@@ -55,6 +80,21 @@ export function ShopifyStatusView({
           <span className="font-medium text-foreground">{status.store}.myshopify.com</span>
         </span>
         {status.syncing ? <Badge variant="warning" dot>Syncing...</Badge> : null}
+        {status.orderAutoSync ? (
+          <span
+            className={cn(
+              'rounded-full border px-2 py-0.5 text-[11px] font-medium',
+              status.orderAutoSync.enabled
+                ? 'border-success-100 bg-success-50 text-success-700'
+                : 'border-warning-100 bg-warning-50 text-warning-700',
+            )}
+            title="Background order poll (webhooks are the instant path)"
+          >
+            {status.orderAutoSync.enabled
+              ? `Order auto-sync: every ${formatIntervalSeconds(status.orderAutoSync.intervalSeconds)}`
+              : `Order auto-sync: off${status.orderAutoSync.hardOffByEnv ? ' (ORDER_AUTO_SYNC_INTERVAL_SECONDS=0)' : ''}`}
+          </span>
+        ) : null}
         {queueActive && queue ? (
           <span
             className={cn(
@@ -123,11 +163,16 @@ export function ShopifyStatusView({
 }
 
 export default function ShopifyDashboardPage() {
+  const { hasPagePermission } = useAuth()
+  // Sync Now POSTs /shopify/sync (a `create` action) — a view-only role must
+  // not be offered a button that can only answer 403.
+  const canSync = hasPagePermission('/shopify/dashboard', 'create')
   const [status, setStatus] = useState<ShopifyStatus | null>(null)
   const [loading, setLoading] = useState(true)
   const [syncing, setSyncing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [dbSyncInfo, setDbSyncInfo] = useState<Record<string, string> | null>(null)
+  const [syncNote, setSyncNote] = useState<{ ok: boolean; message: string } | null>(null)
 
   const load = useCallback(async () => {
     try {
@@ -150,34 +195,53 @@ export default function ShopifyDashboardPage() {
     setSyncing(true)
     setError('')
     setDbSyncInfo(null)
+    setSyncNote(null)
     try {
       const res = await shopifyApi.sync()
+      // The server refuses a sync ("A sync is already in progress") with
+      // { ok: false, message } and no results — reading the body directly
+      // used to look like a silent success.
+      setSyncNote(describeSyncResult(res))
       setDbSyncInfo(res.db ?? null)
       await load()
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Sync failed')
+      const message = e instanceof Error ? e.message : 'Sync failed'
+      setSyncNote({ ok: false, message })
+      setError(message)
     } finally {
       setSyncing(false)
     }
   }
 
+  const subtitle = loading
+    ? 'Checking the Shopify connection…'
+    : status?.configured
+      ? status.lastError
+        ? `Connected to ${status.store}.myshopify.com — the last sync reported an error (see below).`
+        : `Live connection to ${status.store}.myshopify.com via the Opal Line Node backend.`
+      : 'Not connected — add your store credentials to connect this app to Shopify.'
+
   return (
     <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
       <PageHeader
         title="Shopify Dashboard"
-        subtitle="Live connection to your Shopify store via the Opal Line Node backend."
+        subtitle={subtitle}
         actions={
           <>
             <Button variant="outline" size="sm" onClick={load} disabled={loading || syncing}>
               <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} /> Refresh
             </Button>
-            <Button size="sm" onClick={handleSync} disabled={syncing || loading || !status?.configured}>
-              <RefreshCw className={cn('h-4 w-4', syncing && 'animate-spin')} />
-              {syncing ? 'Syncing...' : 'Sync Now'}
-            </Button>
+            {canSync ? (
+              <Button size="sm" onClick={handleSync} disabled={syncing || loading || !status?.configured}>
+                <RefreshCw className={cn('h-4 w-4', syncing && 'animate-spin')} />
+                {syncing ? 'Syncing...' : 'Sync Now'}
+              </Button>
+            ) : null}
           </>
         }
       />
+
+      {syncNote ? <SyncNote note={syncNote} /> : null}
 
       {error ? (
         <Card className="border-red-200 bg-red-50/50 dark:border-red-500/30">

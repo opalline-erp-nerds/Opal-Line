@@ -68,6 +68,7 @@ export default function ShopifyCustomersPage() {
       subtitle="Customer profiles pulled from Shopify, matched against your local customer list."
       resourceLabel="Customers"
       resource="customers"
+      path="/shopify/customers"
       icon={Users}
       loader={shopifyApi.getCustomers}
       columns={columns}

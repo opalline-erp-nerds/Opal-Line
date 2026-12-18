@@ -211,3 +211,75 @@ describe('registerShopifyWebhooks', () => {
     assert.ok(report.failed.every((f) => f.status === 422))
   })
 })
+
+describe('WEBHOOK_TOPICS completeness', () => {
+  // The Connections page compares the store against THIS list, so a topic the
+  // backend processes but never subscribes reads as "All registered" while the
+  // deliveries never arrive — exactly the gap that hid three handlers.
+  test('every topic a handler processes is in the registration list', () => {
+    const topics: string[] = [...WEBHOOK_TOPICS]
+    const handled = [
+      'orders/create',
+      'orders/updated',
+      'orders/edited',
+      'orders/paid',
+      'orders/cancelled',
+      'orders/fulfilled',
+      'orders/partially_fulfilled', // index.ts order pipeline
+      'fulfillments/create',
+      'fulfillments/update',
+      'refunds/create',
+      'products/update',
+      'products/delete', // shopifyProductWebhook
+      'customers/create',
+      'customers/update', // index.ts customers/* import
+    ]
+    for (const topic of handled) {
+      assert.ok(topics.includes(topic), `${topic} is handled by the backend but never registered`)
+    }
+    assert.equal(new Set(topics).size, topics.length, 'no duplicate registrations')
+  })
+
+  test('the three previously-missing topics are present', () => {
+    const topics: string[] = [...WEBHOOK_TOPICS]
+    for (const topic of ['orders/partially_fulfilled', 'products/delete', 'customers/update']) {
+      assert.ok(topics.includes(topic), topic)
+    }
+  })
+})
+
+describe('registration retry behaviour', () => {
+  test("a 429 is retried using Shopify's Retry-After header", async () => {
+    const calls: Call[] = []
+    let posts = 0
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      calls.push({ method, url, body: init?.body ? JSON.parse(String(init.body)) : null })
+      if (method === 'GET' && url.includes('/webhooks.json')) return json(200, { webhooks: [] })
+      if (method === 'POST' && url.includes('/webhooks.json')) {
+        posts++
+        if (posts === 1) {
+          // Shopify throttles the first registration; the answer carries the
+          // wait it wants us to honour.
+          return new Response(JSON.stringify({ errors: 'throttled' }), {
+            status: 429,
+            headers: { 'content-type': 'application/json', 'retry-after': '0' },
+          })
+        }
+        return json(201, { webhook: { id: 1 } })
+      }
+      return json(404, { errors: 'unexpected' })
+    }) as typeof fetch
+
+    const d = deps(fetchImpl)
+    const report = await registerShopifyWebhooks(d)
+    assert.ok(posts >= 2, `the throttled POST must be retried (saw ${posts})`)
+    assert.ok(
+      d.sleeps.includes(0),
+      `Retry-After: 0 must drive the delay instead of the fixed ladder (sleeps: ${d.sleeps.join(', ')})`,
+    )
+    assert.equal(report.failed.length, 0, 'the retry recovered')
+    assert.equal(report.registered.length, WEBHOOK_TOPICS.length)
+  })
+})

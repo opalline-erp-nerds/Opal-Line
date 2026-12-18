@@ -72,6 +72,12 @@ export interface DispatchResult {
   created: boolean
   updated: boolean
   invoiceNumber: string | null
+  /**
+   * Outcome of the post-commit Shopify fulfilment push. `attempted: false`
+   * means the order is not linked to Shopify (nothing to push); a rejection is
+   * reported here and in Sync Logs — it never rolls back the local shipment.
+   */
+  shopify?: { attempted: boolean; ok: boolean; skipped?: boolean; message?: string }
 }
 
 /**
@@ -224,12 +230,49 @@ export async function dispatchOrder(
     }))
     .catch(() => undefined)
 
+  // Report the shipment to Shopify AFTER the commit: the local dispatch is
+  // atomic and must never roll back because the storefront is unreachable, and
+  // a rejection is surfaced (here + Sync Logs) instead of thrown. Non-Shopify
+  // orders skip the push entirely.
+  let shopifyPush: DispatchResult['shopify']
+  if (outcome.finalOrder.shopifyId) {
+    try {
+      const [{ pushDispatchFulfilment }, { trackingUrlFor }] = await Promise.all([
+        import('./shopifyOrderActions'),
+        import('./statusNotifications'),
+      ])
+      const pushed = await pushDispatchFulfilment(id, {
+        courier: outcome.courier,
+        trackingNumber: outcome.trackingNumber,
+        trackingUrl: trackingUrlFor(outcome.trackingNumber),
+      })
+      shopifyPush = {
+        attempted: true,
+        ok: pushed.ok,
+        skipped: pushed.skipped,
+        message: pushed.message ?? pushed.error,
+      }
+      if (!pushed.ok) {
+        logger.warn(
+          { orderId: id, reason: pushed.error },
+          'dispatch → Shopify fulfilment push rejected (local shipment kept)',
+        )
+      }
+    } catch (err) {
+      logger.warn({ err, orderId: id }, 'dispatch → Shopify fulfilment push failed (local shipment kept)')
+      shopifyPush = { attempted: true, ok: false, message: err instanceof Error ? err.message : 'Unknown error' }
+    }
+  } else {
+    shopifyPush = { attempted: false, ok: true, message: 'Not a Shopify order — no fulfilment to push' }
+  }
+
   return {
     shipmentId: outcome.shipment.id,
     orderStatus: String(outcome.finalOrder.status ?? ''),
     created: outcome.created,
     updated: outcome.updated,
     invoiceNumber,
+    shopify: shopifyPush,
   }
 }
 

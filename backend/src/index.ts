@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { and, desc, eq, inArray, ne, or, sql } from 'drizzle-orm'
 import { config, isConfigured, loadSecretsFromDb } from './config'
 import {
+  getOrderAutoSyncPublicStatus,
   getOrderAutoSyncStatus,
   getOrderSyncIntervalSeconds,
   parseOrderSyncIntervalSeconds,
@@ -527,7 +528,11 @@ app.use('/api/v1/gold', requireAuth, enforceRbac)
 // Shopify Flow webhook — must be BEFORE requireAuth since it's called from Shopify servers (no browser session).
 // The shared verifier hashes the raw bytes captured by the global JSON parser;
 // there is no "skip verification when unconfigured" path.
-app.post('/api/v1/shopify/flow-webhook', verifyShopifyWebhook, async (req, res) => {
+app.post('/api/v1/shopify/flow-webhook', verifyShopifyWebhook, rejectReplayedWebhook, async (req, res) => {
+  // Claimed by rejectReplayedWebhook when the delivery carries
+  // `X-Shopify-Webhook-Id`: a concurrent retry is answered 200 without doing
+  // the work, and a failed run releases the id so Shopify's retry reprocesses.
+  const flowWebhookId = req.shopifyWebhook?.webhookId
   try {
     const body = req.body
 
@@ -599,40 +604,30 @@ app.post('/api/v1/shopify/flow-webhook', verifyShopifyWebhook, async (req, res) 
     }
 
     if (customerName || customerEmail || customerPhone) {
-      const existing = customerEmail
-        ? await db.select().from(schema.customers).where(eq(schema.customers.email, customerEmail)).limit(1)
-        : customerPhone
-          ? await db.select().from(schema.customers).where(eq(schema.customers.phone, customerPhone)).limit(1)
-          : []
-
-      if (existing.length > 0) {
-        await db
-          .update(schema.customers)
-          .set({
-            name: existing[0].name === 'Guest' || !existing[0].name ? customerName || existing[0].name : existing[0].name,
-            email: customerEmail ?? existing[0].email,
-            phone: customerPhone ?? existing[0].phone,
-            city: billingAddress?.city || existing[0].city,
-            province: billingAddress?.province || existing[0].province,
-          })
-          .where(eq(schema.customers.id, existing[0].id))
-      } else if (customerName) {
-        await db.insert(schema.customers).values({
-          id: `C-flow-${Date.now()}`,
-          name: customerName,
-          email: customerEmail,
-          phone: customerPhone,
-          city: billingAddress?.city || null,
-          province: billingAddress?.province || null,
-          status: 'active',
-        }).onConflictDoNothing()
-      }
+      // Idempotent upsert: identity lookup (email → phone → name) plus a
+      // deterministic `C-flow-…` id, so a retried Flow delivery can never
+      // insert a second row for the same person.
+      const { upsertFlowCustomer } = await import('./flowWebhook')
+      await upsertFlowCustomer({
+        name: customerName || null,
+        email: customerEmail,
+        phone: customerPhone,
+        city: billingAddress?.city || null,
+        province: billingAddress?.province || null,
+      })
     }
 
     logger.info({ orderName, customerName }, 'Flow webhook processed')
+    // Success must KEEP the claim: `releaseWebhookId` FORGETS the id, so
+    // releasing here would let a replayed (validly signed) delivery run again
+    // for the whole 3-day window. The id stays remembered and a second request
+    // with the same X-Shopify-Webhook-Id is answered as a duplicate.
     res.json({ ok: true, order: orderName, customer: customerName })
   } catch (err) {
     logger.error({ err }, 'Flow webhook failed')
+    // Only a FAILED run releases, so Shopify's retry of it is a first delivery
+    // again (releasing on success would undo the replay protection).
+    if (flowWebhookId) await releaseWebhookId(flowWebhookId).catch(() => undefined)
     res.status(500).json({ ok: false, error: 'Internal server error' })
   }
 })
@@ -660,12 +655,22 @@ app.get('/api/v1/shopify/status', requireAuth, async (req, res) => {
       logs: [],
       queue: { pending: 0, failed: 0 },
       lastSyncAt: null,
+      orderAutoSync: null,
     })
   }
 
   // DB-backed: counts and logs survive a backend restart (the old answer was
   // the in-memory store, which reset to 0 / "No syncs yet" on every boot).
   const snapshot = await buildShopifyStatus()
+  // Live order auto-sync state, so the dashboard can say exactly why it is
+  // off ("Disabled by ORDER_AUTO_SYNC_INTERVAL_SECONDS=0") instead of
+  // implying a schedule that is not running.
+  let orderAutoSync: Awaited<ReturnType<typeof getOrderAutoSyncPublicStatus>> | null = null
+  try {
+    orderAutoSync = await getOrderAutoSyncPublicStatus()
+  } catch {
+    orderAutoSync = null
+  }
   const totals = snapshot
     ? { ...snapshot.totals, price: store.price.length }
     : {
@@ -683,6 +688,7 @@ app.get('/api/v1/shopify/status', requireAuth, async (req, res) => {
     logs: snapshot ? snapshot.logs : store.logs,
     queue: snapshot?.queue ?? { pending: 0, failed: 0 },
     lastSyncAt: snapshot?.lastSyncAt ?? null,
+    orderAutoSync,
   })
 })
 
@@ -847,11 +853,11 @@ function cachedHandler(resource: SyncResource) {
   return async (_req: express.Request, res: express.Response) => {
     try {
       if (!isConfigured()) {
-        return res.status(503).json({ error: 'Shopify is not configured. See server/.env' })
+        return res.json({ syncedAt: null, data: [], configured: false })
       }
       await ensureSynced(resource)
       const data = store[resource]
-      res.json({ syncedAt: store.lastSync[resource] ?? null, data })
+      res.json({ syncedAt: store.lastSync[resource] ?? null, data, configured: true })
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown error'
       res.status(502).json({ error: message })
@@ -1024,6 +1030,9 @@ app.get('/api/v1/shopify/products/compare', requirePermission('shopify', 'view')
   try {
     const { compareProductsWithShopify } = await import('./syncCompare')
     const result = await compareProductsWithShopify()
+    if (!result.configured) {
+      return res.json({ ok: true, rows: [], syncedAt: null, configured: false })
+    }
     res.status(result.ok ? 200 : 503).json(result)
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error'
@@ -1928,8 +1937,7 @@ app.post('/api/v1/shopify/products/auto-sync/interval', requirePermission('shopi
 // Order auto-sync: how fresh the Sales Orders feed is, and the interval knob.
 app.get('/api/v1/shopify/orders/auto-sync', requirePermission('shopify', 'view'), async (_req, res) => {
   try {
-    const intervalSeconds = await getOrderSyncIntervalSeconds()
-    res.json({ ...getOrderAutoSyncStatus(), intervalSeconds, enabled: intervalSeconds > 0 })
+    res.json(await getOrderAutoSyncPublicStatus())
   } catch (err) {
     res.status(502).json({ error: err instanceof Error ? err.message : 'Unknown error' })
   }
