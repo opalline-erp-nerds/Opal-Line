@@ -4,6 +4,7 @@ import {
   lineAmount,
   lineMakingValue,
   lineSilverValue,
+  invoiceDiscountTotal,
   invoiceTotalsPreview,
 } from './invoicePricing'
 
@@ -126,6 +127,17 @@ test('the verification example: 5g × ₹306 + 5g × ₹20 + ₹200 add-on @ 3%'
   assert.equal(t.subtotal, 1830)
   assert.equal(t.gstAmount, 54.9)
   assert.equal(t.grandTotal, 1884.9)
+})
+
+test('a line discount comes off the grand total and leaves the line amount and GST alone', () => {
+  const line = { weight: 10, silverRatePerGram: 100, makingChargePerGram: 0 }
+  assert.equal(lineAmount(line), 1000)
+  assert.equal(invoiceDiscountTotal(100, [40, -5]), 140)
+  const totals = invoiceTotalsPreview([line], 3, invoiceDiscountTotal(100, [40]))
+  assert.equal(totals.subtotal, 1000)
+  assert.equal(totals.gstAmount, 30)
+  assert.equal(totals.discount, 140)
+  assert.equal(totals.grandTotal, 890)
 })
 
 test('a zero add-on never zeroes a line', () => {

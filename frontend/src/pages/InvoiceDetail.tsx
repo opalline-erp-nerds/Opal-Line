@@ -223,6 +223,8 @@ export function InvoiceItemsCard({ invoice }: { invoice: Invoice }) {
                       <div>
                         <p className="font-medium text-foreground">{item.product}</p>
                         <p className="text-[10.5px] text-muted-foreground">{item.sku}</p>
+                        {item.huid ? <p className="text-[10.5px] text-muted-foreground">HUID {item.huid}</p> : null}
+                        {Number(item.discount) > 0 ? <p className="text-[10.5px] text-muted-foreground">Discount {rupees(Number(item.discount))}</p> : null}
                       </div>
                     </div>
                   </TableCell>

@@ -40,7 +40,7 @@ import {
   toAgingIso,
   type AgingBucketKey,
 } from '../lib/stockAging'
-import { gstOn, invoiceTotals } from '../invoiceTotals'
+import { gstOn, invoiceDiscountTotal, invoiceTotals } from '../invoiceTotals'
 import { normalizeInvoicePayment, normalizeInvoicePaymentPatch } from '../invoicePayment'
 import {
   DEFAULT_LOCATION_ID,
@@ -2049,6 +2049,12 @@ export function normalizeInvoiceItems(raw: unknown, defaultSilverRate?: number, 
       const effectiveSilverRate = managedRate > 0 ? managedRate : providedSilverRate
       row.silverRate = effectiveSilverRate
       row.makingCharge = num(item.makingCharge, 0)
+      // Line discount and HUID are recorded as typed. Neither one changes the
+      // amount or the tax computed below.
+      const lineDiscount = round2(num(item.discount, 0))
+      row.discount = lineDiscount > 0 ? lineDiscount : null
+      const huid = String(item.huid ?? '').trim().slice(0, 32)
+      row.huid = huid || null
       // `tax` is money, never client input. Delete the whitelisted copy first —
       // a tampered payload carrying tax=9999 must not reach sales_invoice_items.
       delete row.tax
@@ -2328,7 +2334,9 @@ dbRouter.post('/invoices', requirePermission('sales', 'create'), async (req, res
 
     const hasItems = items.length > 0
     const subtotal = hasItems ? round2(items.reduce((a, it) => a + num(it.amount, 0), 0)) : num(clean.subtotal, 0)
-    const discount = num(body.discount, 0)
+    // Header discount plus each line's own. GST stays on the full subtotal;
+    // this total is what comes off the grand total.
+    const discount = invoiceDiscountTotal(num(body.discount, 0), items.map((it) => num(it.discount, 0)))
     // Canonical totals: GST on the subtotal, discount off the grand total.
     const totals = invoiceTotals(subtotal, gst, discount)
     const gstAmount = hasItems ? totals.gstAmount : num(clean.gstAmount, totals.gstAmount)
@@ -2485,7 +2493,15 @@ dbRouter.patch('/invoices/:id', requirePermission('sales', 'edit'), async (req, 
           await applyStockDelta(tx, String(it.sku ?? ''), -num(it.qty, 0), loc, String(it.variantId ?? '') || null)
         }
         const subtotal = round2(items.reduce((a, it) => a + num(it.amount, 0), 0))
-        const discount = num(body.discount, num(existing.discount, 0))
+        // A replacement that omits the header discount keeps the previous
+        // header portion (stored total minus the old line discounts) and adds
+        // the new lines' discounts. Sending `discount` replaces the header
+        // portion only.
+        const oldLineDiscount = round2(oldItems.reduce((a, oi) => a + num(oi.discount, 0), 0))
+        const headerDiscount = body.discount === undefined || body.discount === null || body.discount === ''
+          ? round2(Math.max(0, num(existing.discount, 0) - oldLineDiscount))
+          : num(body.discount, 0)
+        const discount = invoiceDiscountTotal(headerDiscount, items.map((it) => num(it.discount, 0)))
         const { gstAmount, grandTotal } = invoiceTotals(subtotal, gst, discount)
         const components = invoiceComponentTotals(items)
         const silverValue = components.silverValue
