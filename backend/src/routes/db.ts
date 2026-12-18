@@ -4816,6 +4816,9 @@ async function insertPurchaseInvoice(input: Record<string, unknown>) {
         orderId: body.orderId ? String(body.orderId) : null,
         status: opening.status,
         date,
+        paymentMethod: String(body.paymentMethod ?? '').trim() || null,
+        paymentDetail: String(body.paymentDetail ?? '').trim() || null,
+        paymentIfsc: String(body.paymentIfsc ?? '').trim().toUpperCase() || null,
         // Goods can be delivered to a branch rather than the main store.
         locationId,
       } as any)
