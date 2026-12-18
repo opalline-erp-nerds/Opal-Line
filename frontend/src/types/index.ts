@@ -1663,6 +1663,14 @@ export interface PurchaseInvoiceInput {
   /** Amount already paid. Pending is 0, paid is the full payable, partial is in between. */
   paidAmount?: number
   supplierGstin?: string | null
+  /** Cash, Card, UPI, or Bank. */
+  paymentMethod?: string | null
+  /** Card number, UPI transaction id, or bank account number. */
+  paymentDetail?: string | null
+  /** Bank IFSC when the method is Bank. */
+  paymentIfsc?: string | null
+  /** Supplier invoice number, kept apart from our bill number. */
+  invoiceNumber?: string | null
   /** 0 disables TCS; otherwise a percentage of the pre-tax value. */
   tcsRate?: number
   /** The store the goods were received into; absent = the main store. */

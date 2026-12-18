@@ -548,6 +548,14 @@ export const purchaseInvoices = pgTable('purchase_invoices', {
   date: ts('date'),
   /** How much has been paid against this invoice (ledger-backed). */
   paidAmount: numericNumber('paid_amount').default(0),
+  /** Cash, Card, UPI, or Bank. NULL on bills saved before this field existed. */
+  paymentMethod: text('payment_method'),
+  /** Card number, UPI transaction id, or bank account number. NULL for cash. */
+  paymentDetail: text('payment_detail'),
+  /** Bank IFSC. NULL unless the method is Bank. */
+  paymentIfsc: text('payment_ifsc'),
+  /** Supplier's own invoice number, separate from our bill number. */
+  invoiceNumber: text('invoice_number'),
   /** Supplier tax details — needed to claim input credit. */
   supplierGstin: text('supplier_gstin'),
   supplierState: text('supplier_state'),

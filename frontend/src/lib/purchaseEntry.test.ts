@@ -10,6 +10,8 @@ import {
   purchaseIsIntraState,
   purchaseOpeningPayment,
   suggestDocumentNumber,
+  suggestPurchaseBillNumber,
+  financialYearLabel,
   type PurchaseEntryLine,
 } from './purchaseEntry'
 
@@ -145,6 +147,10 @@ test('invoice payload matches the create endpoint and leaves unsaved fields out'
     status: 'pending',
     paidAmount: 0,
     supplierGstin: '29abcde1234f1z5',
+    paymentMethod: null,
+    paymentDetail: null,
+    paymentIfsc: null,
+    invoiceNumber: null,
     items: [
       {
         product: 'Silver Ring',
@@ -269,6 +275,17 @@ test('report filter is inclusive on IST dates and supplier name', () => {
   assert.deepEqual(
     filterPurchaseReport(rows, { from: '2026-12-20', to: '2026-12-20', supplier: 'Other Metals', bill: ' p-2026-001 ' }).map((row) => row.number),
     ['P-2026-001'],
+  )
+})
+
+test('purchase bills start at PR-2026-2027-001 and continue inside that financial year', () => {
+  assert.equal(financialYearLabel('2026-12-18'), '2026-2027')
+  assert.equal(financialYearLabel('2027-03-31'), '2026-2027')
+  assert.equal(financialYearLabel('2027-04-01'), '2027-2028')
+  assert.equal(suggestPurchaseBillNumber([], '2026-12-18'), 'PR-2026-2027-001')
+  assert.equal(
+    suggestPurchaseBillNumber(['PR-2026-2027-001', 'PR-2026-001', 'P-2026-004'], '2026-12-18'),
+    'PR-2026-2027-002',
   )
 })
 

@@ -9,9 +9,8 @@ import { escapeHtml } from '@/lib/utils'
  *
  * Money matches the server: a weight line is weight × rate, a piece-rate line
  * is qty × ₹/pc, and the invoice tax is a rupee amount the server splits into
- * CGST+SGST or IGST. Fields the purchase tables do not have (reference, bill
- * type, payment mode, notes, discount, return reason) are not part of these
- * payloads.
+ * CGST+SGST or IGST. Bill type, notes, and return reason are print-only.
+ * Payment method, card / UPI / bank detail, and payment status are saved.
  */
 
 /** Same rounding the purchase routes use (`Math.round(n * 100) / 100`). */
@@ -160,6 +159,10 @@ export function buildPurchaseInvoicePayload(input: {
   supplierGstin: string
   status: PurchaseBillStatus
   paidAmount: string
+  paymentMethod?: string | null
+  paymentDetail?: string | null
+  paymentIfsc?: string | null
+  invoiceNumber?: string | null
   lines: PurchaseEntryLine[]
   sellables: SellableItem[]
 }): PurchaseInvoiceBuild {
@@ -181,6 +184,10 @@ export function buildPurchaseInvoicePayload(input: {
       status: opening.status,
       paidAmount: opening.paidAmount,
       supplierGstin: input.supplierGstin.trim() || null,
+      paymentMethod: input.paymentMethod ?? null,
+      paymentDetail: input.paymentDetail ?? null,
+      paymentIfsc: input.paymentIfsc ?? null,
+      invoiceNumber: input.invoiceNumber?.trim() || null,
       items: usable.map((line) => {
         const piece = purchaseLinePricing(line, input.sellables) === 'piece_rate'
         const cost = purchaseEntryLineCost(line, input.sellables)
@@ -291,6 +298,27 @@ export function filterPurchaseReport(
     if (supplier && row.supplier.trim().toLowerCase() !== supplier) return false
     return true
   })
+}
+
+/** Next purchase bill: `PR-2026-2027-001`, counted inside that financial year. */
+export function suggestPurchaseBillNumber(existing: string[], isoDate: string): string {
+  const fy = financialYearLabel(isoDate)
+  const re = new RegExp(`^PR-${fy}-(\\d+)$`)
+  let max = 0
+  for (const number of existing) {
+    const match = re.exec(number.trim())
+    if (match) max = Math.max(max, Number(match[1]))
+  }
+  return `PR-${fy}-${String(max + 1).padStart(3, '0')}`
+}
+
+/** Indian financial year, April–March, as `2026-2027`. */
+export function financialYearLabel(isoDate: string): string {
+  const [yearText, monthText] = isoDate.split('-')
+  const year = Number(yearText) || new Date().getFullYear()
+  const month = Number(monthText) || 1
+  const start = month >= 4 ? year : year - 1
+  return `${start}-${start + 1}`
 }
 
 /** Next `P-2026-001` style number from the numbers already on file. */
