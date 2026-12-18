@@ -79,6 +79,9 @@ const KEY_COLUMNS = [
   // Variant "Add to price (₹)" on a line (ALTERed by INVOICE_VARIANT_DDL), so
   // the invoice breakdown can still name the add-on after a reload.
   'sales_invoice_items.price_adjustment',
+  // Line discount and hallmark HUID (ALTERed by INVOICE_LINE_DETAIL_DDL).
+  'sales_invoice_items.discount',
+  'sales_invoice_items.huid',
   // The same durable add-on on quotation lines, added by the upgrade ALTER.
   'quotation_items.price_adjustment',
   // Catalogue identity on purchase lines (ALTERed onto the three purchase item
@@ -149,7 +152,9 @@ test('upgrade restores the full purchase schema on a pre-purchase database', asy
            drop column if exists booking_line_id,
            drop column if exists booking_allocation_id,
            drop column if exists variant_id,
-           drop column if exists price_adjustment`,
+           drop column if exists price_adjustment,
+           drop column if exists discount,
+           drop column if exists huid`,
       )
       await sql.unsafe('alter table quotation_items drop column if exists price_adjustment')
       await sql.unsafe(

@@ -65,6 +65,8 @@ export interface SellableItem {
   stock: number | null
   /** Per-store stock for THIS item — empty until the caller supplies it. */
   stores: SellableStoreStock[]
+  /** Catalogue HUID / batch, when the product has one. Typed per piece at sale. */
+  huid?: string | null
 }
 
 /** Availability cache keyed by `${productId}|${variantId}` (Bookings' own key). */
@@ -128,6 +130,7 @@ function parentSellable(product: Product): SellableItem {
     fixedPieceRate,
     stock: product.stock ?? null,
     stores: [],
+    huid: product.huid?.trim() || null,
   }
 }
 
@@ -157,6 +160,7 @@ function variantSellable(product: Product, variant: ProductVariant): SellableIte
     fixedPieceRate,
     stock: variant.stock ?? product.stock ?? null,
     stores: [],
+    huid: product.huid?.trim() || null,
   }
 }
 

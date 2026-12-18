@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Loader2, Plus, Trash2 } from 'lucide-react'
+import { Loader2, Plus, ScanBarcode, Trash2 } from 'lucide-react'
 import { toast } from '@/components/ui/confirm'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -10,49 +10,19 @@ import { CustomerPicker, type CustomerHit } from '@/components/customer-picker'
 import { dbApi } from '@/lib/api'
 import { formatCurrency } from '@/lib/format'
 import { useSilverRate } from '@/lib/silver-rate-context'
-import { lineAmount, invoiceTotalsPreview } from '@/lib/invoicePricing'
-import { flattenSellableItems, searchSellableItems, sellableItemValue, type SellableItem } from '@/lib/sellableItems'
+import { lineAmount, invoiceDiscountTotal, invoiceTotalsPreview } from '@/lib/invoicePricing'
+import { applyInvoiceScan, emptyInvoiceLine, invoiceStockError, lineFromSellable, type InvoiceDraftLine } from '@/lib/invoiceScan'
+import { flattenSellableItems, resolveSellableByCode, searchSellableItems, sellableItemValue, type SellableItem } from '@/lib/sellableItems'
 import type { Invoice, Product } from '@/types'
 
 /** Sentinel: the line's product is typed by hand, not picked from the catalogue. */
 const CUSTOM_SKU = '__custom__'
 
-/** One editable line in the manual-invoice form. */
-interface DraftLine {
-  product: string
-  sku: string
-  /** Catalogue row the line points at — empty on a hand-typed line. */
-  productId: string
-  /** The exact variant when the picked row was one; '' = the product itself. */
-  variantId: string
-  qty: string
-  /** Per-PIECE net weight in grams (from the catalogue). */
-  netWeight: string
-  /** Making charge PER GRAM (from the catalogue, editable). */
-  makingCharge: string
-  /**
-   * Fixed GST-inclusive ₹/pc when the picked row is a Piece Rate product,
-   * else ''. A line carrying it bills `fixed × qty ÷ 1.03 + addOn × qty` and
-   * never touches the silver maths — `applyPieceRateItems` applies this
-   * server-side.
-   */
-  pieceRate: string
-  /** EX-GST variant "Add to price (₹)" snapshotted from the picked row. */
-  priceAdjustment: string
-}
+/** One editable line. Stock, discount and HUID live on the shared scan line. */
+type DraftLine = InvoiceDraftLine
 
 function emptyLine(): DraftLine {
-  return {
-    product: '',
-    sku: '',
-    productId: '',
-    variantId: '',
-    qty: '1',
-    netWeight: '',
-    makingCharge: '',
-    pieceRate: '',
-    priceAdjustment: '',
-  }
+  return emptyInvoiceLine()
 }
 
 /** Total billable weight for a line = per-piece net weight × qty. */
@@ -76,14 +46,13 @@ interface DraftForm {
   paymentStatus: string
   status: string
   gst: string
-  discount: string
 }
 
 function emptyForm(): DraftForm {
   return {
     customer: '', customerEmail: '', customerPhone: '', buyerGstin: '',
     paymentMethod: 'Cash', paymentStatus: 'pending', status: 'issued',
-    gst: '3', discount: '0',
+    gst: '3',
   }
 }
 
@@ -138,6 +107,9 @@ export function ManualInvoiceDialog({
   const [resolvedProductQuery, setResolvedProductQuery] = useState('')
   const [form, setForm] = useState<DraftForm>(emptyForm)
   const [lines, setLines] = useState<DraftLine[]>([emptyLine()])
+  const [scanCode, setScanCode] = useState('')
+  const [scanNote, setScanNote] = useState('')
+  const scanRef = useRef<HTMLInputElement>(null)
   const productToken = useRef(0)
 
   // Managed rate per gram; 0 until the provider loads (blocks submit below).
@@ -153,9 +125,13 @@ export function ManualInvoiceDialog({
       setProductQuery('')
       setHits([])
       setServerHits([])
+      setScanCode('')
+      setScanNote('')
       setForm({ ...emptyForm(), customer: initialCustomer ?? '', customerPhone: initialCustomerPhone ?? '' })
       setLines([emptyLine()])
     })
+    const focusScan = window.setTimeout(() => scanRef.current?.focus(), 50)
+    return () => window.clearTimeout(focusScan)
   }, [open, initialCustomer, initialCustomerPhone])
 
   // Seed the product search with the full catalogue on first open so the
@@ -225,7 +201,7 @@ export function ManualInvoiceDialog({
    */
   const pickProduct = (index: number, value: string) => {
     if (value === CUSTOM_SKU) {
-      setLine(index, { sku: '', product: '', productId: '', variantId: '', netWeight: '', makingCharge: '', pieceRate: '', priceAdjustment: '' })
+      setLine(index, { sku: '', product: '', productId: '', variantId: '', netWeight: '', makingCharge: '', pieceRate: '', priceAdjustment: '', stock: null, discount: '', huid: '' })
       return
     }
     // The row may have come from the loaded catalogue or from a server search.
@@ -233,17 +209,36 @@ export function ManualInvoiceDialog({
       sellables.find((s) => sellableItemValue(s) === value) ??
       serverSellables.find((s) => sellableItemValue(s) === value)
     if (!item) return
-    const pieceRate = item.pricingType === 'piece_rate' && item.fixedPieceRate != null
-    setLine(index, {
-      sku: item.sku,
-      product: item.variantName ? `${item.productName} - ${item.variantName}` : item.productName,
-      productId: item.productId,
-      variantId: item.variantId ?? '',
-      netWeight: pieceRate ? '' : item.netWeight != null ? String(item.netWeight) : '',
-      makingCharge: pieceRate ? '' : item.makingCharge != null ? String(item.makingCharge) : '',
-      pieceRate: pieceRate ? String(item.fixedPieceRate) : '',
-      priceAdjustment: item.priceAdjustment ? String(item.priceAdjustment) : '',
-    })
+    const name = item.variantName ? `${item.productName} - ${item.variantName}` : item.productName
+    if (item.stock != null && item.stock <= 0) {
+      setScanNote(`${name} is out of stock`)
+      return
+    }
+    setLine(index, lineFromSellable(item))
+  }
+
+  const handleScan = async () => {
+    const code = scanCode.trim()
+    setScanCode('')
+    if (!code) return
+    let found = resolveSellableByCode([...sellables, ...serverSellables], code)
+    if (!found) {
+      try {
+        const rows = await dbApi.searchProducts(code)
+        found = resolveSellableByCode(flattenSellableItems(rows), code)
+      } catch {
+        found = null
+      }
+    }
+    if (!found) {
+      setScanNote(`No product matches "${code}"`)
+      scanRef.current?.focus()
+      return
+    }
+    const result = applyInvoiceScan(lines, found)
+    setLines(result.lines)
+    setScanNote(result.error ?? `Added ${found.sku}`)
+    scanRef.current?.focus()
   }
 
   // Customer autofetch: picking an existing customer fills their contact block.
@@ -257,26 +252,30 @@ export function ManualInvoiceDialog({
   }
 
   const totals = useMemo(() => {
-    const priced = lines
-      .filter((l) => l.sku.trim() !== '' || l.product.trim() !== '')
-      .map((l) => ({
-        weight: lineTotalWeight(l),
-        silverRatePerGram: ratePerGram,
-        makingChargePerGram: Number(l.makingCharge) || 0,
-        // A Piece Rate line bills fixed × qty ÷ 1.03 + addOn × qty; weight and
-        // rates are ignored there (the server applies the same rule).
-        pieceRate: isPieceRateLine(l) ? Number(l.pieceRate) : undefined,
-        qty: Math.max(1, Math.floor(Number(l.qty) || 1)),
-        priceAdjustment: Number(l.priceAdjustment) || 0,
-      }))
-    return invoiceTotalsPreview(priced, Number(form.gst) || 0, Number(form.discount) || 0)
-  }, [lines, form.gst, form.discount, ratePerGram])
+    const filled = lines.filter((l) => l.sku.trim() !== '' || l.product.trim() !== '')
+    const priced = filled.map((l) => ({
+      weight: lineTotalWeight(l),
+      silverRatePerGram: ratePerGram,
+      makingChargePerGram: Number(l.makingCharge) || 0,
+      // A Piece Rate line bills fixed × qty ÷ 1.03 + addOn × qty; weight and
+      // rates are ignored there (the server applies the same rule).
+      pieceRate: isPieceRateLine(l) ? Number(l.pieceRate) : undefined,
+      qty: Math.max(1, Math.floor(Number(l.qty) || 1)),
+      priceAdjustment: Number(l.priceAdjustment) || 0,
+    }))
+    const discount = invoiceDiscountTotal(0, filled.map((l) => Number(l.discount) || 0))
+    return invoiceTotalsPreview(priced, Number(form.gst) || 0, discount)
+  }, [lines, form.gst, ratePerGram])
+
+  const stockError = useMemo(() => invoiceStockError(lines), [lines])
 
   const submit = async () => {
     const customer = form.customer.trim()
     if (!customer) { setError('Customer name is required'); return }
     const usable = lines.filter((l) => l.sku.trim() !== '' || l.product.trim() !== '')
     if (usable.length === 0) { setError('Add at least one line item'); return }
+    const overStock = invoiceStockError(usable)
+    if (overStock) { setError(overStock); return }
     // Only a weight-based line needs the managed rate: a Piece Rate line bills
     // its fixed ₹/pc whether or not silver is quoted today.
     const needsRate = usable.some((l) => !isPieceRateLine(l))
@@ -293,7 +292,7 @@ export function ManualInvoiceDialog({
         paymentStatus: form.paymentStatus,
         status: form.status,
         gst: Number(form.gst) || 0,
-        discount: Number(form.discount) || 0,
+        discount: 0,
         date: new Date().toISOString(),
         // Intentionally no per-line `tax`: the server derives it from each
         // line's taxable amount and the header GST rate above. A stale/tampered
@@ -326,6 +325,8 @@ export function ManualInvoiceDialog({
             // matching the stored row.
             silverRate: piece ? 0 : ratePerGram,
             makingCharge: making,
+            discount: Math.max(0, Number(l.discount) || 0),
+            huid: l.huid.trim() || null,
             amount: lineAmount({
               weight,
               silverRatePerGram: ratePerGram,
@@ -359,7 +360,7 @@ export function ManualInvoiceDialog({
       footer={
         <DialogFooter className="flex-wrap gap-2">
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>Cancel</Button>
-          <Button onClick={() => void submit()} disabled={saving}>
+          <Button onClick={() => void submit()} disabled={saving || Boolean(stockError)}>
             {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : null} Create invoice
           </Button>
         </DialogFooter>
@@ -385,6 +386,31 @@ export function ManualInvoiceDialog({
           <Field label="Buyer GSTIN (optional)"><Input value={form.buyerGstin} onChange={(e) => setForm((f) => ({ ...f, buyerGstin: e.target.value.toUpperCase() }))} placeholder="e.g. 27AAAAA0000A1Z5" maxLength={15} /></Field>
         </div>
 
+        <div className="rounded-md border border-primary/40 bg-primary/5 px-3 py-2.5">
+          <label className="block space-y-1.5">
+            <span className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-primary">
+              <ScanBarcode className="h-4 w-4" />
+              Scan SKU
+            </span>
+            <Input
+              ref={scanRef}
+              value={scanCode}
+              onChange={(e) => setScanCode(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter') return
+                e.preventDefault()
+                void handleScan()
+              }}
+              placeholder="Scan or type a SKU and press Enter"
+              aria-label="Scan SKU"
+              autoFocus
+              disabled={saving}
+              className="bg-background"
+            />
+          </label>
+          {scanNote ? <p className={`mt-1.5 text-[11px] ${scanNote.startsWith('Added') ? 'text-muted-foreground' : 'text-danger-700'}`}>{scanNote}</p> : null}
+        </div>
+
         <div>
           <div className="mb-2 flex items-center justify-between">
             <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Line items</p>
@@ -397,7 +423,10 @@ export function ManualInvoiceDialog({
               <thead>
                 <tr className="border-b border-border/60 text-left text-xs uppercase tracking-wide text-muted-foreground">
                   <th className="min-w-[210px] px-3 py-2 font-medium">Product / SKU</th>
+                  <th className="w-28 px-2 py-2 font-medium">HUID</th>
                   <th className="w-20 px-2 py-2 text-right font-medium">Qty</th>
+                  <th className="w-24 px-2 py-2 text-right font-medium">Discount</th>
+                  <th className="w-24 px-2 py-2 text-right font-medium">Stock</th>
                   <th className="w-28 px-2 py-2 text-right font-medium">Net wt / pc</th>
                   <th className="w-28 px-2 py-2 text-right font-medium">Rate / gm</th>
                   <th className="w-28 px-2 py-2 text-right font-medium">Making / gm</th>
@@ -437,6 +466,9 @@ export function ManualInvoiceDialog({
                               makingCharge: '',
                               pieceRate: '',
                               priceAdjustment: '',
+                              stock: null,
+                              discount: '',
+                              huid: '',
                             })
                             setProductQuery(v)
                           }}
@@ -476,7 +508,16 @@ export function ManualInvoiceDialog({
                         ) : null}
                       </td>
                       <td className="px-2 py-1.5">
+                        <Input value={line.huid} onChange={(e) => setLine(index, { huid: e.target.value })} aria-label={`HUID for line ${index + 1}`} placeholder="HUID" className="h-8 text-xs" maxLength={32} />
+                      </td>
+                      <td className="px-2 py-1.5">
                         <Input type="number" min="1" value={line.qty} onChange={(e) => setLine(index, { qty: e.target.value })} aria-label={`Qty for line ${index + 1}`} className="h-8 text-right text-xs" />
+                      </td>
+                      <td className="px-2 py-1.5">
+                        <Input type="number" min="0" step="0.01" value={line.discount} onChange={(e) => setLine(index, { discount: e.target.value })} aria-label={`Discount for line ${index + 1} (₹)`} className="h-8 text-right text-xs" />
+                      </td>
+                      <td className="px-2 py-1.5 text-right text-xs tabular-nums">
+                        {line.stock == null ? <span className="text-muted-foreground">—</span> : line.stock <= 0 ? <span className="text-danger-700">Out of stock</span> : <span className="text-muted-foreground">{line.stock}</span>}
                       </td>
                       <td className="px-2 py-1.5">
                         {/* A Piece Rate line bills its fixed price: weight is not
@@ -517,6 +558,7 @@ export function ManualInvoiceDialog({
               </tbody>
             </table>
           </div>
+          {stockError ? <p className="mt-1.5 text-[11px] text-danger-700">{stockError}</p> : null}
           <p className="mt-1.5 text-[11px] text-muted-foreground">
             Rate / gm is locked to the managed silver rate; a Piece Rate product bills its fixed ₹/pc instead (weight
             and making are not part of that calculation). A picked variant's "Add to price (₹)" is EX-GST: the
@@ -530,11 +572,18 @@ export function ManualInvoiceDialog({
             <Field label="GST (%)">
               <Input type="number" min="0" step="0.01" value={form.gst} onChange={(e) => setForm((f) => ({ ...f, gst: e.target.value }))} />
             </Field>
-            <Field label="Discount (₹)">
-              <Input type="number" min="0" step="0.01" value={form.discount} onChange={(e) => setForm((f) => ({ ...f, discount: e.target.value }))} />
-            </Field>
             <Field label="Payment method">
-              <Input value={form.paymentMethod} onChange={(e) => setForm((f) => ({ ...f, paymentMethod: e.target.value }))} placeholder="Cash / UPI / Card" />
+              <Select
+                aria-label="Payment method"
+                options={[
+                  { value: 'Cash', label: 'Cash' },
+                  { value: 'UPI', label: 'UPI' },
+                  { value: 'Card', label: 'Card' },
+                  { value: 'Split', label: 'Split' },
+                ]}
+                value={form.paymentMethod}
+                onValueChange={(v) => setForm((f) => ({ ...f, paymentMethod: v }))}
+              />
             </Field>
             <Field label="Payment status">
               <Select

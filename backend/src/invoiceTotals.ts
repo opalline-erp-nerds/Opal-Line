@@ -40,6 +40,19 @@ export interface InvoiceTotals {
   grandTotal: number
 }
 
+/**
+ * Header discount plus each line's own discount — the single figure stored on
+ * the invoice and taken off the grand total. A missing or negative number
+ * counts as zero. Line discounts do not change the taxable subtotal.
+ */
+export function invoiceDiscountTotal(headerDiscount: number, lineDiscounts: number[]): number {
+  const header = Number.isFinite(headerDiscount) ? Math.max(0, roundMoney(headerDiscount)) : 0
+  const lines = lineDiscounts.reduce((sum, value) => {
+    return sum + (Number.isFinite(value) ? Math.max(0, roundMoney(value)) : 0)
+  }, 0)
+  return roundMoney(header + lines)
+}
+
 export function invoiceTotals(subtotal: number, gstRate: number, discount: number): InvoiceTotals {
   const gstAmount = gstOn(subtotal, gstRate)
   const grandTotal = roundMoney(subtotal + gstAmount - discount)
