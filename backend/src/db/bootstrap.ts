@@ -980,6 +980,7 @@ async function createSchema(sql: postgres.Sql): Promise<void> {
     await tx.unsafe(`ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS payment_method text`)
     await tx.unsafe(`ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS payment_detail text`)
     await tx.unsafe(`ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS payment_ifsc text`)
+    await tx.unsafe(`ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS invoice_number text`)
     await tx.unsafe(`CREATE INDEX IF NOT EXISTS purchase_invoices_status_idx ON purchase_invoices (status)`)
 
     // Purchase line items — what arrives, and what adds to stock.
@@ -2228,6 +2229,7 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
       `ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS payment_method text`,
       `ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS payment_detail text`,
       `ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS payment_ifsc text`,
+      `ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS invoice_number text`,
       `CREATE INDEX IF NOT EXISTS purchase_invoices_status_idx ON purchase_invoices (status)`,
       `CREATE TABLE IF NOT EXISTS purchase_invoice_items (
         id text PRIMARY KEY,

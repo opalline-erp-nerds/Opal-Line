@@ -162,6 +162,7 @@ export function buildPurchaseInvoicePayload(input: {
   paymentMethod?: string | null
   paymentDetail?: string | null
   paymentIfsc?: string | null
+  invoiceNumber?: string | null
   lines: PurchaseEntryLine[]
   sellables: SellableItem[]
 }): PurchaseInvoiceBuild {
@@ -186,6 +187,7 @@ export function buildPurchaseInvoicePayload(input: {
       paymentMethod: input.paymentMethod ?? null,
       paymentDetail: input.paymentDetail ?? null,
       paymentIfsc: input.paymentIfsc ?? null,
+      invoiceNumber: input.invoiceNumber?.trim() || null,
       items: usable.map((line) => {
         const piece = purchaseLinePricing(line, input.sellables) === 'piece_rate'
         const cost = purchaseEntryLineCost(line, input.sellables)

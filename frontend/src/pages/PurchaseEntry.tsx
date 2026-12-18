@@ -21,6 +21,7 @@ import { Badge } from '@/components/ui/badge'
 import { AppDialog } from '@/components/ui/app-dialog'
 import { DialogFooter } from '@/components/ui/dialog'
 import { SearchableSelect } from '@/components/ui/searchable-select'
+import { Select } from '@/components/ui/select'
 import { SupplierDialog, type SupplierFormPayload } from '@/components/supplier-dialog'
 import { dbApi } from '@/lib/api'
 import { exportCsv } from '@/lib/export'
@@ -56,6 +57,7 @@ interface EntryHeader {
   address: string
   date: string
   number: string
+  invoiceNumber: string
   billType: string
   notes: string
   payment: PaymentMode
@@ -182,6 +184,7 @@ function blankEntry(number: string): EntryHeader {
     address: '',
     date: todayIST(),
     number,
+    invoiceNumber: '',
     billType: 'Standard',
     notes: '',
     payment: 'cash',
@@ -440,6 +443,7 @@ export default function PurchaseEntryPage() {
         { label: 'Address', value: entry.address },
         { label: 'Date', value: formatDate(entry.date) },
         { label: 'Bill no', value: entry.number },
+        { label: 'Invoice no', value: entry.invoiceNumber },
         { label: 'Bill type', value: entry.billType },
         { label: 'Payment status', value: BILL_STATUSES.find((row) => row.value === entry.status)?.label ?? '' },
         { label: 'Payment', value: PAYMENTS.find((row) => row.value === entry.payment)?.label ?? entry.payment },
@@ -488,6 +492,7 @@ export default function PurchaseEntryPage() {
       paymentMethod: payment.paymentMethod,
       paymentDetail: payment.paymentDetail,
       paymentIfsc: payment.paymentIfsc,
+      invoiceNumber: entry.invoiceNumber,
       lines,
       sellables,
     })
@@ -686,8 +691,9 @@ export default function PurchaseEntryPage() {
           <Card className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <CardContent className="flex min-h-0 flex-1 flex-col p-0">
               <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 sm:p-5">
-              <div className="grid gap-3 md:grid-cols-12">
-                <div className="space-y-1 md:col-span-5">
+              <div className="grid items-start gap-3 md:grid-cols-12">
+                <div className="grid gap-3 md:col-span-9 md:grid-cols-9">
+                <div className="space-y-1 md:col-span-3">
                   <Label>Supplier name <span className="text-red-600">*</span></Label>
                   <div className="flex gap-2">
                     <div className="min-w-0 flex-1">
@@ -704,16 +710,13 @@ export default function PurchaseEntryPage() {
                     </Button>
                   </div>
                 </div>
-                <Field label="Mobile no" className="md:col-span-3">
+                  <Field label="Mobile no" className="md:col-span-2">
                   <Input value={entry.mobile} readOnly placeholder="From the supplier" />
                 </Field>
-                <Field label="GSTIN" className="md:col-span-4">
+                <Field label="GSTIN" className="md:col-span-2">
                   <Input value={entry.gstin} onChange={(event) => setEntry((header) => ({ ...header, gstin: event.target.value.toUpperCase() }))} placeholder="Supplier GSTIN" />
                 </Field>
-                <Field label="Address" className="md:col-span-4 md:row-span-2">
-                  <Textarea value={entry.address} readOnly rows={4} placeholder="From the supplier" />
-                </Field>
-                <Field label="Purchase date *" className="md:col-span-4">
+                <Field label={<>Purchase date <span className="text-red-600">*</span></>} className="md:col-span-2">
                   <Input
                     type="date"
                     value={entry.date}
@@ -727,10 +730,18 @@ export default function PurchaseEntryPage() {
                     }}
                   />
                 </Field>
-                <Field label="Bill no *" className="md:col-span-4">
-                  <Input value={entry.number} readOnly aria-label="Bill no" />
+                <Field label="Address" className="md:col-span-3">
+                  <Textarea value={entry.address} readOnly rows={2} placeholder="From the supplier" />
                 </Field>
-                <Field label="Bill type" className="md:col-span-4">
+                <Field label="Invoice no" className="md:col-span-2">
+                  <Input
+                    value={entry.invoiceNumber}
+                    aria-label="Invoice no"
+                    placeholder="Supplier invoice no"
+                    onChange={(event) => setEntry((header) => ({ ...header, invoiceNumber: event.target.value }))}
+                  />
+                </Field>
+                <Field label="Bill type" className="md:col-span-2">
                   <SearchableSelect
                     value={entry.billType}
                     options={BILL_TYPES}
@@ -740,12 +751,27 @@ export default function PurchaseEntryPage() {
                     emptyText="No bill type found"
                   />
                 </Field>
-              </div>
-
-              <div className="flex flex-wrap items-end justify-between gap-4">
-                <div className="space-y-2">
-                  <Label>Payment method</Label>
-                  <div className="flex flex-wrap gap-4">
+                <Field label="Payment status" className="md:col-span-2">
+                  <Select
+                    aria-label="Payment status"
+                    value={entry.status}
+                    options={BILL_STATUSES}
+                    placeholder="Select"
+                    onValueChange={(value) => setEntry((header) => ({
+                      ...header,
+                      status: value as PurchaseBillStatus,
+                      paidAmount: value === 'partial' ? header.paidAmount : '',
+                    }))}
+                  />
+                </Field>
+                </div>
+                <div className="grid content-start gap-3 md:col-span-3">
+                  <Field label={<>Bill no <span className="text-red-600">*</span></>}>
+                    <Input value={entry.number} readOnly aria-label="Bill no" />
+                  </Field>
+                  <div className="space-y-2">
+                    <Label>Payment method</Label>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                     {PAYMENTS.map((mode) => (
                       <label key={mode.value} className="inline-flex items-center gap-1.5 text-sm">
                         <input
@@ -760,75 +786,54 @@ export default function PurchaseEntryPage() {
                     ))}
                   </div>
                 </div>
-                <div className="space-y-2">
-                  <Label>Payment status</Label>
-                  <div className="flex flex-wrap gap-4">
-                    {BILL_STATUSES.map((row) => (
-                      <label key={row.value} className="inline-flex items-center gap-1.5 text-sm">
-                        <input
-                          type="radio"
-                          name="purchase-status"
-                          className="accent-primary"
-                          checked={entry.status === row.value}
-                          onChange={() => setEntry((header) => ({
-                            ...header,
-                            status: row.value,
-                            paidAmount: row.value === 'partial' ? header.paidAmount : '',
-                          }))}
-                        />
-                        {row.label}
-                      </label>
-                    ))}
-                  </div>
-                </div>
-              </div>
-
-              {entry.payment === 'card' ? (
-                <Field label="Card number" className="max-w-sm">
-                  <Input
-                    value={entry.cardNumber}
-                    inputMode="numeric"
-                    autoComplete="off"
-                    placeholder="Enter card number"
-                    aria-label="Card number"
-                    onChange={(event) => setEntry((header) => ({ ...header, cardNumber: event.target.value }))}
-                  />
-                </Field>
-              ) : null}
-              {entry.payment === 'upi' ? (
-                <Field label="UPI transaction ID" className="max-w-sm">
-                  <Input
-                    value={entry.upiTxnId}
-                    autoComplete="off"
-                    placeholder="Enter UPI transaction ID"
-                    aria-label="UPI transaction ID"
-                    onChange={(event) => setEntry((header) => ({ ...header, upiTxnId: event.target.value }))}
-                  />
-                </Field>
-              ) : null}
-              {entry.payment === 'bank' ? (
-                <div className="grid max-w-xl gap-3 sm:grid-cols-2">
-                  <Field label="Bank account number">
+                {entry.payment === 'card' ? (
+                  <Field label="Card number">
                     <Input
-                      value={entry.bankAccount}
+                      value={entry.cardNumber}
                       inputMode="numeric"
                       autoComplete="off"
-                      placeholder="Enter account number"
-                      aria-label="Bank account number"
-                      onChange={(event) => setEntry((header) => ({ ...header, bankAccount: event.target.value }))}
+                      placeholder="Enter card number"
+                      aria-label="Card number"
+                      onChange={(event) => setEntry((header) => ({ ...header, cardNumber: event.target.value }))}
                     />
                   </Field>
-                  <Field label="IFSC code">
+                ) : null}
+                {entry.payment === 'upi' ? (
+                  <Field label="UPI transaction ID">
                     <Input
-                      value={entry.bankIfsc}
+                      value={entry.upiTxnId}
                       autoComplete="off"
-                      placeholder="Enter IFSC code"
-                      aria-label="IFSC code"
-                      onChange={(event) => setEntry((header) => ({ ...header, bankIfsc: event.target.value.toUpperCase() }))}
+                      placeholder="Enter UPI transaction ID"
+                      aria-label="UPI transaction ID"
+                      onChange={(event) => setEntry((header) => ({ ...header, upiTxnId: event.target.value }))}
                     />
                   </Field>
+                ) : null}
+                {entry.payment === 'bank' ? (
+                  <>
+                    <Field label="Bank account number">
+                      <Input
+                        value={entry.bankAccount}
+                        inputMode="numeric"
+                        autoComplete="off"
+                        placeholder="Enter account number"
+                        aria-label="Bank account number"
+                        onChange={(event) => setEntry((header) => ({ ...header, bankAccount: event.target.value }))}
+                      />
+                    </Field>
+                    <Field label="IFSC code">
+                      <Input
+                        value={entry.bankIfsc}
+                        autoComplete="off"
+                        placeholder="Enter IFSC code"
+                        aria-label="IFSC code"
+                        onChange={(event) => setEntry((header) => ({ ...header, bankIfsc: event.target.value.toUpperCase() }))}
+                      />
+                    </Field>
+                  </>
+                ) : null}
                 </div>
-              ) : null}
+              </div>
               {entry.status === 'partial' ? (
                 <Field label="Amount paid *" className="max-w-xs">
                   <Input
@@ -1250,7 +1255,7 @@ export default function PurchaseEntryPage() {
   )
 }
 
-function Field({ label, children, className }: { label: string; children: ReactNode; className?: string }) {
+function Field({ label, children, className }: { label: ReactNode; children: ReactNode; className?: string }) {
   return (
     <div className={cn('space-y-1', className)}>
       <Label>{label}</Label>

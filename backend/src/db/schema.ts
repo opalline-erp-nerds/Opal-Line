@@ -554,6 +554,8 @@ export const purchaseInvoices = pgTable('purchase_invoices', {
   paymentDetail: text('payment_detail'),
   /** Bank IFSC. NULL unless the method is Bank. */
   paymentIfsc: text('payment_ifsc'),
+  /** Supplier's own invoice number, separate from our bill number. */
+  invoiceNumber: text('invoice_number'),
   /** Supplier tax details — needed to claim input credit. */
   supplierGstin: text('supplier_gstin'),
   supplierState: text('supplier_state'),

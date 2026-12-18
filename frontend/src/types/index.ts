@@ -1669,6 +1669,8 @@ export interface PurchaseInvoiceInput {
   paymentDetail?: string | null
   /** Bank IFSC when the method is Bank. */
   paymentIfsc?: string | null
+  /** Supplier invoice number, kept apart from our bill number. */
+  invoiceNumber?: string | null
   /** 0 disables TCS; otherwise a percentage of the pre-tax value. */
   tcsRate?: number
   /** The store the goods were received into; absent = the main store. */

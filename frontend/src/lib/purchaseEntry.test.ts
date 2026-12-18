@@ -150,6 +150,7 @@ test('invoice payload matches the create endpoint and leaves unsaved fields out'
     paymentMethod: null,
     paymentDetail: null,
     paymentIfsc: null,
+    invoiceNumber: null,
     items: [
       {
         product: 'Silver Ring',
