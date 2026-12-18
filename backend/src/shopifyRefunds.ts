@@ -33,6 +33,7 @@ import * as s from './db/schema'
 import { eq, or, sql } from 'drizzle-orm'
 import { logger } from './logger'
 import { shopifyHttpFetch } from './lib/shopifyHttp'
+import { logGraphQLErrors, operationNameOf } from './lib/shopifyGraphql'
 import { reverseAward } from './loyalty'
 
 const GRAPHQL_TIMEOUT_MS = 20_000
@@ -48,6 +49,7 @@ export interface ShopifyGraphQLResult<T> {
 /** Exported so the live verification scripts can hit the same admin endpoint. */
 export async function adminGraphQL<T>(query: string, variables: Record<string, unknown> = {}): Promise<ShopifyGraphQLResult<T>> {
   if (!isConfigured()) return { ok: false, error: 'Shopify is not configured' }
+  const operation = operationNameOf(query, 'adminGraphQL')
   const url = `https://${config.shop}.myshopify.com/admin/api/${config.apiVersion}/graphql.json`
   let lastError = 'Shopify request failed'
 
@@ -82,6 +84,10 @@ export async function adminGraphQL<T>(query: string, variables: Record<string, u
       }
       if (json.errors?.length) {
         const throttled = json.errors.some((e) => String(e.extensions?.code ?? '').toUpperCase() === 'THROTTLED')
+        // HTTP 200 + errors[]: this used to be folded into a single string
+        // with no operation or field path, so a deprecated selection was
+        // indistinguishable from a rate limit in the logs.
+        logGraphQLErrors(operation, json.errors, { attempt, throttled })
         if (throttled && attempt < MAX_ATTEMPTS - 1) {
           await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)))
           lastError = 'Shopify throttled the request'

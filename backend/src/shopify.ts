@@ -20,6 +20,7 @@ import { CONSTANTS, shopifyMaxPages } from './constants'
 import { logger } from './logger'
 import { FetchTimeoutError } from './lib/fetchTimeout'
 import { shopifyHttpFetch } from './lib/shopifyHttp'
+import { logGraphQLErrors } from './lib/shopifyGraphql'
 import { recordAudit } from './activity'
 import { listLocationMappings, resolveErpLocationForShopify } from './shopifyLocations'
 import { importedErpStatus, paymentForGateways } from './shopifyOrderPipeline'
@@ -4549,6 +4550,11 @@ export async function createShopifyDraftOrder(payload: DraftOrderPayload): Promi
       return { ok: false, errors: [text], message: withScopeFixHint(text) }
     }
 
+    // 200 + errors[] (a deprecated/unknown DraftOrderInput field, for one)
+    // is logged with the operation name; the userErrors below already reach
+    // sync_logs, this puts it in the server log too.
+    logGraphQLErrors('draftOrderCreate', json?.errors ?? [])
+
     const result = json?.data?.draftOrderCreate
     if (!result?.draftOrder?.id) {
       const msg =
@@ -4596,6 +4602,7 @@ export async function createShopifyDraftOrder(payload: DraftOrderPayload): Promi
             errors?: Array<{ message?: string }>
           }
         | null
+      logGraphQLErrors('draftOrderComplete', completeJson?.errors ?? [])
       const completeResult = completeJson?.data?.draftOrderComplete
       const completedOrder = completeResult?.draftOrder?.order
       if (completedOrder?.id || completedOrder?.name) {
@@ -4689,7 +4696,12 @@ async function findShopifyOrderIdByName(name: string): Promise<string | undefine
       if (res.ok) {
         const json = (await res.json().catch(() => null)) as {
           data?: { orders?: { edges?: Array<{ node?: { id?: string } }> } }
+          errors?: Array<{ message?: string; path?: Array<string | number> }>
         } | null
+        // A 200 carrying errors[] (deprecated selection, bad search term, …)
+        // used to be dropped on the floor here: the caller then reported
+        // "order not found" with nothing in the log to explain why.
+        logGraphQLErrors('findShopifyOrderIdByName', json?.errors ?? [], { orderName: name })
         const gid = json?.data?.orders?.edges?.[0]?.node?.id
         if (gid) return gid
       }
@@ -4757,6 +4769,7 @@ export async function updateShopifyOrder(payload: ShopifyOrderUpdateInput): Prom
       json?.data?.orderUpdate?.userErrors
         ?.map((u) => (u.field ? `${u.field.join('.')}: ${u.message}` : u.message))
         .filter((m): m is string => Boolean(m)) ?? []
+    logGraphQLErrors('orderUpdate', json?.errors ?? [], { orderName })
     const gqlErrors = json?.errors?.map((e) => e.message).filter((m): m is string => Boolean(m)) ?? []
     const all = [...errors, ...gqlErrors]
     const ok = res.ok && all.length === 0
@@ -4827,6 +4840,13 @@ function mapImportedFulfillment(status: string | null | undefined): string {
     case 'partial':
     case 'partially_fulfilled':
       return 'partial'
+    // API 2026-10: an order with nothing to ship (services / digital lines)
+    // reports FULFILLMENT_NOT_REQUIRED. It is not "unfulfilled" — landing in
+    // the default left a permanent pending shipment on the Order board for
+    // goods that will never be dispatched.
+    case 'not_required':
+    case 'fulfillment_not_required':
+      return 'fulfilled'
     default:
       return 'unfulfilled'
   }

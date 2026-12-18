@@ -79,7 +79,15 @@ export function deriveStage(order: StageInput): PipelineStage {
   const coarsePayment = String((order as StageInput & { payment?: string | null }).payment ?? '').toLowerCase()
   if (order.cancelledAt || erp === 'cancelled') return 'cancelled'
   if (order.closedAt) return 'archived'
-  if (native === 'FULFILLED' || (!native && coarseFulfillment === 'fulfilled') || erp === 'fulfilled') return 'fulfilled'
+  // FULFILLMENT_NOT_REQUIRED (2026-10) has nothing pending: bucket it with
+  // the fulfilled orders instead of falling through to `open`.
+  if (
+    native === 'FULFILLED' ||
+    native === 'FULFILLMENT_NOT_REQUIRED' ||
+    (!native && coarseFulfillment === 'fulfilled') ||
+    erp === 'fulfilled'
+  )
+    return 'fulfilled'
   if (native === 'PARTIALLY_FULFILLED' || (!native && coarseFulfillment === 'partial')) return 'partially_fulfilled'
   if (erp === 'confirmed' || erp === 'processing') return 'in_progress'
   if (native === 'IN_PROGRESS' || native === 'ON_HOLD' || native === 'SCHEDULED') return 'in_progress'
@@ -113,12 +121,30 @@ export function normalizeFinancialStatus(value: unknown): string | null {
   return FINANCIAL_ENUM[text.toLowerCase()] ?? text.toUpperCase()
 }
 
+/**
+ * Spellings that are aliases of one canonical `displayFulfillmentStatus`.
+ *
+ * `FULFILLMENT_NOT_REQUIRED` joined the enum in API `2026-10`: an order whose
+ * lines need no fulfilment at all (services, digital goods). It has to survive
+ * as itself — not fall through as an unknown status, and never read as "not
+ * yet fulfilled".
+ */
+const FULFILLMENT_ENUM: Record<string, string> = {
+  PARTIAL: 'PARTIALLY_FULFILLED',
+  NOT_REQUIRED: 'FULFILLMENT_NOT_REQUIRED',
+  FULFILLMENT_NOT_REQUIRED: 'FULFILLMENT_NOT_REQUIRED',
+}
+
 /** REST's `partial` and GraphQL's `PARTIALLY_FULFILLED` are the same state. */
 export function normalizeFulfillmentStatus(value: unknown): string | null {
   const text = String(value ?? '').trim().replace(/[\s-]+/g, '_').toUpperCase()
   if (!text) return null
-  if (text === 'PARTIAL') return 'PARTIALLY_FULFILLED'
-  return text
+  return FULFILLMENT_ENUM[text] ?? text
+}
+
+/** True when Shopify says the order has nothing to fulfil (2026-10 enum). */
+export function isFulfillmentNotRequired(status: unknown): boolean {
+  return normalizeFulfillmentStatus(status) === 'FULFILLMENT_NOT_REQUIRED'
 }
 
 /**
@@ -136,7 +162,7 @@ export function importedErpStatus(
 ): string {
   if (String(snapshot?.cancelledAt ?? '').trim()) return 'cancelled'
   const fulfillment = String(snapshot?.fulfillmentStatus ?? '').trim().toUpperCase()
-  if (fulfillment === 'FULFILLED') return 'fulfilled'
+  if (fulfillment === 'FULFILLED' || fulfillment === 'FULFILLMENT_NOT_REQUIRED') return 'fulfilled'
   if (fulfillment === 'PARTIALLY_FULFILLED') return 'processing'
   return 'imported'
 }
@@ -178,6 +204,11 @@ export function erpFulfillmentFor(status: string | null | undefined): string | n
       return 'processing'
     case 'RESTOCKED':
       return 'returned'
+    // Nothing to fulfil (2026-10). The coarse column must not sit at
+    // "unfulfilled" — no shipment is pending — and returning null would make
+    // the status read as unknown to `deriveStage` and the Order board.
+    case 'FULFILLMENT_NOT_REQUIRED':
+      return 'fulfilled'
     case 'UNFULFILLED':
     case 'ON_HOLD':
     case 'SCHEDULED':
@@ -570,9 +601,13 @@ export function buildOrderPatch(
       // transition from a KNOWN unfulfilled/partial state.
       if (previousNative && !changes.includes('became-fulfilled')) changes.push('became-fulfilled')
     }
+    // A FULFILLMENT_NOT_REQUIRED transition is not a cancelled fulfilment: it
+    // must never raise the "Fulfilment Cancelled — the order is open again"
+    // timeline entry for an order that was never fulfilled by us.
     if (
       previousNative === 'FULFILLED' &&
       snap.fulfillmentStatus !== 'FULFILLED' &&
+      !isFulfillmentNotRequired(snap.fulfillmentStatus) &&
       !preserveLocalDispatch &&
       !changes.includes('unfulfilled')
     ) {
@@ -679,17 +714,28 @@ export function buildOrderPatch(
   let nextStatus: string | null = null
   if (snap.cancelledAt) nextStatus = 'cancelled'
   else if (erp === 'cancelled' && (hasVerifiedCancellation || isManualErpOrder)) nextStatus = 'cancelled'
-  else if (snap.fulfillmentStatus === 'FULFILLED') nextStatus = 'fulfilled'
+  else if (snap.fulfillmentStatus === 'FULFILLED' || isFulfillmentNotRequired(snap.fulfillmentStatus)) nextStatus = 'fulfilled'
   else if (erp === 'cancelled') {
     // Shopify says this order is live and there is no cancellation timestamp:
     // the flag came from stale data (the old voided mapping or an unverified
     // local cancel). Put it back in the New/Processing pipeline.
-    nextStatus = snap.fulfillmentStatus === 'PARTIALLY_FULFILLED' ? 'processing' : 'imported'
+    nextStatus =
+      snap.fulfillmentStatus === 'PARTIALLY_FULFILLED'
+        ? 'processing'
+        : isFulfillmentNotRequired(snap.fulfillmentStatus)
+          ? 'fulfilled'
+          : 'imported'
     changes.push('status-reopened')
   }
   // A fulfilment cancelled in Shopify must recalculate the stage it set — but a
-  // stage the operator set by hand is not ours to undo.
-  else if (erp === 'fulfilled' && String(local.shopifyFulfillmentStatus ?? '').toUpperCase() === 'FULFILLED') nextStatus = 'processing'
+  // stage the operator set by hand is not ours to undo, and a switch to
+  // FULFILLMENT_NOT_REQUIRED is not a fulfilment being cancelled either.
+  else if (
+    erp === 'fulfilled' &&
+    String(local.shopifyFulfillmentStatus ?? '').toUpperCase() === 'FULFILLED' &&
+    !isFulfillmentNotRequired(snap.fulfillmentStatus)
+  )
+    nextStatus = 'processing'
   if (nextStatus && nextStatus !== (local.status ?? '')) {
     patch.status = nextStatus
     changes.push('status')

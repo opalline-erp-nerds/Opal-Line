@@ -5,6 +5,7 @@ import * as s from './db/schema'
 import { config, isConfigured } from './config'
 import { logger } from './logger'
 import { shopifyHttpFetch } from './lib/shopifyHttp'
+import { logGraphQLErrors, operationNameOf } from './lib/shopifyGraphql'
 import {
   earnForShopifyOrder,
   getBalance,
@@ -42,6 +43,7 @@ export interface ShopifyGraphQLResult<T> {
 
 async function adminGraphQL<T>(query: string, variables: Record<string, unknown> = {}): Promise<ShopifyGraphQLResult<T>> {
   if (!isConfigured()) return { ok: false, error: 'Shopify is not configured' }
+  const operation = operationNameOf(query, 'loyaltyGraphQL')
   const url = `https://${config.shop}.myshopify.com/admin/api/${config.apiVersion}/graphql.json`
 
   let lastError = 'Shopify request failed'
@@ -81,6 +83,9 @@ async function adminGraphQL<T>(query: string, variables: Record<string, unknown>
       if (json.errors?.length) {
         const message = json.errors.map((e) => e.message ?? 'GraphQL error').join('; ')
         const throttled = json.errors.some((e) => e.extensions?.code === 'THROTTLED')
+        // 200 + errors[] is logged with the operation and the field path —
+        // a metafield rejection must be attributable, not just "failed".
+        logGraphQLErrors(operation, json.errors, { attempt, throttled })
         if (throttled) {
           lastError = 'Shopify GraphQL throttled'
           await new Promise((resolve) => setTimeout(resolve, 1000 * (attempt + 1)))
