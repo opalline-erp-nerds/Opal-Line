@@ -26,7 +26,7 @@
  *   - Nothing here touches stock. The import owns the one-time deduction; a
  *     state sync must never deduct (or restock) a second time.
  */
-import { and, desc, eq, or } from 'drizzle-orm'
+import { and, desc, eq, inArray, or } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
 import { db } from './db/client'
 import * as s from './db/schema'
@@ -188,6 +188,32 @@ export function erpFulfillmentFor(status: string | null | undefined): string | n
   }
 }
 
+/**
+ * Gateways Shopify reports for pay-on-delivery orders in
+ * `payment_gateway_names` (the human name, e.g. "Cash on Delivery"). The bare
+ * `cod` alternative is word-bounded so a gateway like "Codat" never matches.
+ */
+const COD_GATEWAY_PATTERN = /cash on delivery|collect on delivery|\bcod\b/i
+
+/** True when the order's gateway list says the customer pays on delivery. */
+export function isCashOnDelivery(gateways: unknown): boolean {
+  return (Array.isArray(gateways) ? gateways : []).some((g) => COD_GATEWAY_PATTERN.test(String(g ?? '').trim()))
+}
+
+/**
+ * The ERP `payment` value for an order we only know through Shopify.
+ *
+ * COD is recorded only while nothing has been collected (`pending` or an
+ * unknown financial status): a prepaid gateway must never read as COD, and a
+ * COD order that was already collected stays `paid`. The `cod` marker is the
+ * same one the email ingest writes, so both paths agree.
+ */
+export function paymentForGateways(derived: string | null, gateways: unknown): string | null {
+  if (derived && derived !== 'pending') return derived
+  if (isCashOnDelivery(gateways)) return 'cod'
+  return derived
+}
+
 // ─── Snapshots ──────────────────────────────────────────────────────────────
 
 export interface SnapshotLine {
@@ -205,6 +231,10 @@ export interface OrderSnapshot {
   gid: string | null
   currency: string | null
   total: number | null
+  /** Shopify's `total_discounts` (REST payloads; a GraphQL refresh omits it). */
+  discount?: number | null
+  /** Shopify's `payment_gateway_names` (REST payloads) — the COD signal. */
+  gatewayNames?: string[] | null
   financialStatus: string | null
   fulfillmentStatus: string | null
   cancelledAt: string | null
@@ -292,6 +322,10 @@ export function snapshotFromRestOrder(raw: unknown): OrderSnapshot {
     gid: gidFrom('Order', o.admin_graphql_api_id, o.id),
     currency: cleanText(o.currency) || cleanText(o.presentment_currency) || null,
     total: num(o.total_price),
+    discount: o.total_discounts == null ? null : Math.round(Number(o.total_discounts) * 100) / 100,
+    gatewayNames: Array.isArray(o.payment_gateway_names)
+      ? o.payment_gateway_names.map((g: unknown) => String(g ?? '').trim()).filter(Boolean)
+      : null,
     financialStatus: normalizeFinancialStatus(o.financial_status),
     fulfillmentStatus: normalizeFulfillmentStatus(o.fulfillment_status ?? 'unfulfilled'),
     // Webhook order payloads are complete, so a null here means "not cancelled"
@@ -433,11 +467,30 @@ export interface PatchResult {
 }
 
 /**
+ * Context the caller can supply when it knows more than the order row does.
+ */
+export interface BuildOrderPatchContext {
+  /**
+   * True when a local shipment row (dispatched/delivered) proves the goods
+   * already left. A local dispatch is ERP truth: Shopify's next payload can
+   * still say UNFULFILLED (the push failed or lags behind), and overwriting
+   * the row back made the Order board flicker while `shipments` still said
+   * shipped — the same drift the cancellation preservation below prevents.
+   */
+  hasLocalShipment?: boolean
+}
+
+/**
  * Compare a Shopify snapshot with the local row and return ONLY the columns
  * that differ. An unchanged payload produces an empty patch, which is what
  * makes duplicate webhook deliveries free (no write, no event).
  */
-export function buildOrderPatch(local: LocalOrder, snap: OrderSnapshot, nowIso = new Date().toISOString()): PatchResult {
+export function buildOrderPatch(
+  local: LocalOrder,
+  snap: OrderSnapshot,
+  nowIso = new Date().toISOString(),
+  context: BuildOrderPatchContext = {},
+): PatchResult {
   const patch: OrderPatch = {}
   const changes: string[] = []
 
@@ -460,9 +513,23 @@ export function buildOrderPatch(local: LocalOrder, snap: OrderSnapshot, nowIso =
     }
   }
 
+  // A discount edited in Shopify must reach the ERP: it used to be written only
+  // by the bulk import, so a webhook-edited order kept a stale discount until
+  // the next full pull. Same diff-only rule as `total`.
+  if (snap.discount != null) {
+    const next = round2(snap.discount)
+    const current = round2(Number(local.discount ?? 0))
+    if (Math.abs(next - current) > 0.005) {
+      patch.discount = next
+      if (!changes.includes('discount')) changes.push('discount')
+    }
+  }
+
   if (snap.financialStatus) {
     setText('shopifyFinancialStatus', snap.financialStatus, 'financial')
-    const payment = erpPaymentFor(snap.financialStatus)
+    // COD comes from the gateway list, not from the financial status: a
+    // pay-on-delivery order sits at `pending` until the goods are collected.
+    const payment = paymentForGateways(erpPaymentFor(snap.financialStatus), snap.gatewayNames)
     // A pending -> paid move is a real change; refunds are reconciled by the
     // refund ledger, so this must not fight it (both agree on "refunded").
     if (payment && String(local.payment ?? '') !== payment) {
@@ -475,9 +542,21 @@ export function buildOrderPatch(local: LocalOrder, snap: OrderSnapshot, nowIso =
     const previousNative = String(local.shopifyFulfillmentStatus ?? '').toUpperCase()
     setText('shopifyFulfillmentStatus', snap.fulfillmentStatus, 'fulfillment')
     const fulfillment = erpFulfillmentFor(snap.fulfillmentStatus)
+    // A local dispatch outranks a lagging Shopify payload: while a shipment
+    // row says the goods left, `fulfillment = 'fulfilled'` is kept instead of
+    // being reverted to unfulfilled/partial (the mismatch is reported as a
+    // `dispatch-kept` timeline entry rather than a silent clobber).
+    const preserveLocalDispatch =
+      context.hasLocalShipment === true &&
+      String(local.fulfillment ?? '') === 'fulfilled' &&
+      fulfillment !== 'fulfilled'
     if (fulfillment && String(local.fulfillment ?? '') !== fulfillment) {
-      patch.fulfillment = fulfillment
-      if (!changes.includes('fulfillment')) changes.push('fulfillment')
+      if (preserveLocalDispatch) {
+        if (!changes.includes('dispatch-kept')) changes.push('dispatch-kept')
+      } else {
+        patch.fulfillment = fulfillment
+        if (!changes.includes('fulfillment')) changes.push('fulfillment')
+      }
     }
     // Only a real transition is an event. Pushing 'fulfilled' on every delivery
     // (as an unconditional check would) makes a retried webhook raise the invoice
@@ -491,7 +570,12 @@ export function buildOrderPatch(local: LocalOrder, snap: OrderSnapshot, nowIso =
       // transition from a KNOWN unfulfilled/partial state.
       if (previousNative && !changes.includes('became-fulfilled')) changes.push('became-fulfilled')
     }
-    if (previousNative === 'FULFILLED' && snap.fulfillmentStatus !== 'FULFILLED' && !changes.includes('unfulfilled')) {
+    if (
+      previousNative === 'FULFILLED' &&
+      snap.fulfillmentStatus !== 'FULFILLED' &&
+      !preserveLocalDispatch &&
+      !changes.includes('unfulfilled')
+    ) {
       changes.push('unfulfilled')
     }
   }
@@ -652,6 +736,13 @@ export function describeChanges(changes: string[], snap: OrderSnapshot): Array<[
     out.push(['Tracking Updated', `Shopify tracking${tracking}`])
   }
   if (changes.includes('financial')) out.push(['Payment Updated', `Shopify payment status: ${snap.financialStatus ?? 'unknown'}`])
+  if (changes.includes('discount')) out.push(['Discount Updated', `Shopify discount updated: ${round2(snap.discount ?? 0)}`])
+  if (changes.includes('dispatch-kept')) {
+    out.push([
+      'Dispatch Kept',
+      'A local shipment exists but Shopify still reports this order unfulfilled — the ERP fulfilment state was kept (check the fulfilment push in Sync Logs)',
+    ])
+  }
   return out
 }
 
@@ -681,11 +772,29 @@ export async function applyOrderSnapshot(
   const applied = await db.transaction(async (tx) => {
     const [current] = await tx.select().from(s.salesOrders).where(eq(s.salesOrders.id, local.id)).limit(1).for('update')
     if (!current) return { updated: false, changes: [] as string[] }
-    const { patch, changes } = buildOrderPatch(current, snap)
+    // Look the shipment up inside the same transaction: `fulfilled` rows are
+    // the only ones worth preserving, and the flag must agree with the patch.
+    let hasLocalShipment = false
+    if (String(current.fulfillment ?? '') === 'fulfilled') {
+      const [shipment] = await tx
+        .select({ id: s.shipments.id })
+        .from(s.shipments)
+        .where(and(eq(s.shipments.orderId, current.id), inArray(s.shipments.status, ['dispatched', 'delivered'])))
+        .limit(1)
+      hasLocalShipment = Boolean(shipment)
+    }
+    const { patch, changes } = buildOrderPatch(current, snap, new Date().toISOString(), { hasLocalShipment })
     if (changes.length === 0) return { updated: false, changes }
     await tx.update(s.salesOrders).set(patch).where(eq(s.salesOrders.id, current.id))
     return { updated: true, changes }
   })
+  if (applied.changes.includes('dispatch-kept')) {
+    // The clobber was avoided; make the disagreement visible instead of silent.
+    logger.warn(
+      { orderId: local.id, order: local.internalId ?? local.shopifyId, shopifyFulfillment: snap.fulfillmentStatus },
+      'Order Pipeline: Shopify reports unfulfilled but a local shipment exists — kept fulfillment=fulfilled',
+    )
+  }
   if (!applied.updated) return applied
   for (const [event, details] of describeChanges(applied.changes, snap)) {
     await insertEvent(local.id, event, details, opts.actor ?? 'shopify')

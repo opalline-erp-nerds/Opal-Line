@@ -22,7 +22,7 @@ import { FetchTimeoutError } from './lib/fetchTimeout'
 import { shopifyHttpFetch } from './lib/shopifyHttp'
 import { recordAudit } from './activity'
 import { listLocationMappings, resolveErpLocationForShopify } from './shopifyLocations'
-import { importedErpStatus } from './shopifyOrderPipeline'
+import { importedErpStatus, paymentForGateways } from './shopifyOrderPipeline'
 import { applyStockMovement, resolveMovementLocation, setStockTotalTo } from './stock'
 import { SALES_GST_RATE } from './variantPricing'
 function escapeHtml(str: string): string {
@@ -4309,9 +4309,46 @@ interface ResolveCustomerInput {
   billingAddress?: Record<string, unknown>
 }
 
-async function findShopifyCustomerId(query: string): Promise<string | undefined> {
+/**
+ * Phone equality after normalisation: exact digits, or one number carrying the
+ * other's country-code prefix (`919876543210` vs `9876543210`). The shorter
+ * side must be a real national number (≥10 digits) so a short tail can never
+ * "match" by suffix.
+ */
+export function shopifyPhoneDigitsMatch(a: string | null, b: string | null): boolean {
+  if (!a || !b) return false
+  if (a === b) return true
+  const [short, long] = a.length <= b.length ? [a, b] : [b, a]
+  return short.length >= 10 && long.endsWith(short)
+}
+
+/**
+ * True when a `customers/search.json` candidate actually IS the person we
+ * searched for. Search is fuzzy (prefix/phonetic), so `customers[0]` can be a
+ * partial match — adopting it would attach this order's data to a stranger.
+ */
+export function customerSearchCandidateMatches(
+  candidate: { email?: unknown; phone?: unknown },
+  expect: { email?: string | null; phone?: string | null },
+): boolean {
+  const email = normalizeEmail(expect.email)
+  const phone = normalizePhone(expect.phone)
+  // Every identity WE hold must agree with the candidate's: if we searched by
+  // email, the candidate must carry that email (a candidate without one is not
+  // proof of anything); the phone is checked when that is all we have.
+  if (email) return normalizeEmail(candidate.email) === email
+  if (phone) return shopifyPhoneDigitsMatch(normalizePhone(candidate.phone), phone)
+  return false
+}
+
+async function findShopifyCustomerId(
+  query: string,
+  expect?: { email?: string | null; phone?: string | null },
+): Promise<string | undefined> {
   try {
-    const url = `https://${config.shop}.myshopify.com/admin/api/${config.apiVersion}/customers/search.json?limit=5&query=${encodeURIComponent(query)}`
+    // `fields` keeps the response small and carries exactly what is verified
+    // below — an unverified first hit must never be adopted.
+    const url = `https://${config.shop}.myshopify.com/admin/api/${config.apiVersion}/customers/search.json?limit=5&fields=id,email,phone&query=${encodeURIComponent(query)}`
     const res = await shopifyFetch(url, {
       headers: {
         'X-Shopify-Access-Token': config.accessToken,
@@ -4320,9 +4357,14 @@ async function findShopifyCustomerId(query: string): Promise<string | undefined>
       },
     })
     if (!res.ok) return undefined
-    const json = (await res.json().catch(() => null)) as { customers?: Array<{ id?: number | string }> } | null
-    const id = json?.customers?.[0]?.id
-    return id != null ? String(id) : undefined
+    const json = (await res.json().catch(() => null)) as
+      | { customers?: Array<{ id?: number | string; email?: string | null; phone?: string | null }> }
+      | null
+    for (const candidate of json?.customers ?? []) {
+      if (candidate.id == null) continue
+      if (!expect || customerSearchCandidateMatches(candidate, expect)) return String(candidate.id)
+    }
+    return undefined
   } catch {
     return undefined
   }
@@ -4373,7 +4415,8 @@ async function createShopifyCustomer(input: ResolveCustomerInput): Promise<strin
   }
 }
 
-async function resolveShopifyCustomerId(input: ResolveCustomerInput): Promise<string | undefined> {
+/** Exported for tests: the search must never adopt an unverified candidate. */
+export async function resolveShopifyCustomerId(input: ResolveCustomerInput): Promise<string | undefined> {
   const queries: string[] = []
   if (input.email) queries.push(`email:${input.email}`)
   if (input.phone) queries.push(`phone:${input.phone}`)
@@ -4381,7 +4424,9 @@ async function resolveShopifyCustomerId(input: ResolveCustomerInput): Promise<st
   // GraphQL API requires it. Persisting the gid form ("gid://shopify/Customer/…")
   // into customers.shopify_id broke every bare-id match and created duplicates.
   for (const q of queries) {
-    const found = await findShopifyCustomerId(q)
+    // Every candidate is verified against the identity we searched with: a
+    // fuzzy/partial search hit must never be adopted blindly.
+    const found = await findShopifyCustomerId(q, { email: input.email, phone: input.phone })
     if (found) return found
   }
   if (input.email || input.phone || input.name) {
@@ -5006,7 +5051,9 @@ async function importShopifyOrdersUncoalesced(options?: { updatedAtMin?: string 
       const value = Math.round(Number(o.total_price ?? 0) * 100) / 100
       const items = o.line_items?.reduce((sum: number, li: any) => sum + Number(li.quantity ?? 0), 0) ?? 0
       const date = new Date(o.created_at ?? Date.now()).toISOString()
-      const payment = mapImportedPayment(o.financial_status)
+      // COD comes from the gateway list, not the financial status: a
+      // pay-on-delivery order sits at `pending` until the goods are collected.
+      const payment = paymentForGateways(mapImportedPayment(o.financial_status), o.payment_gateway_names)
       const fulfillment = mapImportedFulfillment(o.fulfillment_status)
       const rawLineItems =
         o.line_items
@@ -5753,7 +5800,7 @@ export async function refreshShopifyOrder(localOrderId: string): Promise<{ ok: b
   const customerName = `${custFirstName} ${custLastName}`.trim() || (safeStr(o.customer?.email) || safeStr(o.billing_address?.email) || 'Guest')
   const value = Math.round(Number(o.total_price ?? 0) * 100) / 100
   const items = o.line_items?.reduce((sum: number, li: any) => sum + Number(li.quantity ?? 0), 0) ?? 0
-  const payment = mapImportedPayment(o.financial_status)
+  const payment = paymentForGateways(mapImportedPayment(o.financial_status), o.payment_gateway_names)
   const fulfillment = mapImportedFulfillment(o.fulfillment_status)
 
   const addrFrom = (src: any) => parseOrderAddress(src)

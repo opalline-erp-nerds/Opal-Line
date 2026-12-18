@@ -99,6 +99,11 @@ async function prefsEnabled(keys: Array<'orderFulfilledEmail' | 'orderFulfilledW
   return out
 }
 
+/** The canonical tracking link we send customers for a shipment. */
+export function trackingUrlFor(trackingId?: string | null): string | null {
+  return trackingId ? `https://trackcourier.pythonanywhere.com/Search/AWB/${encodeURIComponent(trackingId)}` : null
+}
+
 /** Notify the customer that their order has been fulfilled/shipped. */
 export async function notifyOrderFulfilled(order: OrderLike & { trackingId?: string | null; carrier?: string | null }): Promise<void> {
   try {
@@ -112,9 +117,7 @@ export async function notifyOrderFulfilled(order: OrderLike & { trackingId?: str
       ? `Tracking: <strong>${order.trackingId}</strong>${order.carrier ? ` (${order.carrier})` : ''}<br/>`
       : ''
     const subject = `Your order ${ref} is on its way! — Opal Line`
-    const trackingUrl = order.trackingId
-      ? `https://trackcourier.pythonanywhere.com/Search/AWB/${encodeURIComponent(order.trackingId)}`
-      : null
+    const trackingUrl = trackingUrlFor(order.trackingId)
     const html = `<div style="font-family:sans-serif;max-width:520px">
       <h2 style="margin:0 0 8px">Good news, ${name}! 🎉</h2>
       <p>Your order <strong>${ref}</strong>${order.items ? ` (${order.items} item${order.items === 1 ? '' : 's'})` : ''} worth <strong>₹${fmtAmount(order.value)}</strong> has been packed and is on its way to you.</p>

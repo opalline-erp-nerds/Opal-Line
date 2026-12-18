@@ -47,7 +47,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { dbApi, shopifyApi, printTemplatesApi, formatApiError } from '@/lib/api'
+import { dbApi, shopifyApi, printTemplatesApi, formatApiError, ApiError } from '@/lib/api'
 import { computeLineStockErrors, stockErrorsFromApiError } from '@/lib/orderStock'
 import { useOrderAutoRefresh } from '@/hooks/use-order-auto-refresh'
 import { newOrdersMessage } from '@/lib/orderAutoRefresh'
@@ -2520,14 +2520,114 @@ function AddressFields({
 }
 
 /** Customer 360: lifetime stats, recent orders, outstanding dues for this order's customer. */
+export type Customer360State = 'idle' | 'loading' | 'ready' | 'missing' | 'error'
+
+/**
+ * The body of the Customer 360 card. Split out (and exported) so each state is
+ * renderable in a unit test: a 404 must read as "no data yet" and a failure as
+ * "unavailable + retry" — the old card collapsed both into a perpetual
+ * "Loading…".
+ */
+export function Customer360Body({
+  state,
+  data,
+  onRetry,
+}: {
+  state: Customer360State
+  data: Customer360 | null
+  onRetry: () => void
+}) {
+  if (state === 'ready' && data) {
+    return (
+      <>
+        <div className="grid grid-cols-3 gap-2">
+          <div className="rounded-md border p-2">
+            <p className="text-[10px] text-muted-foreground">Lifetime value</p>
+            <p className="text-sm font-semibold tabular-nums">{formatCurrency(data.lifetimeValue)}</p>
+          </div>
+          <div className="rounded-md border p-2">
+            <p className="text-[10px] text-muted-foreground">Orders</p>
+            <p className="text-sm font-semibold tabular-nums">{data.totalOrders}</p>
+          </div>
+          <div className={cn('rounded-md border p-2', data.outstanding > 0 && 'border-red-500/40 bg-red-500/10')}>
+            <p className="text-[10px] text-muted-foreground">Outstanding</p>
+            <p className="text-sm font-semibold tabular-nums">{formatCurrency(data.outstanding)}</p>
+          </div>
+        </div>
+        {data.orders.length > 0 && (
+          <div>
+            <p className="mb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Recent orders</p>
+            <div className="space-y-1">
+              {data.orders.slice(0, 5).map((o) => (
+                <div key={o.id} className="flex items-center justify-between gap-2 text-xs">
+                  <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{o.internalId || o.shopifyId || o.id.slice(0, 8)}</span>
+                  <span className="shrink-0 text-muted-foreground">{o.date ? formatDate(o.date) : ''}</span>
+                  <span className="shrink-0 tabular-nums font-medium">{formatCurrency(Number(o.value ?? 0))}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+        {data.payments.filter((p) => (p.amount ?? 0) !== 0).length > 0 && (
+          <div>
+            <p className="mb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Recent payments</p>
+            <div className="space-y-1">
+              {data.payments.slice(0, 5).map((p) => (
+                <div key={p.id} className="flex items-center justify-between gap-2 text-xs">
+                  <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{p.invoice ?? p.ref ?? '—'}</span>
+                  <span className="shrink-0 text-muted-foreground">{p.date ? formatDate(p.date) : ''}</span>
+                  <span className={cn('shrink-0 tabular-nums font-medium', (p.amount ?? 0) < 0 && 'text-red-500 dark:text-red-400')}>
+                    {formatCurrency(Number(p.amount ?? 0))}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </>
+    )
+  }
+  if (state === 'missing') {
+    return <p className="text-xs text-muted-foreground">No 360 data recorded for this customer yet.</p>
+  }
+  if (state === 'error') {
+    return (
+      <p className="text-xs text-muted-foreground">
+        Customer 360 is unavailable right now.{' '}
+        <button type="button" className="font-medium text-foreground underline" onClick={onRetry}>
+          Retry
+        </button>
+      </p>
+    )
+  }
+  return <p className="text-xs text-muted-foreground">Loading…</p>
+}
+
 function Customer360Card({ customer }: { customer: string }) {
   const [data, setData] = useState<Customer360 | null>(null)
+  const [state, setState] = useState<Customer360State>('idle')
   const [open, setOpen] = useState(false)
 
+  const load = useCallback(() => {
+    setState('loading')
+    dbApi.customer360(customer)
+      .then((next) => {
+        setData(next)
+        setState('ready')
+      })
+      .catch((err: unknown) => {
+        setData(null)
+        // A 404 is a real answer (no 360 row for this customer yet); anything
+        // else is a transport/server failure. Both used to leave the card on a
+        // perpetual "Loading…" because `data` stayed null.
+        setState(err instanceof ApiError && err.status === 404 ? 'missing' : 'error')
+      })
+  }, [customer])
+
   useEffect(() => {
-    if (!open || !customer || data) return
-    dbApi.customer360(customer).then(setData).catch(() => setData(null))
-  }, [open, customer, data])
+    if (!open || !customer || state !== 'idle') return
+    load()
+  }, [open, customer, state, load])
 
   if (!customer) return null
   return (
@@ -2538,56 +2638,7 @@ function Customer360Card({ customer }: { customer: string }) {
       </button>
       {open && (
         <div className="mt-2 space-y-2">
-          {!data ? (
-            <p className="text-xs text-muted-foreground">Loading…</p>
-          ) : (
-            <>
-              <div className="grid grid-cols-3 gap-2">
-                <div className="rounded-md border p-2">
-                  <p className="text-[10px] text-muted-foreground">Lifetime value</p>
-                  <p className="text-sm font-semibold tabular-nums">{formatCurrency(data.lifetimeValue)}</p>
-                </div>
-                <div className="rounded-md border p-2">
-                  <p className="text-[10px] text-muted-foreground">Orders</p>
-                  <p className="text-sm font-semibold tabular-nums">{data.totalOrders}</p>
-                </div>
-                <div className={cn('rounded-md border p-2', data.outstanding > 0 && 'border-red-500/40 bg-red-500/10')}>
-                  <p className="text-[10px] text-muted-foreground">Outstanding</p>
-                  <p className="text-sm font-semibold tabular-nums">{formatCurrency(data.outstanding)}</p>
-                </div>
-              </div>
-              {data.orders.length > 0 && (
-                <div>
-                  <p className="mb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Recent orders</p>
-                  <div className="space-y-1">
-                    {data.orders.slice(0, 5).map((o) => (
-                      <div key={o.id} className="flex items-center justify-between gap-2 text-xs">
-                        <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{o.internalId || o.shopifyId || o.id.slice(0, 8)}</span>
-                        <span className="shrink-0 text-muted-foreground">{o.date ? formatDate(o.date) : ''}</span>
-                        <span className="shrink-0 tabular-nums font-medium">{formatCurrency(Number(o.value ?? 0))}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-              {data.payments.filter((p) => (p.amount ?? 0) !== 0).length > 0 && (
-                <div>
-                  <p className="mb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Recent payments</p>
-                  <div className="space-y-1">
-                    {data.payments.slice(0, 5).map((p) => (
-                      <div key={p.id} className="flex items-center justify-between gap-2 text-xs">
-                        <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{p.invoice ?? p.ref ?? '—'}</span>
-                        <span className="shrink-0 text-muted-foreground">{p.date ? formatDate(p.date) : ''}</span>
-                        <span className={cn('shrink-0 tabular-nums font-medium', (p.amount ?? 0) < 0 && 'text-red-500 dark:text-red-400')}>
-                          {formatCurrency(Number(p.amount ?? 0))}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </>
-          )}
+          <Customer360Body state={state} data={data} onRetry={load} />
         </div>
       )}
     </div>
