@@ -853,11 +853,11 @@ function cachedHandler(resource: SyncResource) {
   return async (_req: express.Request, res: express.Response) => {
     try {
       if (!isConfigured()) {
-        return res.status(503).json({ error: 'Shopify is not configured. See server/.env' })
+        return res.json({ syncedAt: null, data: [], configured: false })
       }
       await ensureSynced(resource)
       const data = store[resource]
-      res.json({ syncedAt: store.lastSync[resource] ?? null, data })
+      res.json({ syncedAt: store.lastSync[resource] ?? null, data, configured: true })
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown error'
       res.status(502).json({ error: message })
@@ -1030,6 +1030,9 @@ app.get('/api/v1/shopify/products/compare', requirePermission('shopify', 'view')
   try {
     const { compareProductsWithShopify } = await import('./syncCompare')
     const result = await compareProductsWithShopify()
+    if (!result.configured) {
+      return res.json({ ok: true, rows: [], syncedAt: null, configured: false })
+    }
     res.status(result.ok ? 200 : 503).json(result)
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error'

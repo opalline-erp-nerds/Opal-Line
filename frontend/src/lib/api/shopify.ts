@@ -228,12 +228,12 @@ export const shopifyApi = {
       method: 'POST',
     }),
   getProducts: () => request<{ syncedAt: string | null; data: SyncProduct[] }>('/shopify/products'),
-  compareProducts: () => request<{ ok: boolean; rows: SyncCompareRow[]; syncedAt: string | null; error?: string }>('/shopify/products/compare'),
+  compareProducts: () => request<{ ok: boolean; rows: SyncCompareRow[]; syncedAt: string | null; error?: string; configured?: boolean }>('/shopify/products/compare'),
   pullProduct: (localId: string) =>
     request<{ ok: boolean; pulled?: { price: number; stock: number; title: string } }>(`/shopify/products/${encodeURIComponent(localId)}/pull`, { method: 'POST' }),
   getCustomers: () => request<{ syncedAt: string | null; data: SyncCustomer[] }>('/shopify/customers'),
   getInventory: () => request<{ syncedAt: string | null; data: SyncInventory[] }>('/shopify/inventory'),
-  getPrice: () => request<{ syncedAt: string | null; data: SyncPrice[] }>('/shopify/price'),
+  getPrice: () => request<{ syncedAt: string | null; data: SyncPrice[]; configured?: boolean }>('/shopify/price'),
   applyPrice: () => request<{ ok: boolean; updated: number; skipped: number; errors: string[] }>('/shopify/price/apply', { method: 'POST' }),
   pushProducts: (ids?: string[]) =>
     request<{ ok: boolean; created: number; updated?: number; skipped: number; errors: string[]; message?: string }>('/shopify/products/push', {

@@ -14,8 +14,9 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { shopifyApi, type SyncCompareRow } from '@/lib/api'
+import { shopifyApi, ApiError, type SyncCompareRow } from '@/lib/api'
 import { useAuth } from '@/auth/auth-context'
+import { ShopifyNotConfigured } from '@/components/shopify/sync-cards'
 
 const fmt = (n: number | null) => (n == null ? '—' : n.toLocaleString('en-IN'))
 
@@ -59,6 +60,7 @@ export default function SyncComparePage() {
   const [syncedAt, setSyncedAt] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [configured, setConfigured] = useState(true)
   const [filter, setFilter] = useState<Filter>('diffs')
   const [pulling, setPulling] = useState<string | null>(null)
   const [pullMsg, setPullMsg] = useState<{ ok: boolean; text: string } | null>(null)
@@ -197,9 +199,18 @@ export default function SyncComparePage() {
       const res = await shopifyApi.compareProducts()
       setRows(res.rows)
       setSyncedAt(res.syncedAt)
+      setConfigured(res.configured ?? true)
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Comparison failed')
       setRows([])
+      // Only a 503 means "Shopify is not configured" (an older backend that
+      // has not been updated yet); any other failure is a real error and must
+      // not masquerade as an unconfigured store — the error card below
+      // explains those on its own.
+      if (e instanceof ApiError && e.status === 503) {
+        setConfigured(false)
+      } else {
+        setError(e instanceof Error ? e.message : 'Comparison failed')
+      }
     } finally {
       setLoading(false)
     }
@@ -256,6 +267,8 @@ export default function SyncComparePage() {
           </Button>
         }
       />
+
+      {!configured && <ShopifyNotConfigured />}
 
       {syncedAt && (
         <p className="text-xs text-muted-foreground">Shopify catalog fetched {new Date(syncedAt).toLocaleString()}</p>
