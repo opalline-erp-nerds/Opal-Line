@@ -128,13 +128,37 @@ describe('registerShopifyWebhooks reports the reason per topic', () => {
   })
 })
 
+/**
+ * Read a source file with line endings normalised to `\n`.
+ *
+ * `core.autocrlf=true` checks these files out as CRLF on Windows while git
+ * stores (and Linux CI reads) LF, so any assertion that embeds a newline must
+ * be made against one canonical form — otherwise a test can pass on Windows
+ * and fail on CI for reasons that have nothing to do with the code.
+ */
+function readSource(relative: string): string {
+  return readFileSync(join(__dirname, relative), 'utf8').replace(/\r\n/g, '\n')
+}
+
 test('the repair endpoint hands the per-topic reasons to the UI', () => {
-  const source = readFileSync(join(__dirname, 'index.ts'), 'utf8')
+  const source = readSource('index.ts')
   const start = source.indexOf("app.post('/api/v1/settings/webhook-health/repair'")
   assert.ok(start > 0, 'the repair route exists')
   const end = source.indexOf('\napp.', start + 10)
   const handler = source.slice(start, end > 0 ? end : start + 900)
-  assert.ok(handler.includes('report.failed'), 'the report is no longer discarded')
-  assert.ok(handler.includes('failures: report.failed'), 'and is returned as `failures`')
-  assert.ok(!handler.includes('await registerShopifyWebhooks()\n'), 'nothing else runs it and drops the result')
+
+  // The report is captured…
+  assert.match(handler, /\bconst\s+report\s*=\s*await\s+registerShopifyWebhooks\(/, 'the report is captured')
+  // …and explicitly handed back to the UI.
+  assert.match(handler, /\bfailures:\s*report\.failed\b/, 'the per-topic reasons are returned as `failures`')
+
+  // A bare, unassigned call would await the report and drop it. Line-anchored
+  // (and evaluated on the normalised text) so `const report = await …` passes
+  // while `    await registerShopifyWebhooks()` fails on Windows AND Linux —
+  // the old `includes('…()\n')` probe only worked on CRLF checkouts.
+  assert.doesNotMatch(
+    handler,
+    /^[ \t]*await\s+registerShopifyWebhooks\(/m,
+    'nothing else runs it and drops the result',
+  )
 })

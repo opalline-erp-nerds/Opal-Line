@@ -23,7 +23,9 @@ before(async () => {
   ;({ compareProductsWithShopify } = await import('./syncCompare'))
 })
 
-const indexSource = readFileSync(join(__dirname, 'index.ts'), 'utf8')
+// Normalised to `\n`: `core.autocrlf` checks this out as CRLF on Windows while
+// CI reads LF, and these assertions slice the source on newlines.
+const indexSource = readFileSync(join(__dirname, 'index.ts'), 'utf8').replace(/\r\n/g, '\n')
 
 describe('Shopify unconfigured — read-only endpoints', () => {
   test('the premise holds: this process has no Shopify credentials', () => {

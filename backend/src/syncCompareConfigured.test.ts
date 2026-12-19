@@ -163,7 +163,9 @@ test('only an unconfigured store gets the empty configured:false payload', async
 })
 
 test('the compare route and its mapping never test `configured` for truthiness', () => {
-  const route = readFileSync(join(__dirname, 'index.ts'), 'utf8')
+  // Normalised to `\n` so the newline-bounded slice behaves the same on a
+  // Windows CRLF checkout and on Linux CI.
+  const route = readFileSync(join(__dirname, 'index.ts'), 'utf8').replace(/\r\n/g, '\n')
   const start = route.indexOf("app.get('/api/v1/shopify/products/compare'")
   assert.ok(start > 0, 'the compare route exists')
   const handler = route.slice(start, route.indexOf('\napp.', start + 10))

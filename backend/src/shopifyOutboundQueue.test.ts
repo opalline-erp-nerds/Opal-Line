@@ -193,7 +193,9 @@ test(
 )
 
 test('the outbound-queue routes exist with the right permissions', () => {
-  const source = readFileSync(join(__dirname, 'index.ts'), 'utf8')
+  // Normalised to `\n`: these route/permission probes cut the source at
+  // newline boundaries, which must resolve identically on CRLF and LF.
+  const source = readFileSync(join(__dirname, 'index.ts'), 'utf8').replace(/\r\n/g, '\n')
 
   const readStart = source.indexOf("app.get('/api/v1/shopify/outbound-queue'")
   assert.ok(readStart > 0, 'GET /api/v1/shopify/outbound-queue is registered')
