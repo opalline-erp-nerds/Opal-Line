@@ -41,21 +41,66 @@ function newState(hasPriceDiff: boolean, hasStockDiff: boolean): string {
   return 'in-sync'
 }
 
-export async function compareProductsWithShopify(): Promise<{ ok: boolean; rows: ProductSyncRow[]; syncedAt: string | null; error?: string; configured?: boolean }> {
+export interface ProductSyncCompareResult {
+  ok: boolean
+  rows: ProductSyncRow[]
+  syncedAt: string | null
+  error?: string
+  /**
+   * Whether the STORE is configured — never "did this run succeed".
+   *
+   * It is `false` on exactly one path (no SHOPIFY_STORE_URL / access token)
+   * and `true` on every other path, including a run that failed for some other
+   * reason. The route reads `configured === false`, so a falsy `configured`
+   * here used to make a perfectly configured store answer "Not Connected" on
+   * /shopify/compare.
+   */
+  configured: boolean
+}
+
+export interface CompareDeps {
+  /** Test seam: replaces the live `ensureSynced('products')` catalog fetch. */
+  sync?: () => Promise<void>
+}
+
+export async function compareProductsWithShopify(deps: CompareDeps = {}): Promise<ProductSyncCompareResult> {
   if (!isConfigured()) return { ok: true, rows: [], syncedAt: null, configured: false }
-  if (!db) return { ok: false, rows: [], syncedAt: null, error: 'Database is not configured' }
+  if (!db) return { ok: false, rows: [], syncedAt: null, error: 'Database is not configured', configured: true }
 
   // Fresh catalog fetch using the sync pipeline (ensureSynced refreshes the
   // shared store when stale), then compare against local rows.
   try {
-    const { ensureSynced } = await import('./shopify')
-    await ensureSynced('products')
+    if (deps.sync) {
+      await deps.sync()
+    } else {
+      const { ensureSynced } = await import('./shopify')
+      await ensureSynced('products')
+    }
   } catch (err) {
     logger.warn({ err }, 'syncCompare: product fetch failed')
-    return { ok: false, rows: [], syncedAt: null, error: err instanceof Error ? err.message : 'Fetch failed' }
+    return { ok: false, rows: [], syncedAt: null, error: err instanceof Error ? err.message : 'Fetch failed', configured: true }
   }
 
-  return buildComparison()
+  const built = await buildComparison()
+  return { ...built, configured: true }
+}
+
+/**
+ * The exact JSON body `GET /api/v1/shopify/products/compare` answers.
+ *
+ * Extracted so the "configured run keeps its rows / only an unconfigured run
+ * gets the empty payload" contract is unit-testable without booting the
+ * server. The check is deliberately `=== false`: `configured` is a real
+ * boolean on every path now, and a falsy test would swallow a configured run
+ * that merely failed.
+ */
+export function compareRouteBody(
+  result: ProductSyncCompareResult,
+): ProductSyncCompareResult | { ok: true; rows: ProductSyncRow[]; syncedAt: null; configured: false } {
+  if (result.configured === false) {
+    return { ok: true, rows: [], syncedAt: null, configured: false }
+  }
+  return result
 }
 
 async function buildComparison(): Promise<{ ok: boolean; rows: ProductSyncRow[]; syncedAt: string | null; error?: string }> {

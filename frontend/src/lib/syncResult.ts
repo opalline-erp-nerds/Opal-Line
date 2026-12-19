@@ -1,5 +1,20 @@
 import type { SyncResource, SyncResult } from '@/types/shopify'
 
+/**
+ * `sync_logs.resource` → the label the dashboard shows next to an entry.
+ *
+ * Lives beside `describeSyncResult` (the Shopify sync helper) because both
+ * translate the sync API's vocabulary for the UI. `price` was missing once, so
+ * a price sync log rendered as the raw word "price".
+ */
+export const resourceLabel: Record<string, string> = {
+  orders: 'Orders',
+  products: 'Products',
+  customers: 'Customers',
+  inventory: 'Inventory',
+  price: 'Price',
+}
+
 export interface SyncOutcome {
   ok: boolean
   message: string

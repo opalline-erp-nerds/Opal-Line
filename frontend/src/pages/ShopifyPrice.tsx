@@ -6,6 +6,8 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { DataTable } from '@/components/ui/data-table'
+import { TablePagination } from '@/components/ui/table-pagination'
+import { slicePage } from '@/lib/pagination'
 import { StatCard } from '@/components/ui/stat-card'
 import { Input } from '@/components/ui/input'
 import { Search } from 'lucide-react'
@@ -32,6 +34,8 @@ export default function ShopifyPricePage() {
   const canRecompute = hasPagePermission('/shopify/price', 'create')
   const canPush = hasPagePermission('/shopify/price', 'edit')
   const [query, setQuery] = useState('')
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState<number>(25)
   const [pushing, setPushing] = useState(false)
   const [pushResult, setPushResult] = useState<{ ok: boolean; updated: number; skipped: number; errors: string[] } | null>(null)
 
@@ -44,6 +48,11 @@ export default function ShopifyPricePage() {
     if (!q) return data
     return data.filter((row) => JSON.stringify(row).toLowerCase().includes(q))
   }, [data, query])
+
+  // Stat cards above stay computed over the WHOLE comparison; only the table
+  // renders one page, so a few thousand products no longer become a few
+  // thousand DOM rows.
+  const paged = useMemo(() => slicePage(filtered, page, pageSize), [filtered, page, pageSize])
 
   const handlePush = async () => {
     setPushing(true)
@@ -199,10 +208,24 @@ export default function ShopifyPricePage() {
 
               <DataTable
                 columns={columns}
-                data={filtered}
+                data={paged.rows}
                 loading={loading}
                 emptyMessage={query ? 'No products match your search' : 'No products yet'}
               />
+              {!loading && filtered.length > 0 ? (
+                <TablePagination
+                  total={paged.total}
+                  page={paged.page}
+                  pageSize={pageSize}
+                  pageCount={paged.pageCount}
+                  onPageChange={setPage}
+                  onPageSizeChange={(size) => {
+                    setPageSize(size)
+                    setPage(1)
+                  }}
+                  label="products"
+                />
+              ) : null}
             </CardContent>
           </Card>
         </>

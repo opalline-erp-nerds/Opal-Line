@@ -4,8 +4,10 @@ import assert from 'node:assert/strict'
 import {
   buildOrderPatch,
   deriveStage,
+  erpFulfillmentFor,
   erpPaymentFor,
   importedErpStatus,
+  isFulfillmentNotRequired,
   normalizeFinancialStatus,
   normalizeFulfillmentStatus,
   snapshotFromRestOrder,
@@ -262,4 +264,69 @@ test('the same cancelled instant in Postgres and ISO format is not rewritten', (
   const local = localOrder({ shopifyGid: 'gid://shopify/Order/1027', status: 'cancelled', cancelledAt: '2026-11-19 10:00:00' })
   const again = buildOrderPatch(local, snapshot({ cancelledAt: '2026-11-19T10:00:00.000Z' }))
   assert.deepEqual(again.changes, [], 'a retried webhook must not rewrite the same instant')
+})
+
+test('FULFILLMENT_NOT_REQUIRED (API 2026-10) maps cleanly instead of reading as unknown', () => {
+  // The enum member itself survives verbatim; REST-ish spellings normalize
+  // onto it rather than landing as an unknown status.
+  assert.equal(normalizeFulfillmentStatus('FULFILLMENT_NOT_REQUIRED'), 'FULFILLMENT_NOT_REQUIRED')
+  assert.equal(normalizeFulfillmentStatus('not_required'), 'FULFILLMENT_NOT_REQUIRED')
+  assert.equal(normalizeFulfillmentStatus('not required'), 'FULFILLMENT_NOT_REQUIRED')
+  assert.equal(normalizeFulfillmentStatus('Not-Required'), 'FULFILLMENT_NOT_REQUIRED')
+  assert.equal(normalizeFulfillmentStatus('FULFILLMENT NOT REQUIRED'), 'FULFILLMENT_NOT_REQUIRED')
+  assert.equal(isFulfillmentNotRequired('FULFILLMENT_NOT_REQUIRED'), true)
+  assert.equal(isFulfillmentNotRequired('UNFULFILLED'), false)
+  assert.equal(isFulfillmentNotRequired(null), false)
+  assert.equal(isFulfillmentNotRequired(undefined), false)
+
+  // Coarse column, ERP stage and pipeline bucket all say the same thing:
+  // there is nothing pending, and it is not an unknown status.
+  assert.equal(erpFulfillmentFor('FULFILLMENT_NOT_REQUIRED'), 'fulfilled')
+  assert.equal(erpFulfillmentFor('UNFULFILLED'), 'unfulfilled', 'the existing mappings are untouched')
+  assert.equal(importedErpStatus({ cancelledAt: null, fulfillmentStatus: 'FULFILLMENT_NOT_REQUIRED' }), 'fulfilled')
+  assert.equal(
+    deriveStage({
+      status: 'imported',
+      fulfillment: 'unfulfilled',
+      shopifyFulfillmentStatus: 'FULFILLMENT_NOT_REQUIRED',
+      shopifyFinancialStatus: 'PAID',
+    }),
+    'fulfilled',
+    'an order with nothing to ship must not sit in the open/unfulfilled bucket',
+  )
+  // The REST import reads the same status through the same mapper.
+  const rest = snapshotFromRestOrder({ name: '#1', cancelled_at: null, financial_status: 'paid', fulfillment_status: 'not_required' })
+  assert.equal(rest.fulfillmentStatus, 'FULFILLMENT_NOT_REQUIRED')
+  assert.equal(importedErpStatus(rest), 'fulfilled')
+})
+
+test('a FULFILLED order that becomes FULFILLMENT_NOT_REQUIRED is not treated as a revert', () => {
+  const local = localOrder({ fulfillment: 'fulfilled', shopifyFulfillmentStatus: 'FULFILLED', status: 'fulfilled' })
+  const { patch, changes } = buildOrderPatch(local, snapshot({ fulfillmentStatus: 'FULFILLMENT_NOT_REQUIRED' }))
+
+  assert.equal(patch.fulfillment, undefined, 'the coarse column stays fulfilled — nothing was un-done')
+  assert.equal(patch.status, undefined, 'the stage is not flipped back to processing')
+  assert.ok(!changes.includes('unfulfilled'), 'no "Fulfilment Cancelled — the order is open again" timeline entry')
+  assert.ok(!changes.includes('fulfilled'), 'and no spurious Fulfilled entry either')
+  assert.equal(
+    patch.shopifyFulfillmentStatus,
+    'FULFILLMENT_NOT_REQUIRED',
+    'the native column still records exactly what Shopify reported',
+  )
+})
+
+test('a NOT_REQUIRED order is fulfilled without firing the fulfilment side effects', () => {
+  const local = localOrder({ fulfillment: 'unfulfilled', shopifyFulfillmentStatus: 'UNFULFILLED', status: 'imported' })
+  const { patch, changes } = buildOrderPatch(local, snapshot({ fulfillmentStatus: 'FULFILLMENT_NOT_REQUIRED' }))
+
+  assert.equal(patch.fulfillment, 'fulfilled', 'no shipment is pending')
+  assert.equal(patch.status, 'fulfilled')
+  // The invoice / customer-email trigger keys on `became-fulfilled`, which is
+  // reserved for a real Shopify FULFILLED transition.
+  assert.ok(!changes.includes('fulfilled'), "no 'Fulfilled' timeline entry")
+  assert.ok(!changes.includes('became-fulfilled'), 'no invoice or customer email for an order that never shipped')
+
+  // The real transition still works exactly as before.
+  const transition = buildOrderPatch(local, snapshot({ fulfillmentStatus: 'FULFILLED' }))
+  assert.ok(transition.changes.includes('became-fulfilled'))
 })

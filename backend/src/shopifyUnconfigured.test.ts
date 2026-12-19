@@ -23,7 +23,9 @@ before(async () => {
   ;({ compareProductsWithShopify } = await import('./syncCompare'))
 })
 
-const indexSource = readFileSync(join(__dirname, 'index.ts'), 'utf8')
+// Normalised to `\n`: `core.autocrlf` checks this out as CRLF on Windows while
+// CI reads LF, and these assertions slice the source on newlines.
+const indexSource = readFileSync(join(__dirname, 'index.ts'), 'utf8').replace(/\r\n/g, '\n')
 
 describe('Shopify unconfigured — read-only endpoints', () => {
   test('the premise holds: this process has no Shopify credentials', () => {
@@ -49,11 +51,19 @@ describe('Shopify unconfigured — read-only endpoints', () => {
     assert.ok(start > 0, 'the compare route exists')
     const end = indexSource.indexOf('\napp.', start + 10)
     const handler = indexSource.slice(start, end > 0 ? end : start + 1500)
-    assert.ok(handler.includes('!result.configured'), 'the unconfigured result short-circuits')
+    // The body is decided in syncCompare.compareRouteBody so the mapping is
+    // unit-testable without booting the server.
+    assert.ok(handler.includes('compareRouteBody(result)'), 'the route delegates the configured/unconfigured split')
+    assert.ok(!handler.includes('!result.configured'), 'never a falsy check — that is the Not-Connected bug')
+    assert.ok(!handler.includes('status(503)'), 'a configured compare run answers 200, never 503')
+
+    const compareSource = readFileSync(join(__dirname, 'syncCompare.ts'), 'utf8')
+    assert.ok(compareSource.includes('result.configured === false'), 'the unconfigured result short-circuits')
     assert.ok(
-      handler.includes('res.json({ ok: true, rows: [], syncedAt: null, configured: false })'),
-      'with a 200 empty payload instead of the 503 the generic branch would send',
+      compareSource.includes('return { ok: true, rows: [], syncedAt: null, configured: false }'),
+      'with a 200 empty payload instead of a 503',
     )
+    assert.ok(!compareSource.includes('if (!result.configured)'), 'strict equality only, never a falsy check')
   })
 
   test('compareProductsWithShopify() returns the 200-shaped empty result', async () => {
@@ -63,6 +73,22 @@ describe('Shopify unconfigured — read-only endpoints', () => {
     assert.deepEqual(result.rows, [])
     assert.equal(result.syncedAt, null)
     assert.equal(result.error, undefined, 'no error message to render as a failure')
+  })
+
+  test('no /api/v1/shopify/* route still gates on a falsy `configured` flag', () => {
+    // Audit (Shopify Batch 5): `price`, `orders`, `products`, `customers` and
+    // `inventory` all go through cachedHandler, which decides `configured` from
+    // isConfigured() itself and always writes an explicit boolean — so none of
+    // them can read a configured store as "Not Connected". The compare route
+    // was the only one using `!result.configured`, and is pinned above.
+    const falsyChecks = indexSource.match(/!\s*[A-Za-z_$][\w$]*\.configured\b/g) ?? []
+    assert.deepEqual(falsyChecks, [], `falsy .configured checks left in index.ts: ${falsyChecks.join(', ')}`)
+    for (const r of ['orders', 'products', 'customers', 'inventory', 'price']) {
+      const at = indexSource.indexOf(`app.get('/api/v1/shopify/${r}'`)
+      assert.ok(at > 0, `GET /api/v1/shopify/${r} exists`)
+      const line = indexSource.slice(at, indexSource.indexOf('\n', at))
+      assert.ok(line.includes(`cachedHandler('${r}')`), `GET /api/v1/shopify/${r} uses the audited cachedHandler: ${line}`)
+    }
   })
 
   test('every other GET on the mount-time pages is a shell/status read (no live Shopify call)', () => {

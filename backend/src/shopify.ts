@@ -18,8 +18,10 @@ import type { SilverRateStepLog, SilverRateStepRecord } from './db/schema'
 import type { SyncCustomer, SyncLogEntry, SyncOrder, SyncPrice, SyncProduct, SyncResource, SyncStore } from './types'
 import { CONSTANTS, shopifyMaxPages } from './constants'
 import { logger } from './logger'
+import { noteShopifyCallLimit } from './shopifyCallLimit'
 import { FetchTimeoutError } from './lib/fetchTimeout'
 import { shopifyHttpFetch } from './lib/shopifyHttp'
+import { logGraphQLErrors } from './lib/shopifyGraphql'
 import { recordAudit } from './activity'
 import { listLocationMappings, resolveErpLocationForShopify } from './shopifyLocations'
 import { importedErpStatus, paymentForGateways } from './shopifyOrderPipeline'
@@ -172,7 +174,17 @@ class ShopifyError extends Error {
  */
 async function shopifyFetch(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
   try {
-    return await shopifyHttpFetch(input, init, { attempts: 1 })
+    const res = await shopifyHttpFetch(input, init, { attempts: 1 })
+    // shopifyHttpFetch inspects this header too; the check is repeated here
+    // because every hand-rolled retry loop in this file goes through
+    // shopifyFetch rather than the shared helper. The warning is rate-limited
+    // per reading, so the duplicate inspection never doubles the log line.
+    try {
+      noteShopifyCallLimit(res.headers?.get?.('x-shopify-shop-api-call-limit') ?? null)
+    } catch {
+      /* a test double without a header map — nothing to inspect */
+    }
+    return res
   } catch (err) {
     if (err instanceof FetchTimeoutError) throw new ShopifyError(err.message, 504)
     throw err
@@ -498,6 +510,13 @@ async function paginate<T>(resource: string, initialQuery = '', maxPages = shopi
   return result.items
 }
 
+/**
+ * Shopify caps a product at 200 variants; the pull slices to the same number.
+ * Reaching it means variants past the cap were dropped — that must never be
+ * silent, so `normalizeProduct` warns with the product id and title.
+ */
+export const SHOPIFY_VARIANT_SLICE_LIMIT = 200
+
 export function normalizeProduct(raw: any): SyncProduct {
   const variant = raw.variants?.[0] ?? {}
   // Shopify-style options + every variant (not just the first): the pull
@@ -513,8 +532,16 @@ export function normalizeProduct(raw: any): SyncProduct {
         }))
         .filter((o: { name: string; values: string[] }) => o.name !== '' && o.values.length > 0)
     : []
-  const variants: NonNullable<SyncProduct['variants']> = Array.isArray(raw.variants)
-    ? raw.variants.slice(0, 200).map((v: any) => ({
+  const allVariants = Array.isArray(raw.variants) ? raw.variants : []
+  if (allVariants.length >= SHOPIFY_VARIANT_SLICE_LIMIT) {
+    logger.warn(
+      { productId: raw.id, title: raw.title, variants: allVariants.length, kept: SHOPIFY_VARIANT_SLICE_LIMIT },
+      `Shopify product reached the ${SHOPIFY_VARIANT_SLICE_LIMIT}-variant slice limit — variants past the cap are NOT synced`,
+    )
+  }
+  const variants: NonNullable<SyncProduct['variants']> = allVariants
+    .slice(0, SHOPIFY_VARIANT_SLICE_LIMIT)
+    .map((v: any) => ({
         id: Number(v?.id ?? 0),
         title: String(v?.title ?? ''),
         option1: v?.option1 ?? null,
@@ -527,7 +554,6 @@ export function normalizeProduct(raw: any): SyncProduct {
         inventoryQuantity: Number(v?.inventory_quantity ?? 0),
         inventoryItemId: Number(v?.inventory_item_id ?? 0),
       }))
-    : []
   const rawTags = typeof raw.tags === 'string' ? raw.tags : Array.isArray(raw.tags) ? raw.tags.join(',') : ''
   const tagList = rawTags.split(',').map((t: string) => t.trim()).filter(Boolean)
   const collectionTag = tagList.find((t: string) => t.startsWith('opal-collection:'))
@@ -4549,6 +4575,11 @@ export async function createShopifyDraftOrder(payload: DraftOrderPayload): Promi
       return { ok: false, errors: [text], message: withScopeFixHint(text) }
     }
 
+    // 200 + errors[] (a deprecated/unknown DraftOrderInput field, for one)
+    // is logged with the operation name; the userErrors below already reach
+    // sync_logs, this puts it in the server log too.
+    logGraphQLErrors('draftOrderCreate', json?.errors ?? [])
+
     const result = json?.data?.draftOrderCreate
     if (!result?.draftOrder?.id) {
       const msg =
@@ -4596,6 +4627,7 @@ export async function createShopifyDraftOrder(payload: DraftOrderPayload): Promi
             errors?: Array<{ message?: string }>
           }
         | null
+      logGraphQLErrors('draftOrderComplete', completeJson?.errors ?? [])
       const completeResult = completeJson?.data?.draftOrderComplete
       const completedOrder = completeResult?.draftOrder?.order
       if (completedOrder?.id || completedOrder?.name) {
@@ -4689,7 +4721,12 @@ async function findShopifyOrderIdByName(name: string): Promise<string | undefine
       if (res.ok) {
         const json = (await res.json().catch(() => null)) as {
           data?: { orders?: { edges?: Array<{ node?: { id?: string } }> } }
+          errors?: Array<{ message?: string; path?: Array<string | number> }>
         } | null
+        // A 200 carrying errors[] (deprecated selection, bad search term, …)
+        // used to be dropped on the floor here: the caller then reported
+        // "order not found" with nothing in the log to explain why.
+        logGraphQLErrors('findShopifyOrderIdByName', json?.errors ?? [], { orderName: name })
         const gid = json?.data?.orders?.edges?.[0]?.node?.id
         if (gid) return gid
       }
@@ -4757,6 +4794,7 @@ export async function updateShopifyOrder(payload: ShopifyOrderUpdateInput): Prom
       json?.data?.orderUpdate?.userErrors
         ?.map((u) => (u.field ? `${u.field.join('.')}: ${u.message}` : u.message))
         .filter((m): m is string => Boolean(m)) ?? []
+    logGraphQLErrors('orderUpdate', json?.errors ?? [], { orderName })
     const gqlErrors = json?.errors?.map((e) => e.message).filter((m): m is string => Boolean(m)) ?? []
     const all = [...errors, ...gqlErrors]
     const ok = res.ok && all.length === 0
@@ -4827,6 +4865,13 @@ function mapImportedFulfillment(status: string | null | undefined): string {
     case 'partial':
     case 'partially_fulfilled':
       return 'partial'
+    // API 2026-10: an order with nothing to ship (services / digital lines)
+    // reports FULFILLMENT_NOT_REQUIRED. It is not "unfulfilled" — landing in
+    // the default left a permanent pending shipment on the Order board for
+    // goods that will never be dispatched.
+    case 'not_required':
+    case 'fulfillment_not_required':
+      return 'fulfilled'
     default:
       return 'unfulfilled'
   }

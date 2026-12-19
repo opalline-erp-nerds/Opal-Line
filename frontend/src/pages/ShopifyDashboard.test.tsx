@@ -2,11 +2,12 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { ShoppingBag } from 'lucide-react'
-import ShopifyDashboardPage, { ShopifyStatusView, SyncNote } from './ShopifyDashboard'
+import ShopifyDashboardPage, { FailedJobsPanel, ShopifyStatusView, SyncNote } from './ShopifyDashboard'
+import { resourceLabel } from '@/lib/syncResult'
 import { formatIntervalSeconds } from '@/lib/shopifyAutoSync'
 import { ShopifySyncPage } from '@/components/shopify/sync-page'
 import { AuthContext, type AuthContextValue } from '@/auth/auth-context'
-import type { ShopifyStatus } from '@/types/shopify'
+import type { OutboundQueueJob, ShopifyStatus } from '@/types/shopify'
 
 // The dashboard's data half, fed the payload GET /api/v1/shopify/status now
 // returns: DB-backed totals (including the variant count), per-resource
@@ -227,4 +228,88 @@ test('the shared sync page gates Sync Now on the page create grant', () => {
 
   const editor = renderOrdersSyncPage({ create: true })
   assert.match(editor, /Sync Now/)
+})
+
+// ── Failed outbound queue inspection & retry (Shopify Batch 5) ───────────────
+
+const failedJob: OutboundQueueJob = {
+  id: 'job-price-1',
+  kind: 'price',
+  productId: 'prod-1',
+  productSku: 'RING-925',
+  status: 'failed',
+  attempts: 6,
+  nextAttemptAt: null,
+  lastError: 'Shopify API error 403: The access token is missing required scopes',
+  updatedAt: '2026-12-19T10:00:00.000Z',
+}
+
+function openChip(overrides: Partial<Parameters<typeof ShopifyStatusView>[0]> = {}): string {
+  return renderToStaticMarkup(
+    <ShopifyStatusView
+      status={status}
+      failedJobsOpen
+      failedJobs={[failedJob]}
+      canRetryFailedJobs
+      onToggleFailedJobs={() => {}}
+      onRetryFailedJob={() => {}}
+      {...overrides}
+    />,
+  )
+}
+
+test('the red "N failed" chip is a button that opens the failed-jobs panel', () => {
+  const html = openChip()
+  const buttons = html.match(/<button[^>]*>/g) ?? []
+  const chip = buttons.find((b) => b.includes('aria-label="1 failed outbound jobs — hide details"'))
+  assert.ok(chip, `the chip must be a real button: ${buttons.join(' | ')}`)
+  assert.ok(chip.includes('aria-expanded="true"'), 'the button reports the expanded state')
+
+  assert.match(html, /Failed outbound pushes/)
+  assert.match(html, /Price/, 'the job kind is named')
+  assert.match(html, /RING-925/, 'the target product is named')
+  assert.match(html, /missing required scopes/, 'lastError is shown verbatim')
+  assert.match(html, /6 attempts/, 'the exhausted attempt count is visible')
+  assert.match(html, />Retry</, 'a retry control is offered to an editor')
+})
+
+test('the Retry button is gated by the shopify:edit grant', () => {
+  const editor = openChip()
+  assert.match(editor, />Retry</, 'an editor can re-run the job')
+
+  const viewer = openChip({ canRetryFailedJobs: false })
+  assert.doesNotMatch(viewer, />Retry</, 'a view-only role never sees a control that would 403')
+  assert.match(viewer, /missing required scopes/, 'the diagnosis is still shown')
+  assert.match(viewer, /Failed outbound pushes/, 'so is the job itself')
+})
+
+test('an empty or still-loading panel says so instead of showing nothing', () => {
+  assert.match(
+    renderToStaticMarkup(<FailedJobsPanel jobs={[]} />),
+    /No failed jobs/,
+    'an empty queue reads as "clear", not as a broken panel',
+  )
+  assert.match(
+    renderToStaticMarkup(<FailedJobsPanel jobs={null} loading />),
+    /Loading failed jobs/,
+  )
+})
+
+test('the outbound queue chip only becomes a button when there are failures', () => {
+  const pendingOnly = renderToStaticMarkup(<ShopifyStatusView status={{ ...status, queue: { pending: 3, failed: 0 } }} />)
+  assert.match(pendingOnly, /3 queued/)
+  assert.doesNotMatch(pendingOnly, /failed/, 'nothing failed → no inspector to open')
+  assert.doesNotMatch(pendingOnly, /<button[^>]*aria-label="\d+ failed outbound jobs/, 'no dead button')
+
+  const idle = renderToStaticMarkup(<ShopifyStatusView status={{ ...status, queue: { pending: 0, failed: 0 } }} />)
+  assert.doesNotMatch(idle, /queued/, 'an idle queue stays out of the way')
+})
+
+// ── resourceLabel completeness (P2-10) ───────────────────────────────────────
+
+test('resourceLabel names every sync resource, including price', () => {
+  assert.equal(resourceLabel.price, 'Price', 'a price sync log must not render as the raw word "price"')
+  for (const resource of ['orders', 'products', 'customers', 'inventory', 'price']) {
+    assert.ok(resourceLabel[resource], `resourceLabel.${resource} is present`)
+  }
 })

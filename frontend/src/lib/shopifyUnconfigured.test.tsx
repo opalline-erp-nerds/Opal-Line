@@ -29,7 +29,14 @@ test('useShopifyResource trusts the payload`s configured flag (and a 503 still m
 
 test('SyncCompare consumes the flag and renders the unconfigured card', () => {
   const source = read('../pages/SyncCompare.tsx')
-  assert.ok(source.includes('setConfigured(res.configured ?? true)'), 'the payload drives the state')
+  assert.ok(
+    source.includes('setConfigured(res.configured !== false)'),
+    'the payload drives the state — configured:false (and ONLY that) means unconfigured',
+  )
+  assert.ok(
+    source.includes('setError(res.ok === false ? res.error ||'),
+    'a configured run that failed surfaces its error instead of "Not Connected"',
+  )
   assert.ok(
     source.includes('{!configured && <ShopifyNotConfigured />}'),
     'the unconfigured card is rendered before any comparison content',
