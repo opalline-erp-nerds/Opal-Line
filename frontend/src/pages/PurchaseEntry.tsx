@@ -295,6 +295,13 @@ export default function PurchaseEntryPage() {
     })
   }, [refresh])
 
+  // The report reads the same invoice list. Reload it when this page opens so a
+  // bill deleted on Purchase Invoice is gone from the report and its totals.
+  useEffect(() => {
+    if (panel !== 'report') return
+    void refresh(false)
+  }, [panel, refresh])
+
   useEffect(() => {
     if (loading) return
     const bill = nextPurchaseBill(invoices.map((row) => row.number), todayIST())
