@@ -8,6 +8,7 @@ import {
   Link2,
   Package,
   RefreshCw,
+  RotateCcw,
   ShoppingBag,
   Users,
 } from 'lucide-react'
@@ -19,18 +20,17 @@ import { StatCard } from '@/components/ui/stat-card'
 import { EmptyState } from '@/components/ui/empty-state'
 import { shopifyApi } from '@/lib/api'
 import { useAuth } from '@/auth/auth-context'
-import { describeSyncResult } from '@/lib/syncResult'
+import { describeSyncResult, resourceLabel } from '@/lib/syncResult'
 import { formatIntervalSeconds } from '@/lib/shopifyAutoSync'
-import type { ShopifyStatus, SyncLogEntry } from '@/types/shopify'
+import type { OutboundQueueJob, ShopifyStatus, SyncLogEntry } from '@/types/shopify'
 import { formatDateTime, formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
-const resourceLabel: Record<string, string> = {
-  orders: 'Orders',
-  products: 'Products',
-  customers: 'Customers',
-  inventory: 'Inventory',
+/** Outbound queue job kind → the push the job performs. */
+const outboundKindLabel: Record<string, string> = {
+  product: 'Product content',
   price: 'Price',
+  inventory: 'Stock',
 }
 
 /**
@@ -56,6 +56,78 @@ export function SyncNote({ note }: { note: { ok: boolean; message: string } | nu
 }
 
 /**
+ * The failed outbound jobs revealed by the red "N failed" chip.
+ *
+ * The chip used to be a dead end: it counted failures but never showed what
+ * failed or offered a way to re-run it. Each row names the push kind, the
+ * product it targets and the exact `lastError`, with a Retry button that is
+ * only rendered for a role holding `shopify:edit` — a view-only operator must
+ * never be offered a control that can only answer 403.
+ */
+export function FailedJobsPanel({
+  jobs,
+  loading = false,
+  canRetry = false,
+  onRetry,
+  retryingId = null,
+}: {
+  jobs: OutboundQueueJob[] | null
+  loading?: boolean
+  canRetry?: boolean
+  onRetry?: (id: string) => void
+  retryingId?: string | null
+}) {
+  return (
+    <Card data-testid="failed-outbound-jobs" className="border-red-200 bg-red-50/40 dark:border-red-500/30">
+      <CardHeader className="pb-2">
+        <CardTitle className="text-sm text-red-700 dark:text-red-400">Failed outbound pushes</CardTitle>
+      </CardHeader>
+      <CardContent>
+        {loading ? (
+          <p className="text-sm text-muted-foreground">Loading failed jobs…</p>
+        ) : !jobs || jobs.length === 0 ? (
+          <p className="text-sm text-muted-foreground">No failed jobs — the queue is clear.</p>
+        ) : (
+          <ul className="space-y-2">
+            {jobs.map((job) => (
+              <li key={job.id} className="rounded-md border bg-card px-3 py-2.5 text-sm">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="min-w-0 font-medium text-foreground">
+                    {outboundKindLabel[job.kind] ?? job.kind}
+                    <span className="text-muted-foreground"> · {job.productSku ?? job.productId}</span>
+                  </span>
+                  <span className="flex shrink-0 items-center gap-2">
+                    <Badge variant="muted">
+                      {job.attempts} attempt{job.attempts === 1 ? '' : 's'}
+                    </Badge>
+                    {canRetry && onRetry ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => onRetry(job.id)}
+                        disabled={retryingId === job.id}
+                      >
+                        <RotateCcw className={cn('h-3.5 w-3.5', retryingId === job.id && 'animate-spin')} />
+                        {retryingId === job.id ? 'Retrying…' : 'Retry'}
+                      </Button>
+                    ) : null}
+                  </span>
+                </div>
+                {job.lastError ? (
+                  <p className="mt-1 break-words font-mono text-[11px] text-red-600 dark:text-red-400">{job.lastError}</p>
+                ) : (
+                  <p className="mt-1 text-[11px] text-muted-foreground">No error recorded.</p>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </CardContent>
+    </Card>
+  )
+}
+
+/**
  * The data half of the page, fed whatever `GET /shopify/status` returned.
  * Exported so tests can render it with a real (DB-backed) payload — server
  * rendering never runs effects, so the page itself can only show its loading
@@ -64,12 +136,30 @@ export function SyncNote({ note }: { note: { ok: boolean; message: string } | nu
 export function ShopifyStatusView({
   status,
   dbSyncInfo,
+  failedJobsOpen = false,
+  failedJobs = null,
+  failedJobsLoading = false,
+  canRetryFailedJobs = false,
+  onToggleFailedJobs,
+  onRetryFailedJob,
+  retryingJobId = null,
 }: {
   status: ShopifyStatus
   dbSyncInfo?: Record<string, string> | null
+  /** The failed-jobs panel is expanded. */
+  failedJobsOpen?: boolean
+  /** `null` = not fetched yet. */
+  failedJobs?: OutboundQueueJob[] | null
+  failedJobsLoading?: boolean
+  /** False without the `shopify:edit` grant — the Retry buttons disappear. */
+  canRetryFailedJobs?: boolean
+  onToggleFailedJobs?: () => void
+  onRetryFailedJob?: (id: string) => void
+  retryingJobId?: string | null
 }) {
   const queue = status.queue
   const queueActive = Boolean(queue && (queue.pending > 0 || queue.failed > 0))
+  const failedCount = queue?.failed ?? 0
 
   return (
     <>
@@ -96,19 +186,38 @@ export function ShopifyStatusView({
           </span>
         ) : null}
         {queueActive && queue ? (
-          <span
-            className={cn(
-              'rounded-full border px-2 py-0.5 text-[11px] font-medium',
-              queue.failed > 0
-                ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-400'
-                : 'border-warning-100 bg-warning-50 text-warning-700',
-            )}
-            title="Outbound Shopify push queue (durable, retried by the worker)"
-          >
-            {queue.pending > 0 ? `${formatNumber(queue.pending)} queued` : null}
-            {queue.pending > 0 && queue.failed > 0 ? ' · ' : null}
-            {queue.failed > 0 ? `${formatNumber(queue.failed)} failed` : null}
-          </span>
+          failedCount > 0 && onToggleFailedJobs ? (
+            // The red count is the entry point to the failed-jobs inspector.
+            <button
+              type="button"
+              onClick={onToggleFailedJobs}
+              aria-expanded={failedJobsOpen}
+              aria-label={`${formatNumber(failedCount)} failed outbound jobs — ${failedJobsOpen ? 'hide' : 'show'} details`}
+              className={cn(
+                'cursor-pointer rounded-full border px-2 py-0.5 text-[11px] font-medium transition-opacity hover:opacity-80',
+                'border-red-200 bg-red-50 text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-400',
+              )}
+              title="Outbound Shopify push queue (durable, retried by the worker) — click to inspect the failures"
+            >
+              {queue.pending > 0 ? `${formatNumber(queue.pending)} queued` : null}
+              {queue.pending > 0 ? ' · ' : null}
+              {failedJobsOpen ? `▲ ${formatNumber(failedCount)} failed` : `▼ ${formatNumber(failedCount)} failed`}
+            </button>
+          ) : (
+            <span
+              className={cn(
+                'rounded-full border px-2 py-0.5 text-[11px] font-medium',
+                failedCount > 0
+                  ? 'border-red-200 bg-red-50 text-red-700 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-400'
+                  : 'border-warning-100 bg-warning-50 text-warning-700',
+              )}
+              title="Outbound Shopify push queue (durable, retried by the worker)"
+            >
+              {queue.pending > 0 ? `${formatNumber(queue.pending)} queued` : null}
+              {queue.pending > 0 && failedCount > 0 ? ' · ' : null}
+              {failedCount > 0 ? `${formatNumber(failedCount)} failed` : null}
+            </span>
+          )
         ) : null}
         {status.lastError ? (
           <span className="ml-auto flex items-center gap-1.5 text-xs text-red-600 dark:text-red-400">
@@ -116,6 +225,16 @@ export function ShopifyStatusView({
           </span>
         ) : null}
       </div>
+
+      {failedJobsOpen ? (
+        <FailedJobsPanel
+          jobs={failedJobs}
+          loading={failedJobsLoading}
+          canRetry={canRetryFailedJobs}
+          onRetry={onRetryFailedJob}
+          retryingId={retryingJobId}
+        />
+      ) : null}
 
       <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-3 lg:grid-cols-5">
         <StatCard icon={ShoppingBag} title="Orders Synced" value={formatNumber(status.totals.orders)} accent="teal" support={lastSyncLabel(status.lastSync.orders)} />
@@ -185,6 +304,53 @@ export default function ShopifyDashboardPage() {
       setLoading(false)
     }
   }, [])
+
+  // Failed-outbound inspector: the red chip fetches and expands this.
+  const [failedJobsOpen, setFailedJobsOpen] = useState(false)
+  const [failedJobs, setFailedJobs] = useState<OutboundQueueJob[] | null>(null)
+  const [failedJobsLoading, setFailedJobsLoading] = useState(false)
+  const [retryingJobId, setRetryingJobId] = useState<string | null>(null)
+  // Retry POSTs /shopify/outbound-queue/:id/retry (`shopify:edit`): a view-only
+  // role must not be offered a button that can only answer 403.
+  const canRetryFailedJobs = hasPagePermission('/shopify/dashboard', 'edit')
+
+  const loadFailedJobs = useCallback(async () => {
+    setFailedJobsLoading(true)
+    try {
+      const res = await shopifyApi.outboundQueue()
+      setFailedJobs(res.jobs.filter((j) => j.status === 'failed'))
+    } catch {
+      // Keep whatever was on screen: a transient read failure must not erase
+      // the failures the operator is already looking at.
+      setFailedJobs((prev) => prev ?? [])
+    } finally {
+      setFailedJobsLoading(false)
+    }
+  }, [])
+
+  const toggleFailedJobs = useCallback(() => {
+    setFailedJobsOpen((open) => {
+      const next = !open
+      if (next) void loadFailedJobs()
+      return next
+    })
+  }, [loadFailedJobs])
+
+  const retryFailedJob = useCallback(
+    async (id: string) => {
+      setRetryingJobId(id)
+      try {
+        await shopifyApi.retryOutboundJob(id)
+        await loadFailedJobs()
+        await load()
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Could not retry the job')
+      } finally {
+        setRetryingJobId(null)
+      }
+    },
+    [loadFailedJobs, load],
+  )
 
   useEffect(() => {
     // Defer: load() sets loading state synchronously (react/set-state-in-effect).
@@ -274,7 +440,19 @@ export default function ShopifyDashboardPage() {
         </Card>
       ) : null}
 
-      {!loading && status && status.configured ? <ShopifyStatusView status={status} dbSyncInfo={dbSyncInfo} /> : null}
+      {!loading && status && status.configured ? (
+        <ShopifyStatusView
+          status={status}
+          dbSyncInfo={dbSyncInfo}
+          failedJobsOpen={failedJobsOpen}
+          failedJobs={failedJobs}
+          failedJobsLoading={failedJobsLoading}
+          canRetryFailedJobs={canRetryFailedJobs}
+          onToggleFailedJobs={toggleFailedJobs}
+          onRetryFailedJob={(id) => void retryFailedJob(id)}
+          retryingJobId={retryingJobId}
+        />
+      ) : null}
 
       {loading ? (
         <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-3 lg:grid-cols-5">

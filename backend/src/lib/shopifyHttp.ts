@@ -1,5 +1,6 @@
 import { fetchWithTimeout } from './fetchTimeout'
 import { noteShopifyVersionDrift } from '../shopifyApiVersion'
+import { noteShopifyCallLimit } from '../shopifyCallLimit'
 import { config } from '../config'
 
 /**
@@ -82,6 +83,13 @@ export async function shopifyHttpFetch(
         noteShopifyVersionDrift(config.apiVersion, res.headers.get('x-shopify-api-version'))
       } catch {
         /* no header map — nothing to compare */
+      }
+      // The call-limit header is the only early warning before a 429: warn
+      // (rate-limited) once the bucket is >= 80% full.
+      try {
+        noteShopifyCallLimit(res.headers.get('x-shopify-shop-api-call-limit'))
+      } catch {
+        /* no header map — nothing to inspect */
       }
     } catch (err) {
       lastError = err

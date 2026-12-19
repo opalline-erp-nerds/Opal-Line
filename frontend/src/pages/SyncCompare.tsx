@@ -49,6 +49,42 @@ function draftFromSeconds(seconds: number): { value: string; unit: IntervalUnit 
   return { value: String(seconds), unit: 'seconds' }
 }
 
+/**
+ * The auto-sync explainer sentence.
+ *
+ * `intervalLabel` comes from the backend's `formatAutoSyncInterval`, which
+ * already renders its own "Every " prefix when the schedule is on ("Every 10
+ * minutes", "Every 1 hour") — so the copy must NOT prepend another one.
+ * Exported (as a component, like `SyncNote` on the dashboard) so the exact
+ * wording can be pinned by a test.
+ */
+export function AutoSyncScheduleCopy({
+  enabled,
+  intervalLabel,
+}: {
+  enabled: boolean
+  intervalLabel: string
+}) {
+  if (enabled) {
+    return (
+      <>
+        <strong>{intervalLabel}</strong>, the sync runs both ways. An ERP edit is pushed to Shopify. A Shopify
+        edit of name, description, price, or stock is written into the ERP when that store edit is newer than
+        a pending ERP change. Orders and customers changed since the last run are pulled in on the same timer.
+        Issued invoices are not rewritten.
+      </>
+    )
+  }
+  return (
+    <>
+      Auto-sync is <strong>off</strong> ({intervalLabel}) — nothing runs on a timer until you save an interval
+      above. Use <strong>Full Sync Now</strong> for a one-off run: an ERP edit is pushed to Shopify, and a
+      newer Shopify edit of name, description, price, or stock is written into the ERP. Issued invoices are
+      not rewritten.
+    </>
+  )
+}
+
 export default function SyncComparePage() {
   const { hasPagePermission } = useAuth()
   // Full Sync Now POSTs /shopify/products/auto-sync (create); Save Interval and
@@ -197,9 +233,13 @@ export default function SyncComparePage() {
     setError('')
     try {
       const res = await shopifyApi.compareProducts()
-      setRows(res.rows)
-      setSyncedAt(res.syncedAt)
-      setConfigured(res.configured ?? true)
+      setRows(res.rows ?? [])
+      setSyncedAt(res.syncedAt ?? null)
+      // `configured` is false ONLY for a store with no credentials. A
+      // configured run that failed comes back 200 with `ok: false` and the
+      // reason in `error` — that is an error to show, not a disconnected store.
+      setConfigured(res.configured !== false)
+      setError(res.ok === false ? res.error || 'Comparison failed' : '')
     } catch (e) {
       setRows([])
       // Only a 503 means "Shopify is not configured" (an older backend that
@@ -373,21 +413,7 @@ export default function SyncComparePage() {
               ) : null}
             </div>
             <p className="text-xs text-muted-foreground">
-              {auto.enabled ? (
-                <>
-                  Every <strong>{auto.intervalLabel}</strong>, the sync runs both ways. An ERP edit is pushed to Shopify.
-                  A Shopify edit of name, description, price, or stock is written into the ERP when that store edit is
-                  newer than a pending ERP change. Orders and customers changed since the last run are pulled in on the
-                  same timer. Issued invoices are not rewritten.
-                </>
-              ) : (
-                <>
-                  Auto-sync is <strong>off</strong> ({auto.intervalLabel}) — nothing runs on a timer until you save an
-                  interval above. Use <strong>Full Sync Now</strong> for a one-off run: an ERP edit is pushed to Shopify,
-                  and a newer Shopify edit of name, description, price, or stock is written into the ERP. Issued
-                  invoices are not rewritten.
-                </>
-              )}{' '}
+              <AutoSyncScheduleCopy enabled={auto.enabled} intervalLabel={auto.intervalLabel} />{' '}
               Removing products that Shopify no longer lists stays a separate, manual choice.
             </p>
             {stockPreview && stockPreview.samples.length > 0 && (

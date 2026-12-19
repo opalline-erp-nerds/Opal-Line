@@ -7,6 +7,8 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { DataTable, type ColumnDef } from '@/components/ui/data-table'
+import { TablePagination } from '@/components/ui/table-pagination'
+import { slicePage } from '@/lib/pagination'
 import { Input } from '@/components/ui/input'
 import { useShopifyResource } from '@/lib/useShopifyResource'
 import { useAuth } from '@/auth/auth-context'
@@ -51,12 +53,18 @@ export function ShopifySyncPage<TData extends RowData>({
   // never see a button that can only answer 403.
   const canSync = hasPagePermission(path, 'create')
   const [query, setQuery] = useState('')
+  // One window at a time: the full set stays in memory for filtering and the
+  // "N of M records" count, but only `pageSize` rows are mounted.
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState<number>(25)
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     if (!q) return data
     return data.filter((row) => JSON.stringify(row).toLowerCase().includes(q))
   }, [data, query])
+
+  const paged = useMemo(() => slicePage(filtered, page, pageSize), [filtered, page, pageSize])
 
   return (
     <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-6 lg:px-7">
@@ -118,12 +126,26 @@ export function ShopifySyncPage<TData extends RowData>({
 
               <DataTable
                 columns={columns}
-                data={filtered}
+                data={paged.rows}
                 loading={loading}
                 emptyMessage={query ? 'No records match your search' : emptyTitle}
               />
               {!loading && data.length === 0 ? (
                 <p className="-mt-2 px-2 pb-2 text-xs text-muted-foreground">{emptyDescription}</p>
+              ) : null}
+              {!loading && filtered.length > 0 ? (
+                <TablePagination
+                  total={paged.total}
+                  page={paged.page}
+                  pageSize={pageSize}
+                  pageCount={paged.pageCount}
+                  onPageChange={setPage}
+                  onPageSizeChange={(size) => {
+                    setPageSize(size)
+                    setPage(1)
+                  }}
+                  label="records"
+                />
               ) : null}
             </CardContent>
           </Card>

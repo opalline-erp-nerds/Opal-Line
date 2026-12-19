@@ -729,8 +729,12 @@ export async function mergeOrderData(d: OrderEmailData): Promise<{ updated: bool
     return { updated: true, created: false }
   }
 
-  // Create the order if webhook missed it
-  await db
+  // Create the order if webhook missed it.
+  //
+  // `.returning()` decides `created`: `onConflictDoNothing()` silently drops a
+  // row that raced in (or a duplicate key) and returns NOTHING, so the old
+  // unconditional `created: true` reported a creation that never happened.
+  const inserted = await db
     .insert(schema.salesOrders)
     .values({
       id: `email-${d.orderNumber}-${Date.now()}`,
@@ -751,7 +755,8 @@ export async function mergeOrderData(d: OrderEmailData): Promise<{ updated: bool
       customerPhone: d.phone || undefined,
     })
     .onConflictDoNothing()
-  return { updated: false, created: true }
+    .returning({ id: schema.salesOrders.id })
+  return { updated: false, created: inserted.length > 0 }
 }
 
 // ─── Auto-invoice ───────────────────────────────────────────────

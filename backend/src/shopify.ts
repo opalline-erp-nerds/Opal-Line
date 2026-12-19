@@ -18,6 +18,7 @@ import type { SilverRateStepLog, SilverRateStepRecord } from './db/schema'
 import type { SyncCustomer, SyncLogEntry, SyncOrder, SyncPrice, SyncProduct, SyncResource, SyncStore } from './types'
 import { CONSTANTS, shopifyMaxPages } from './constants'
 import { logger } from './logger'
+import { noteShopifyCallLimit } from './shopifyCallLimit'
 import { FetchTimeoutError } from './lib/fetchTimeout'
 import { shopifyHttpFetch } from './lib/shopifyHttp'
 import { logGraphQLErrors } from './lib/shopifyGraphql'
@@ -173,7 +174,17 @@ class ShopifyError extends Error {
  */
 async function shopifyFetch(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
   try {
-    return await shopifyHttpFetch(input, init, { attempts: 1 })
+    const res = await shopifyHttpFetch(input, init, { attempts: 1 })
+    // shopifyHttpFetch inspects this header too; the check is repeated here
+    // because every hand-rolled retry loop in this file goes through
+    // shopifyFetch rather than the shared helper. The warning is rate-limited
+    // per reading, so the duplicate inspection never doubles the log line.
+    try {
+      noteShopifyCallLimit(res.headers?.get?.('x-shopify-shop-api-call-limit') ?? null)
+    } catch {
+      /* a test double without a header map — nothing to inspect */
+    }
+    return res
   } catch (err) {
     if (err instanceof FetchTimeoutError) throw new ShopifyError(err.message, 504)
     throw err
@@ -499,6 +510,13 @@ async function paginate<T>(resource: string, initialQuery = '', maxPages = shopi
   return result.items
 }
 
+/**
+ * Shopify caps a product at 200 variants; the pull slices to the same number.
+ * Reaching it means variants past the cap were dropped — that must never be
+ * silent, so `normalizeProduct` warns with the product id and title.
+ */
+export const SHOPIFY_VARIANT_SLICE_LIMIT = 200
+
 export function normalizeProduct(raw: any): SyncProduct {
   const variant = raw.variants?.[0] ?? {}
   // Shopify-style options + every variant (not just the first): the pull
@@ -514,8 +532,16 @@ export function normalizeProduct(raw: any): SyncProduct {
         }))
         .filter((o: { name: string; values: string[] }) => o.name !== '' && o.values.length > 0)
     : []
-  const variants: NonNullable<SyncProduct['variants']> = Array.isArray(raw.variants)
-    ? raw.variants.slice(0, 200).map((v: any) => ({
+  const allVariants = Array.isArray(raw.variants) ? raw.variants : []
+  if (allVariants.length >= SHOPIFY_VARIANT_SLICE_LIMIT) {
+    logger.warn(
+      { productId: raw.id, title: raw.title, variants: allVariants.length, kept: SHOPIFY_VARIANT_SLICE_LIMIT },
+      `Shopify product reached the ${SHOPIFY_VARIANT_SLICE_LIMIT}-variant slice limit — variants past the cap are NOT synced`,
+    )
+  }
+  const variants: NonNullable<SyncProduct['variants']> = allVariants
+    .slice(0, SHOPIFY_VARIANT_SLICE_LIMIT)
+    .map((v: any) => ({
         id: Number(v?.id ?? 0),
         title: String(v?.title ?? ''),
         option1: v?.option1 ?? null,
@@ -528,7 +554,6 @@ export function normalizeProduct(raw: any): SyncProduct {
         inventoryQuantity: Number(v?.inventory_quantity ?? 0),
         inventoryItemId: Number(v?.inventory_item_id ?? 0),
       }))
-    : []
   const rawTags = typeof raw.tags === 'string' ? raw.tags : Array.isArray(raw.tags) ? raw.tags.join(',') : ''
   const tagList = rawTags.split(',').map((t: string) => t.trim()).filter(Boolean)
   const collectionTag = tagList.find((t: string) => t.startsWith('opal-collection:'))

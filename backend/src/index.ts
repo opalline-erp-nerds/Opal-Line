@@ -871,6 +871,45 @@ app.get('/api/v1/shopify/customers', requirePermission('shopify', 'view'), cache
 app.get('/api/v1/shopify/inventory', requirePermission('shopify', 'view'), cachedHandler('inventory'))
 app.get('/api/v1/shopify/price', requirePermission('shopify', 'view'), cachedHandler('price'))
 
+// ── Outbound queue inspector (ERP → Shopify) ────────────────────────────────
+// The dashboard's red "N failed" chip used to be a dead end: the count was
+// visible but the reason (and any way to re-run the job) was not. These two
+// routes back the failed-jobs panel.
+app.get('/api/v1/shopify/outbound-queue', requirePermission('shopify', 'view'), async (_req, res) => {
+  try {
+    const { listOutboundQueueJobs } = await import('./shopifyOutbound')
+    res.json({ jobs: await listOutboundQueueJobs() })
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Could not read the outbound queue' })
+  }
+})
+
+// Re-arm a failed job after the cause is fixed. `shopify:edit`, not `view`:
+// this writes to the queue and will push to the live store on the next tick.
+app.post('/api/v1/shopify/outbound-queue/:id/retry', requirePermission('shopify', 'edit'), async (req, res) => {
+  try {
+    const id = String(routeParam(req.params.id) ?? '').trim()
+    if (!id) return res.status(400).json({ error: 'Missing outbound job id' })
+    const { retryOutboundQueueJob } = await import('./shopifyOutbound')
+    const job = await retryOutboundQueueJob(id)
+    if (!job) {
+      return res.status(404).json({ error: 'No failed outbound job with that id (it may already have been retried)' })
+    }
+    const actor = actorFromRequest(req)
+    void recordActivity({
+      action: 'Retried Shopify Push',
+      module: 'shopify',
+      entity: job.kind,
+      details: `Outbound job ${job.id} (product ${job.productId}) reset to pending: ${job.lastError ?? 'no error recorded'}`,
+      userId: actor.userId,
+      ip: actor.ip,
+    })
+    res.json({ ok: true, job })
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Could not retry the outbound job' })
+  }
+})
+
 app.post('/api/v1/shopify/price/apply', requirePermission('shopify', 'edit'), async (req, res) => {
   try {
     if (!isConfigured()) {
@@ -1028,12 +1067,14 @@ app.post('/api/v1/shopify/products/sync-db', requirePermission('shopify', 'creat
 // Product sync comparison: local DB vs live Shopify catalog (read-only)
 app.get('/api/v1/shopify/products/compare', requirePermission('shopify', 'view'), async (_req, res) => {
   try {
-    const { compareProductsWithShopify } = await import('./syncCompare')
+    const { compareProductsWithShopify, compareRouteBody } = await import('./syncCompare')
     const result = await compareProductsWithShopify()
-    if (!result.configured) {
-      return res.json({ ok: true, rows: [], syncedAt: null, configured: false })
-    }
-    res.status(result.ok ? 200 : 503).json(result)
+    // `compareRouteBody` answers the empty `configured: false` payload ONLY
+    // when the store has no credentials; a configured run always ships its
+    // real `rows` (and, when the fetch failed, `ok: false` + `error`) with
+    // `configured: true`. Treating `configured` as falsy here is what made a
+    // configured store read "Not Connected".
+    res.json(compareRouteBody(result))
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error'
     res.status(502).json({ error: message })
@@ -1852,10 +1893,12 @@ app.get('/api/v1/settings/webhook-health', requireAuth, requirePermission('syste
 
 app.post('/api/v1/settings/webhook-health/repair', requireAuth, requirePermission('system', 'edit'), async (_req, res) => {
   try {
-    const { registerShopifyWebhooks } = await import('./webhookRegistration')
-    await registerShopifyWebhooks()
-    const { getWebhookHealth } = await import('./webhookRegistration')
-    res.json(await getWebhookHealth())
+    const { registerShopifyWebhooks, getWebhookHealth } = await import('./webhookRegistration')
+    const report = await registerShopifyWebhooks()
+    const health = await getWebhookHealth()
+    // The report's per-topic failures (with the scope/setting to fix) used to
+    // be discarded here — the UI could only show a bare red "missing" badge.
+    res.json({ ...health, failures: report.failed, skipped: report.skipped ?? null, error: report.error ?? null })
   } catch (err) {
     res.status(502).json({ error: err instanceof Error ? err.message : 'Webhook repair failed' })
   }
