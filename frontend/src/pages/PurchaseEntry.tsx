@@ -32,8 +32,10 @@ import {
   buildPurchaseInvoicePayload,
   buildPurchaseReturnPayload,
   filterPurchaseReport,
+  firstPurchaseQtyError,
   halvesOfGst,
   isPurchaseLineFilled,
+  purchaseQtyFeedback,
   purchaseDocumentHtml,
   purchaseEntryLineCost,
   purchaseEntryLineTax,
@@ -313,6 +315,8 @@ export default function PurchaseEntryPage() {
   }, [loading, invoices, returns])
 
   const sellables = useMemo(() => flattenPurchasableItems(products), [products])
+  const entryQtyFeedback = useMemo(() => purchaseQtyFeedback(lines, sellables), [lines, sellables])
+  const returnQtyFeedback = useMemo(() => purchaseQtyFeedback(returnLines, sellables), [returnLines, sellables])
   const productOptions = useMemo(() => purchasableItemOptions(sellables), [sellables])
   const supplierOptions = useMemo(
     () => suppliers.map((supplier) => ({
@@ -489,6 +493,11 @@ export default function PurchaseEntryPage() {
       setEntryError(payment.error)
       return
     }
+    const qtyError = firstPurchaseQtyError(purchaseQtyFeedback(lines, sellables))
+    if (qtyError) {
+      setEntryError(qtyError)
+      return
+    }
     const built = buildPurchaseInvoicePayload({
       number: entry.number,
       supplier: entry.supplier,
@@ -572,6 +581,11 @@ export default function PurchaseEntryPage() {
       setReturnError(built.error)
       return
     }
+    const qtyError = firstPurchaseQtyError(purchaseQtyFeedback(returnLines, sellables))
+    if (qtyError) {
+      setReturnError(qtyError)
+      return
+    }
     setReturnError('')
     try {
       await printHtmlToPrinter(returnHtml(), built.payload.number, 'dialog')
@@ -591,6 +605,11 @@ export default function PurchaseEntryPage() {
     })
     if (!built.ok) {
       setReturnError(built.error)
+      return
+    }
+    const qtyError = firstPurchaseQtyError(purchaseQtyFeedback(returnLines, sellables))
+    if (qtyError) {
+      setReturnError(qtyError)
       return
     }
     setReturnSaving(true)
@@ -860,6 +879,7 @@ export default function PurchaseEntryPage() {
                 products={products}
                 options={productOptions}
                 sellables={sellables}
+                qtyFeedback={entryQtyFeedback}
                 onPatch={(index, patch) => patchLines(index, patch, 'entry')}
                 onRemove={(index) => setLines((current) => {
                   const next = current.filter((_, lineIndex) => lineIndex !== index)
@@ -986,6 +1006,7 @@ export default function PurchaseEntryPage() {
                 products={products}
                 options={productOptions}
                 sellables={sellables}
+                qtyFeedback={returnQtyFeedback}
                 onPatch={(index, patch) => patchLines(index, patch, 'return')}
                 onRemove={(index) => setReturnLines((current) => {
                   const next = current.filter((_, lineIndex) => lineIndex !== index)
@@ -1286,6 +1307,7 @@ function LineTable({
   products,
   options,
   sellables,
+  qtyFeedback,
   onPatch,
   onRemove,
 }: {
@@ -1294,6 +1316,7 @@ function LineTable({
   products: Product[]
   options: Array<{ value: string; label: string; subtitle: string | undefined; keywords: string }>
   sellables: SellableItem[]
+  qtyFeedback: Record<string, { tone: 'valid' | 'invalid'; message: string }>
   onPatch: (index: number, patch: Partial<DraftLine>) => void
   onRemove: (index: number) => void
 }) {
@@ -1317,6 +1340,7 @@ function LineTable({
           {lines.map((line, index) => {
             const cost = purchaseEntryLineCost(line, sellables)
             const tax = mode === 'entry' ? purchaseEntryLineTax(cost, line.cgstPercent, line.sgstPercent) : 0
+            const qtyState = qtyFeedback[line.key]
             const piece = line.pricingType === 'piece_rate'
             return (
               <tr key={line.key} className="border-t border-border/60">
@@ -1373,16 +1397,24 @@ function LineTable({
                     />
                   )}
                 </td>
-                <td className="px-2 py-1.5">
+                <td className="min-w-[7.5rem] px-2 py-1.5 align-top">
                   <Input
                     type="number"
                     min="1"
                     step="1"
                     value={line.qty}
                     aria-label={`Quantity ${index + 1}`}
-                    className="h-8 w-16 text-right text-xs"
+                    aria-invalid={qtyState?.tone === 'invalid' ? true : undefined}
+                    className={cn(
+                      'h-8 w-16 text-right text-xs',
+                      qtyState?.tone === 'valid' && 'border-emerald-500 focus-visible:border-emerald-500 focus-visible:ring-emerald-500/40',
+                      qtyState?.tone === 'invalid' && 'border-red-500 focus-visible:border-red-500 focus-visible:ring-red-500/40',
+                    )}
                     onChange={(event) => onPatch(index, { qty: event.target.value })}
                   />
+                  {qtyState?.tone === 'invalid' && qtyState.message ? (
+                    <p className="mt-1 max-w-[7.5rem] text-[11px] leading-snug text-red-600">{qtyState.message}</p>
+                  ) : null}
                 </td>
                 <td className="px-2 py-1.5">
                   <Input
