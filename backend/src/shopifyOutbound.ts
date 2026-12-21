@@ -463,6 +463,39 @@ export async function retryOutboundQueueJob(id: string): Promise<OutboundQueueJo
   }
 }
 
+/**
+ * Drop a failed job the operator has decided never to re-run.
+ *
+ * `retry` could only ever put a row back on the queue, so a job whose cause is
+ * permanent (a listing Shopify refuses, a product deleted in the ERP) stayed
+ * red for ever with no way to clear it. Dismissing deletes the row outright —
+ * the ERP edit that created it is gone from the queue, and a later edit simply
+ * enqueues a fresh job through `enqueueShopifyJob`.
+ *
+ * The 404 contract matches `retryOutboundQueueJob` exactly: unknown id, blank
+ * id and any job that is not `failed` are all indistinguishable from "nothing
+ * to dismiss", so a caller cannot use this endpoint to probe for job ids or to
+ * yank work that is still in flight.
+ *
+ * Returns the dismissed job, or null when there was nothing to dismiss.
+ */
+export async function dismissOutboundQueueJob(id: string): Promise<OutboundQueueJob | null> {
+  if (!db) return null
+  const jobId = String(id ?? '').trim()
+  if (!jobId) return null
+  try {
+    const deleted = await db
+      .delete(schema.shopifySyncJobs)
+      .where(and(eq(schema.shopifySyncJobs.id, jobId), eq(schema.shopifySyncJobs.status, 'failed')))
+      .returning(QUEUE_JOB_COLUMNS)
+    if (deleted.length === 0) return null
+    const [job] = await withProductSku(deleted)
+    return job ?? null
+  } catch {
+    return null
+  }
+}
+
 interface JobRow {
   id: string
   kind: string

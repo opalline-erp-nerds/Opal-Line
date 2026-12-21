@@ -910,6 +910,35 @@ app.post('/api/v1/shopify/outbound-queue/:id/retry', requirePermission('shopify'
   }
 })
 
+// Give up on a job whose cause is permanent. Same `shopify:edit` gate and the
+// same 404 contract as retry: only a `failed` row can be dismissed, so this
+// can neither probe for ids nor yank work that is still in flight. Deleting
+// the row is the point — a re-armed row would just fail again, and the red
+// chip would stay lit with nothing left to offer the operator.
+app.post('/api/v1/shopify/outbound-queue/:id/dismiss', requirePermission('shopify', 'edit'), async (req, res) => {
+  try {
+    const id = String(routeParam(req.params.id) ?? '').trim()
+    if (!id) return res.status(400).json({ error: 'Missing outbound job id' })
+    const { dismissOutboundQueueJob } = await import('./shopifyOutbound')
+    const job = await dismissOutboundQueueJob(id)
+    if (!job) {
+      return res.status(404).json({ error: 'No failed outbound job with that id (only failed jobs can be dismissed)' })
+    }
+    const actor = actorFromRequest(req)
+    void recordActivity({
+      action: 'Dismissed Shopify Push',
+      module: 'shopify',
+      entity: job.kind,
+      details: `Outbound job ${job.id} (product ${job.productId}) dismissed without a retry: ${job.lastError ?? 'no error recorded'}`,
+      userId: actor.userId,
+      ip: actor.ip,
+    })
+    res.json({ ok: true, job })
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Could not dismiss the outbound job' })
+  }
+})
+
 app.post('/api/v1/shopify/price/apply', requirePermission('shopify', 'edit'), async (req, res) => {
   try {
     if (!isConfigured()) {

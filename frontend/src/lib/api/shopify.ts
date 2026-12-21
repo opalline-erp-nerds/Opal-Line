@@ -241,6 +241,10 @@ export const shopifyApi = {
     request<{ ok: boolean; job: OutboundQueueJob }>(`/shopify/outbound-queue/${encodeURIComponent(id)}/retry`, {
       method: 'POST',
     }),
+  dismissOutboundJob: (id: string) =>
+    request<{ ok: boolean; job: OutboundQueueJob }>(`/shopify/outbound-queue/${encodeURIComponent(id)}/dismiss`, {
+      method: 'POST',
+    }),
   compareProducts: () => request<{ ok: boolean; rows: SyncCompareRow[]; syncedAt: string | null; error?: string; configured?: boolean }>('/shopify/products/compare'),
   pullProduct: (localId: string) =>
     request<{ ok: boolean; pulled?: { price: number; stock: number; title: string } }>(`/shopify/products/${encodeURIComponent(localId)}/pull`, { method: 'POST' }),

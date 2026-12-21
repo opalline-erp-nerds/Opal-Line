@@ -192,6 +192,90 @@ test(
   },
 )
 
+test(
+  'dismissOutboundQueueJob deletes a failed job and refuses everything else',
+  { skip },
+  async () => {
+    await ensureScratchReady()
+    const { db, schema } = await import('./db/client')
+    const { dismissOutboundQueueJob } = await import('./shopifyOutbound')
+    assert.ok(db, 'scratch database client did not initialize')
+
+    const marker = `batch5-dismiss-${Date.now()}`
+    const failedId = `${marker}-failed`
+    const pendingId = `${marker}-pending`
+    const doneId = `${marker}-done`
+    const at = new Date().toISOString()
+    await db.insert(schema.shopifySyncJobs).values([
+      {
+        id: failedId,
+        idempotencyKey: `price:${failedId}`,
+        kind: 'price',
+        productId: failedId,
+        status: 'failed',
+        attempts: 6,
+        nextAttemptAt: null,
+        lastError: 'Shopify API error 422: {"errors":{"taxable":["cannot be applied to gift cards"]}}',
+        createdAt: at,
+        updatedAt: at,
+      },
+      {
+        id: pendingId,
+        idempotencyKey: `inventory:${pendingId}`,
+        kind: 'inventory',
+        productId: pendingId,
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: at,
+        lastError: null,
+        createdAt: at,
+        updatedAt: at,
+      },
+      {
+        id: doneId,
+        idempotencyKey: `product:${doneId}`,
+        kind: 'product',
+        productId: doneId,
+        status: 'done',
+        attempts: 1,
+        nextAttemptAt: null,
+        lastError: null,
+        createdAt: at,
+        updatedAt: at,
+      },
+    ])
+
+    try {
+      const dismissed = await dismissOutboundQueueJob(failedId)
+      assert.ok(dismissed, 'the caller is told exactly what it dropped')
+      assert.equal(dismissed.id, failedId)
+      assert.equal(dismissed.status, 'failed')
+      assert.equal(dismissed.kind, 'price')
+      assert.match(dismissed.lastError ?? '', /gift cards/, 'the reason it was stuck travels back with it')
+
+      const remaining = await db
+        .select({ id: schema.shopifySyncJobs.id })
+        .from(schema.shopifySyncJobs)
+        .where(eq(schema.shopifySyncJobs.id, failedId))
+      assert.equal(remaining.length, 0, 'the row is gone, not merely re-labelled')
+
+      assert.equal(await dismissOutboundQueueJob(failedId), null, 'a dismissed job cannot be dismissed twice')
+      assert.equal(await dismissOutboundQueueJob(pendingId), null, 'work still in flight is never yanked')
+      assert.equal(await dismissOutboundQueueJob(doneId), null, 'a completed job is not clutter to clear')
+      assert.equal(await dismissOutboundQueueJob('does-not-exist'), null, 'an unknown id is a 404, not a crash')
+      assert.equal(await dismissOutboundQueueJob('   '), null, 'a blank id is refused')
+
+      const survivors = await db
+        .select({ id: schema.shopifySyncJobs.id })
+        .from(schema.shopifySyncJobs)
+        .where(inArray(schema.shopifySyncJobs.id, [pendingId, doneId]))
+      assert.equal(survivors.length, 2, 'an unrelated dismissal leaves every other job alone')
+    } finally {
+      await db.delete(schema.shopifySyncJobs).where(inArray(schema.shopifySyncJobs.id, [failedId, pendingId, doneId]))
+    }
+  },
+)
+
 test('the outbound-queue routes exist with the right permissions', () => {
   // Normalised to `\n`: these route/permission probes cut the source at
   // newline boundaries, which must resolve identically on CRLF and LF.
@@ -214,11 +298,27 @@ test('the outbound-queue routes exist with the right permissions', () => {
   )
   assert.ok(retryHandler.includes('retryOutboundQueueJob'), 'the handler re-arms through the queue module')
 
+  // Dismiss sits beside retry behind the identical gate — it deletes a queue
+  // row, which is at least as much of a write as putting it back to pending.
+  const dismissStart = source.indexOf("app.post('/api/v1/shopify/outbound-queue/:id/dismiss'")
+  assert.ok(dismissStart > 0, 'POST /api/v1/shopify/outbound-queue/:id/dismiss is registered')
+  const dismissHandler = source.slice(dismissStart, source.indexOf('\napp.', dismissStart + 10))
+  assert.ok(
+    dismissHandler.includes("requirePermission('shopify', 'edit')"),
+    'dismissing a push is a queue write: shopify:edit, not view',
+  )
+  assert.ok(dismissHandler.includes('dismissOutboundQueueJob'), 'the handler dismisses through the queue module')
+  assert.ok(dismissHandler.includes('404'), 'an unknown or non-failed id answers 404, matching the retry contract')
+
   // The dashboard surfaces them through the shared API client.
   const apiSource = readFileSync(join(__dirname, '..', '..', 'frontend', 'src', 'lib', 'api', 'shopify.ts'), 'utf8')
   assert.ok(apiSource.includes("'/shopify/outbound-queue'"), 'the dashboard can read the queue')
   assert.ok(
     apiSource.includes('/shopify/outbound-queue/${encodeURIComponent(id)}/retry'),
     'and retry a job by id',
+  )
+  assert.ok(
+    apiSource.includes('/shopify/outbound-queue/${encodeURIComponent(id)}/dismiss'),
+    'and dismiss one by id',
   )
 })
