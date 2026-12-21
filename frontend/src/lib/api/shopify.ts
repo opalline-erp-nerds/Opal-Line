@@ -2,6 +2,7 @@ import type {
   SalesOrder,
 } from '@/types'
 import type {
+  OutboundQueueJob,
   ShopifyStatus,
   SyncCompareRow,
   SyncCustomer,
@@ -212,7 +213,14 @@ export const shopifyApi = {
   webhookHealth: () =>
     request<{ publicBaseUrl: string | null; expectedAddress: string | null; healthy: boolean; entries: Array<{ topic: string; status: string; address?: string; id?: number }> }>('/settings/webhook-health'),
   repairWebhooks: () =>
-    request<{ healthy: boolean; entries: Array<{ topic: string; status: string }> }>('/settings/webhook-health/repair', { method: 'POST' }),
+    request<{
+      healthy: boolean
+      entries: Array<{ topic: string; status: string }>
+      /** Per-topic registration failures, each with the scope/setting to fix. */
+      failures: Array<{ topic: string; status: number; reason: string }>
+      skipped: string | null
+      error: string | null
+    }>('/settings/webhook-health/repair', { method: 'POST' }),
   offsiteBackupStatus: () =>
     request<{ configured: boolean; bucket: string | null; endpoint: string | null }>('/settings/offsite-backup'),
   testOffsiteBackup: () =>
@@ -228,12 +236,21 @@ export const shopifyApi = {
       method: 'POST',
     }),
   getProducts: () => request<{ syncedAt: string | null; data: SyncProduct[] }>('/shopify/products'),
-  compareProducts: () => request<{ ok: boolean; rows: SyncCompareRow[]; syncedAt: string | null; error?: string }>('/shopify/products/compare'),
+  outboundQueue: () => request<{ jobs: OutboundQueueJob[] }>('/shopify/outbound-queue'),
+  retryOutboundJob: (id: string) =>
+    request<{ ok: boolean; job: OutboundQueueJob }>(`/shopify/outbound-queue/${encodeURIComponent(id)}/retry`, {
+      method: 'POST',
+    }),
+  dismissOutboundJob: (id: string) =>
+    request<{ ok: boolean; job: OutboundQueueJob }>(`/shopify/outbound-queue/${encodeURIComponent(id)}/dismiss`, {
+      method: 'POST',
+    }),
+  compareProducts: () => request<{ ok: boolean; rows: SyncCompareRow[]; syncedAt: string | null; error?: string; configured?: boolean }>('/shopify/products/compare'),
   pullProduct: (localId: string) =>
     request<{ ok: boolean; pulled?: { price: number; stock: number; title: string } }>(`/shopify/products/${encodeURIComponent(localId)}/pull`, { method: 'POST' }),
   getCustomers: () => request<{ syncedAt: string | null; data: SyncCustomer[] }>('/shopify/customers'),
   getInventory: () => request<{ syncedAt: string | null; data: SyncInventory[] }>('/shopify/inventory'),
-  getPrice: () => request<{ syncedAt: string | null; data: SyncPrice[] }>('/shopify/price'),
+  getPrice: () => request<{ syncedAt: string | null; data: SyncPrice[]; configured?: boolean }>('/shopify/price'),
   applyPrice: () => request<{ ok: boolean; updated: number; skipped: number; errors: string[] }>('/shopify/price/apply', { method: 'POST' }),
   pushProducts: (ids?: string[]) =>
     request<{ ok: boolean; created: number; updated?: number; skipped: number; errors: string[]; message?: string }>('/shopify/products/push', {

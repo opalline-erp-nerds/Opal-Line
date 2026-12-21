@@ -1,4 +1,4 @@
-﻿import { randomBytes } from 'node:crypto'
+﻿import { randomBytes, randomUUID } from 'node:crypto'
 import { and, asc, eq, inArray, sql } from 'drizzle-orm'
 import { db, schema } from '../db/client'
 import { recordAudit } from '../activity'
@@ -110,23 +110,48 @@ export async function ensureDefaultAccounts(tx: Tx = db!): Promise<void> {
   for (const def of ACCOUNT_DEFS) {
     if (have.has(def.code)) continue
     const id = ACCOUNT_ID_BY_CODE[def.code]
-    await tx
+    const values = {
+      id,
+      code: def.code,
+      name: def.name,
+      type: def.type,
+      subType: def.subType,
+      parentId: null,
+      openingBalance: 0,
+      currentBalance: 0,
+      currency: 'INR',
+      branchId: null,
+      isActive: true,
+      createdAt: new Date().toISOString(),
+    } as any
+    // DO ANY conflict, not only `code`: the accounting dashboard resolves its
+    // accounts through Promise.all, so two of these run CONCURRENTLY on a
+    // fresh install. Both then insert the same canonical (id, code) tuple and
+    // the loser's `ON CONFLICT (code)` still raised `accounts_pkey` — a 500
+    // on every dashboard load until the race lost. Any unique conflict now
+    // simply means "someone else seeded it".
+    const inserted = await tx
       .insert(schema.accounts)
-      .values({
-        id,
-        code: def.code,
-        name: def.name,
-        type: def.type,
-        subType: def.subType,
-        parentId: null,
-        openingBalance: 0,
-        currentBalance: 0,
-        currency: 'INR',
-        branchId: null,
-        isActive: true,
-        createdAt: new Date().toISOString(),
-      } as any)
-      .onConflictDoNothing({ target: schema.accounts.code })
+      .values(values)
+      .onConflictDoNothing()
+      .returning({ id: schema.accounts.id })
+    if (inserted.length === 0) {
+      // The canonical id was taken. If the CODE exists now (the racing seed
+      // won), we are done; otherwise an id from a different chart collided,
+      // so the code still has to exist — give it a unique id.
+      const [byCode] = await tx
+        .select({ id: schema.accounts.id })
+        .from(schema.accounts)
+        .where(eq(schema.accounts.code, def.code))
+        .limit(1)
+      if (!byCode) {
+        await tx
+          .insert(schema.accounts)
+          .values({ ...values, id: `${id}-${randomUUID().slice(0, 8)}` })
+          .onConflictDoNothing()
+      }
+    }
+    have.add(def.code)
   }
 }
 

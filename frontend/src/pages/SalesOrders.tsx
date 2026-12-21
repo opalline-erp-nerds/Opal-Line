@@ -1,5 +1,5 @@
 import { confirmDialog, toast } from '@/components/ui/confirm'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import type { ColumnDef } from '@/lib/table'
 import {
@@ -11,7 +11,6 @@ import {
   ExternalLink,
   Eye,
   FileText,
-  Info,
   ListChecks,
   MessageCircle,
   Package,
@@ -20,6 +19,7 @@ import {
   Plus,
   Printer,
   RefreshCw,
+  ScanQrCode,
   Search,
   UserRoundCheck,
   ShoppingBag,
@@ -47,7 +47,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { dbApi, shopifyApi, printTemplatesApi, formatApiError } from '@/lib/api'
+import { dbApi, shopifyApi, printTemplatesApi, formatApiError, ApiError } from '@/lib/api'
 import { computeLineStockErrors, stockErrorsFromApiError } from '@/lib/orderStock'
 import { useOrderAutoRefresh } from '@/hooks/use-order-auto-refresh'
 import { newOrdersMessage } from '@/lib/orderAutoRefresh'
@@ -285,7 +285,6 @@ export default function SalesOrdersPage() {
 
   const [customerSel, setCustomerSel] = useState('')
   const [customerName, setCustomerName] = useState('')
-  const customerNameRef = useRef<HTMLInputElement>(null)
   const [customerEmail, setCustomerEmail] = useState('')
   const [customerPhone, setCustomerPhone] = useState('')
   const [billingAddr, setBillingAddr] = useState<OrderAddress>(emptyAddress())
@@ -1314,15 +1313,6 @@ export default function SalesOrdersPage() {
 
   const createOrder = async () => {
     const customer = customerSel === '__new__' ? customerName.trim() : customerSel
-    if (!customerSel) {
-      setFormError('Select a customer or enter a new customer name.')
-      return
-    }
-    // Name is required only while the new-customer name field is on screen.
-    if (customerSel === '__new__' && !customerName.trim()) {
-      setFormError('Enter the customer name.')
-      return
-    }
     if (!customer) {
       setFormError('Select a customer or enter a new customer name.')
       return
@@ -1444,23 +1434,12 @@ export default function SalesOrdersPage() {
     .filter((c) => c.name.trim() !== '')
     .map((c) => ({
       value: c.name,
-      label: c.phone?.trim() ? `${c.name} – ${c.phone.trim()}` : c.name,
-      keywords: `${c.name} ${c.email ?? ''} ${c.phone ?? ''}`.trim(),
-      subtitle: c.email?.trim() || undefined,
+      label: c.name,
+      keywords: `${c.email ?? ''} ${c.phone ?? ''}`.trim(),
+      subtitle: [c.email, c.phone].filter(Boolean).join(' · ') || undefined,
     }))
 
   const custSnapshot = () => JSON.stringify(custForm)
-
-  /** Switch the order form into a blank new-customer entry. The customer row is created when the order is saved. */
-  const startNewCustomer = () => {
-    setCustomerSel('__new__')
-    setCustomerName('')
-    setCustomerEmail('')
-    setCustomerPhone('')
-    setBillingAddr(emptyAddress())
-    setShippingAddr(emptyAddress())
-    window.setTimeout(() => customerNameRef.current?.focus(), 0)
-  }
 
   /** Seed the modal from the customer record + whatever the form already holds. */
   const openCustomerEditor = () => {
@@ -1673,16 +1652,13 @@ export default function SalesOrdersPage() {
           if (!open && custEditOpen) return
           setDialogOpen(open)
         }}
-        size="xl"
-        bodyClassName="px-4 py-3 sm:px-5"
+        size="lg"
         isDirty={dialogOpen && snapshotForm() !== formBaseline}
-        title={editing ? `Edit order ${editing.shopifyId}` : 'Create manual order'}
-        headerActions={
-          <p className="max-w-[28rem] text-right text-xs leading-snug text-muted-foreground">
-            {editing
-              ? 'Updated in the ERP. If syncing is on, Shopify is updated with the selected payment status.'
-              : 'Created in ERP, pushed to Shopify with the selected payment status'}
-          </p>
+        title={editing ? `Edit Order ${editing.shopifyId}` : 'Create Manual Order'}
+        description={
+          editing
+            ? 'Update the order in the ERP. If syncing is on, Shopify is updated with the note, email and shipping address.'
+            : 'Create an order in the ERP and push it to Shopify. The order is created on Shopify with the same payment status you select below.'
         }
         footer={
           created ? (
@@ -1690,7 +1666,7 @@ export default function SalesOrdersPage() {
           ) : (
             <DialogFooter>
               <Button variant="outline" onClick={() => setDialogOpen(false)} disabled={saving}>Cancel</Button>
-              <Button onClick={createOrder} disabled={saving || !customerSel}>
+              <Button onClick={createOrder} disabled={saving}>
                 {saving ? (
                   <>
                     <RefreshCw className="h-4 w-4 animate-spin" /> {editing ? 'Saving...' : syncToShopify ? 'Creating & Syncing...' : 'Creating...'}
@@ -1749,92 +1725,58 @@ export default function SalesOrdersPage() {
             </div>
           ) : (
             <>
-              <div className="space-y-3">
+              <div className="space-y-5">
                 <div>
-                  <div className="mb-1.5 flex items-center justify-between">
-                    <Label className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Customer</Label>
-                    {customerSel && customerSel !== '__new__' ? (
-                      <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={openCustomerEditor} disabled={custSaving}>
-                        <Pencil className="h-3.5 w-3.5" /> Edit
-                      </Button>
-                    ) : null}
-                  </div>
-                  <div>
-                    <Label className="text-[11px] text-muted-foreground">Customer</Label>
-                    <div className="flex items-center gap-1">
-                      <div className="w-full max-w-xs">
-                        <SearchableSelect
-                          placeholder="Select customer"
-                          searchPlaceholder="Search customers..."
-                          options={
-                            customerSel === '__new__'
-                              ? [{ value: '__new__', label: 'New customer' }, ...customerOptions]
-                              : customerOptions
-                          }
-                          value={customerSel}
-                          compact
-                          contentClassName="min-w-[16rem] max-w-sm rounded-xl z-[60] shadow-lg"
-                          onValueChange={(v) => {
-                            if (v === '__new__') return
-                            setCustomerSel(v)
-                            const c = customers.find((x) => x.name === v)
-                            setCustomerName(c?.name ?? v)
-                            setCustomerEmail(c?.email ?? '')
-                            setCustomerPhone(c?.phone ?? '')
-                            setBillingAddr({
-                              ...emptyAddress(),
-                              name: c?.name ?? v,
-                              phone: c?.phone ?? '',
-                              city: c?.city ?? '',
-                              province: c?.province ?? '',
-                            })
-                          }}
-                        />
-                      </div>
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="icon-sm"
-                        className="h-9 w-9 shrink-0 rounded-md"
-                        aria-label="Add new customer"
-                        title="Add new customer"
-                        onClick={startNewCustomer}
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                      </Button>
+                  <div className="mb-2 flex items-center justify-between">
+                    <Label className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Customer Details</Label>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-muted-foreground">Pick an existing customer or add a new one</span>
+                      {customerSel && customerSel !== '__new__' ? (
+                        <Button variant="outline" size="sm" onClick={openCustomerEditor} disabled={custSaving}>
+                          <Pencil className="h-3.5 w-3.5" /> Edit Customer Details
+                        </Button>
+                      ) : null}
                     </div>
                   </div>
-                  {customerSel ? (
-                    <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
-                      <div>
-                        <Label className="text-[11px] text-muted-foreground">Name *</Label>
-                        <Input
-                          ref={customerNameRef}
-                          className="h-8 text-xs"
-                          value={customerSel === '__new__' ? customerName : (customerName || customerSel)}
-                          onChange={(e) => setCustomerName(e.target.value)}
-                          placeholder="Customer name"
-                          readOnly={customerSel !== '__new__'}
-                        />
+                  <SearchableSelect
+                    placeholder="Select customer"
+                    searchPlaceholder="Search customers..."
+                    options={[...customerOptions, { value: '__new__', label: 'New customer…' }]}
+                    value={customerSel}
+                    compact
+                    contentClassName="min-w-[16rem] max-w-sm rounded-xl z-[60] shadow-lg"
+                    onValueChange={(v) => {
+                      setCustomerSel(v)
+                      if (v !== '__new__') {
+                        const c = customers.find((x) => x.name === v)
+                        setCustomerEmail(c?.email ?? '')
+                        setCustomerPhone(c?.phone ?? '')
+                      }
+                    }}
+                  />
+                  {customerSel === '__new__' ? (
+                    <>
+                      <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <div className="sm:col-span-1">
+                        <Label className="text-xs text-muted-foreground">Name *</Label>
+                        <Input value={customerName} onChange={(e) => setCustomerName(e.target.value)} placeholder="Customer name" />
                       </div>
-                      <div>
-                        <Label className="text-[11px] text-muted-foreground">Email</Label>
-                        <Input className="h-8 text-xs" value={customerEmail} onChange={(e) => setCustomerEmail(e.target.value)} placeholder="name@example.com" />
+                      <div className="sm:col-span-1">
+                        <Label className="text-xs text-muted-foreground">Email</Label>
+                        <Input value={customerEmail} onChange={(e) => setCustomerEmail(e.target.value)} placeholder="name@example.com" />
                       </div>
-                      <div>
-                        <Label className="text-[11px] text-muted-foreground">Phone</Label>
-                        <Input className="h-8 text-xs" value={customerPhone} onChange={(e) => setCustomerPhone(e.target.value)} placeholder="+91 …" />
+                      <div className="sm:col-span-1">
+                        <Label className="text-xs text-muted-foreground">Phone</Label>
+                        <Input value={customerPhone} onChange={(e) => setCustomerPhone(e.target.value)} placeholder="+91 …" />
                       </div>
                     </div>
-                  ) : null}
-                </div>
 
-                {customerSel ? (
-                <div>
-                    <div className="mb-1.5 flex items-center justify-between">
-                      <Label className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Billing address</Label>
-                      <label className="flex items-center gap-2 text-[11px] text-muted-foreground">
-                        Ship to same address
+                    <div className="mt-3 space-y-3">
+                      <div className="flex items-center justify-between rounded-lg border bg-muted/30 px-3 py-2.5">
+                        <div>
+                          <p className="text-sm font-medium text-foreground">Billing & shipping address are the same</p>
+                          <p className="text-[11px] text-muted-foreground">Ship to the billing address</p>
+                        </div>
                         <Switch
                           checked={sameAsBilling}
                           onCheckedChange={(on) => {
@@ -1846,265 +1788,310 @@ export default function SalesOrdersPage() {
                             setSameAsBilling(on)
                           }}
                         />
-                      </label>
-                    </div>
-                    <CompactAddressRow addr={billingAddr} onChange={setBillingAddr} />
-                    {sameAsBilling ? null : (
-                      <div className="mt-2">
-                        <Label className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Shipping address</Label>
-                        <CompactAddressRow addr={shippingAddr} onChange={setShippingAddr} />
                       </div>
+                      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                        <AddressFields title="Billing Address" addr={billingAddr} onChange={setBillingAddr} fallbackName={customerName} />
+                        {sameAsBilling ? (
+                          <div className="flex min-h-[160px] items-center justify-center rounded-md border border-dashed bg-muted/20 px-3 py-4 text-center text-xs text-muted-foreground">
+                            Shipping address will match the billing address. Toggle the switch to enter a different one.
+                          </div>
+                        ) : (
+                          <AddressFields title="Shipping Address" addr={shippingAddr} onChange={setShippingAddr} fallbackName={customerName} />
+                        )}
+                      </div>
+                    </div>
+                  </>
+                ) : null}
+              </div>
+
+              <div>
+                <div className="mb-2 flex items-center justify-between">
+                  <Label className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Product Details</Label>
+                  <Button variant="outline" size="sm" onClick={() => setLineItems((prev) => [...prev, emptyLine()])}>
+                    <Plus className="h-3.5 w-3.5" /> Add Item
+                  </Button>
+                </div>
+                {/* Silver rate indicator */}
+                {silverRateLoading ? (
+                  <div className="mb-2 flex items-center gap-2 text-xs text-muted-foreground">
+                    <span className="animate-pulse">Loading current silver rate…</span>
+                  </div>
+                ) : silverRate ? (
+                  <div className="mb-2 flex items-center justify-between text-xs">
+                    <span className="text-success-700">Current Silver Rate: ₹{silverRate.toFixed(2)}/g (from Silver Rate Management)</span>
+                    <Button variant="ghost" size="icon-sm" onClick={() => {
+                      setSilverRateLoading(true)
+                      dbApi.getSilverRate()
+                        .then((rate) => {
+                          setSilverRate(rate.rate)
+                          setSilverRateLoading(false)
+                        })
+                        .catch(() => {
+                          setSilverRateLoading(false)
+                        })
+                    }} disabled={silverRateLoading} title="Refresh silver rate">
+                      <RefreshCw className={`h-3.5 w-3.5 ${silverRateLoading ? 'animate-spin' : ''}`} />
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="mb-2 flex items-center gap-2 text-xs text-destructive">
+                    <span>Silver rate unavailable — prices will be calculated after fetching rate</span>
+                  </div>
+                )}
+                {!editing ? (
+                  <div className="mb-3">
+                    <div className="flex items-end gap-2">
+                      <div className="min-w-0 flex-1">
+                        <Label className="text-xs text-muted-foreground">Scan QR / SKU</Label>
+                        <Input
+                          value={scanInput}
+                          onChange={(e) => setScanInput(e.target.value)}
+                          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleScan() } }}
+                          placeholder="Scan a label QR or type a SKU, then press Enter"
+                          autoComplete="off"
+                        />
+                      </div>
+                      <Button variant="outline" size="sm" className="h-9" onClick={handleScan} disabled={!scanInput.trim()}>
+                        <ScanQrCode className="h-3.5 w-3.5" /> Add
+                      </Button>
+                    </div>
+                    {scanFeedback ? (
+                      <p className={`mt-1.5 text-[11px] ${scanFeedback.ok ? 'text-success-700' : 'text-destructive'}`}>{scanFeedback.text}</p>
+                    ) : (
+                      <p className="mt-1.5 text-[11px] text-muted-foreground">Re-scanning an item increases its quantity.</p>
                     )}
                   </div>
                 ) : null}
+                  {editing ? (
+                    <p className="mb-2 text-[11px] text-muted-foreground">
+                      Saved line items load below with their original weight and price. Change a quantity or weight to recalculate, or leave them untouched to keep the current value.
+                    </p>
+                  ) : null}
+                  <div className="space-y-2">
+                    {lineItems.map((li) => {
+                      const rowProduct = products.find((p) => p.id === li.productId)
+                      const rowVariants = rowProduct ? variantOptions(rowProduct) : []
+                      return (
+                      <div key={li.key} className="flex items-end gap-2">
+                        <div className="min-w-0 flex-1">
+                          <Label className="text-xs text-muted-foreground">Product</Label>
+                          <SearchableSelect
+                            placeholder="Select product"
+                            searchPlaceholder="Search name, SKU or variant…"
+                            options={productOptions}
+                            value={
+                              li.productId
+                                ? sellableItemValue({ productId: li.productId, variantId: li.variantId ?? null })
+                                : ''
+                            }
+                            onValueChange={(v) => {
+                              // Manual-entry escape hatch: open the shared
+                              // Add Product page in a new tab so the order
+                              // being written here is never lost.
+                              if (v === NEW_PRODUCT) {
+                                window.open('/products/new', '_blank', 'noopener')
+                                return
+                              }
+                              selectProduct(li.key, v)
+                            }}
+                           />
+                        </div>
+                        {rowVariants.length > 0 ? (
+                          <div className="w-36">
+                            <Label className="text-xs text-muted-foreground">Variant</Label>
+                            <SearchableSelect
+                              placeholder="Select variant"
+                              searchPlaceholder="Search variants..."
+                              options={rowVariants}
+                              value={li.variantId ?? ''}
+                              onValueChange={(v) => selectVariant(li.key, v)}
+                            />
+                          </div>
+                        ) : null}
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          className="mb-0.5 text-muted-foreground hover:text-red-600 dark:text-red-400"
+                          disabled={lineItems.length === 1}
+                          onClick={() => setLineItems((prev) => prev.filter((x) => x.key !== li.key))}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </Button>
+                      </div>
+                      )
+                    })}
+                  </div>
+                </div>
 
-              <div>
-                <div className="mb-1.5 flex items-center justify-between gap-2">
-                  <Label className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">Items</Label>
-                </div>
-                <div className="mb-2 flex items-center gap-2">
-                  <div className="flex shrink-0 items-center gap-1 text-xs font-medium text-success-700">
-                    {silverRateLoading ? (
-                      <span className="animate-pulse text-muted-foreground">Silver rate…</span>
-                    ) : silverRate ? (
-                      <span>Silver ₹{silverRate.toFixed(2)}/g</span>
-                    ) : (
-                      <span className="text-destructive">Silver rate unavailable</span>
-                    )}
-                    <Button variant="ghost" size="icon-sm" className="h-7 w-7" onClick={() => {
-                      setSilverRateLoading(true)
-                      dbApi.getSilverRate()
-                        .then((rate) => {
-                          setSilverRate(rate.rate)
-                          setSilverRateLoading(false)
-                        })
-                        .catch(() => {
-                          setSilverRateLoading(false)
-                        })
-                    }} disabled={silverRateLoading} title="Refresh silver rate">
-                      <RefreshCw className={`h-3.5 w-3.5 ${silverRateLoading ? 'animate-spin' : ''}`} />
-                    </Button>
-                  </div>
-                  {!editing ? (
-                    <Input
-                      className="h-8 flex-1 text-xs"
-                      value={scanInput}
-                      onChange={(e) => setScanInput(e.target.value)}
-                      onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleScan() } }}
-                      placeholder="Scan QR / SKU, press Enter (re-scan adds qty)"
-                      autoComplete="off"
-                      aria-label="Scan QR / SKU"
-                    />
-                  ) : (
-                    <div className="flex-1" />
-                  )}
-                  <Button variant="outline" size="sm" className="h-8" onClick={() => setLineItems((prev) => [...prev, emptyLine()])}>
-                    <Plus className="h-3.5 w-3.5" /> Add item
-                  </Button>
-                </div>
-                {scanFeedback ? (
-                  <p className={`mb-1.5 text-[11px] ${scanFeedback.ok ? 'text-success-700' : 'text-destructive'}`}>{scanFeedback.text}</p>
-                ) : null}
-                <TooltipProvider delayDuration={200}>
-                <div className="max-h-[220px] overflow-auto rounded-lg border">
-                  <table className="w-full min-w-[860px] text-xs">
-                    <thead className="bg-muted/60 text-left text-[11px] text-muted-foreground [&_th]:sticky [&_th]:top-0 [&_th]:z-10 [&_th]:bg-muted/80">
-                      <tr>
-                        <th className="px-2 py-1.5 font-medium">Product</th>
-                        <th className="w-28 px-2 py-1.5 font-medium">Variant</th>
-                        <th className="w-16 px-2 py-1.5 font-medium">Qty</th>
-                        <th className="w-20 px-2 py-1.5 font-medium">Wt/pc (g)</th>
-                        <th className="w-20 px-2 py-1.5 font-medium">Total (g)</th>
-                        <th className="w-20 px-2 py-1.5 font-medium">Making/g</th>
-                        <th className="px-2 py-1.5 text-right font-medium">Amount</th>
-                        <th className="w-16 px-2 py-1.5" />
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {lineItems.map((li, idx) => {
-                        const rowProduct = products.find((p) => p.id === li.productId)
-                        const rowVariants = rowProduct ? variantOptions(rowProduct) : []
-                        const stockError = lineStockErrors[li.key]
-                        const effWeightPerPiece =
-                          li.qty > 0 && li.totalWeight != null && li.totalWeight > 0
-                            ? li.totalWeight / li.qty
-                            : li.netWeight ?? 0
-                        const makingCharge = li.makingCharge ?? 0
-                        const billableGrams =
-                          li.qty > 0 && li.totalWeight != null && li.totalWeight > 0
-                            ? li.totalWeight
-                            : effWeightPerPiece * li.qty
-                        const isPieceRate = Boolean(li.pieceRate && li.pieceRate > 0)
-                        const addOnPerPiece = li.priceAdjustment ?? 0
-                        const showBreakdown =
-                          !isPieceRate && Boolean(silverRate && effWeightPerPiece > 0 && (makingCharge > 0 || addOnPerPiece > 0))
-                        const breakdown = orderLinePriceBreakdown({
-                          silverRate,
-                          grams: billableGrams,
-                          makingCharge,
-                          priceAdjustment: addOnPerPiece,
-                          qty: li.qty,
-                          unitPrice: li.price,
-                        })
-                        const lineAmount = (Number.isFinite(li.price) ? li.price : 0) * (Number.isFinite(li.qty) ? li.qty : 0)
-                        return (
-                          <tr key={li.key} className="border-t align-top">
-                            <td className="min-w-[220px] px-2 py-1.5">
-                              <SearchableSelect
-                                placeholder="Select product"
-                                searchPlaceholder="Search name, SKU or variant…"
-                                options={productOptions}
-                                value={
-                                  li.productId
-                                    ? sellableItemValue({ productId: li.productId, variantId: li.variantId ?? null })
-                                    : ''
-                                }
-                                onValueChange={(v) => {
-                                  if (v === NEW_PRODUCT) {
-                                    window.open('/products/new', '_blank', 'noopener')
-                                    return
-                                  }
-                                  selectProduct(li.key, v)
-                                }}
-                              />
-                            </td>
-                            <td className="px-2 py-1.5">
-                              {rowVariants.length > 0 ? (
-                                <SearchableSelect
-                                  placeholder="Select"
-                                  searchPlaceholder="Search variants..."
-                                  options={rowVariants}
-                                  value={li.variantId ?? ''}
-                                  onValueChange={(v) => selectVariant(li.key, v)}
-                                />
-                              ) : (
-                                <Select
-                                  className="h-8 text-xs"
-                                  options={[{ value: 'none', label: 'Select' }]}
-                                  value="none"
-                                  onValueChange={() => undefined}
-                                  disabled
-                                />
-                              )}
-                            </td>
-                            <td className="px-2 py-1.5">
-                              <Input
-                                type="number"
-                                min="1"
-                                step="1"
-                                aria-label={`Qty for line ${idx + 1}`}
-                                value={li.qty}
-                                onChange={(e) =>
-                                  updateLineItem(li.key, { qty: Math.max(1, Math.floor(Number(e.target.value) || 1)) })
-                                }
-                                className={cn(
-                                  'h-8 text-right text-xs',
-                                  stockError &&
-                                    'border-red-500 focus-visible:border-red-500 focus-visible:ring-red-500/40',
-                                )}
-                                aria-invalid={stockError ? true : undefined}
-                              />
-                              {stockError ? (
-                                <p className="mt-1 text-[10px] leading-snug text-red-600 dark:text-red-400">{stockError}</p>
-                              ) : null}
-                            </td>
-                            <td className="px-2 py-1.5">
-                              <Input
-                                type="number"
-                                min="0"
-                                step="0.001"
-                                aria-label={`Weight per piece for line ${idx + 1} (g)`}
-                                className="h-8 text-right text-xs"
-                                value={li.netWeight ?? ''}
-                                onChange={(e) => updateLineItem(li.key, { netWeight: parseNumberInput(e.target.value) })}
-                              />
-                            </td>
-                            <td className="px-2 py-1.5">
-                              <Input
-                                type="number"
-                                min="0"
-                                step="0.001"
-                                aria-label={`Total weight for line ${idx + 1} (g)`}
-                                className="h-8 text-right text-xs"
-                                value={li.totalWeight ?? ''}
-                                onChange={(e) => updateLineItem(li.key, { totalWeight: parseNumberInput(e.target.value) })}
-                              />
-                            </td>
-                            <td className="px-2 py-1.5">
-                              <Input
-                                type="number"
-                                min="0"
-                                step="0.01"
-                                aria-label={`Making charge for line ${idx + 1} (₹/g)`}
-                                className="h-8 text-right text-xs"
-                                value={li.makingCharge ?? ''}
-                                onChange={(e) => updateLineItem(li.key, { makingCharge: parseNumberInput(e.target.value) })}
-                              />
-                            </td>
-                            <td className="px-2 py-1.5 text-right font-semibold tabular-nums">
-                              <div className="flex h-8 items-center justify-end">{formatCurrency(lineAmount)}</div>
-                            </td>
-                            <td className="px-1 py-1.5">
-                              <div className="flex items-center justify-end gap-0.5">
-                                <Tooltip>
-                                  <TooltipTrigger asChild>
-                                    <button type="button" className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-muted" aria-label={`Price breakdown for line ${idx + 1}`}>
-                                      <Info className="h-3.5 w-3.5" />
-                                    </button>
-                                  </TooltipTrigger>
-                                  <TooltipContent className="max-w-xs space-y-0.5 text-[11px] font-normal">
-                                    {isPieceRate ? (
-                                      <>
-                                        <div>Fixed ₹{Number(li.pieceRate)}/pc × {li.qty} = ₹{lineAmount.toFixed(2)}</div>
-                                        <div>Total (incl. GST): {formatCurrency(lineAmount)}</div>
-                                      </>
-                                    ) : showBreakdown ? (
-                                      <>
-                                        <div>Silver: {silverRate!.toFixed(2)} × {effWeightPerPiece} × {li.qty} = ₹{breakdown.silver.toFixed(2)}</div>
-                                        <div>Making: {makingCharge.toFixed(2)} × {effWeightPerPiece} × {li.qty} = ₹{breakdown.making.toFixed(2)}</div>
-                                        {breakdown.addOn > 0 ? <div>Add-on (ex-GST): ₹{breakdown.addOn.toFixed(2)} taxable</div> : null}
-                                        <div>Subtotal: ₹{breakdown.taxable.toFixed(2)}</div>
-                                        <div>GST (3%): ₹{breakdown.gst.toFixed(2)}</div>
-                                        <div>Total: ₹{breakdown.total.toFixed(2)}</div>
-                                      </>
-                                    ) : (
-                                      <div>Amount {formatCurrency(lineAmount)}</div>
-                                    )}
-                                  </TooltipContent>
-                                </Tooltip>
-                                <Button
-                                  variant="ghost"
-                                  size="icon-sm"
-                                  className="h-7 w-7 text-muted-foreground hover:text-red-600"
-                                  disabled={lineItems.length === 1}
-                                  onClick={() => setLineItems((prev) => prev.filter((x) => x.key !== li.key))}
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </Button>
-                              </div>
-                            </td>
-                          </tr>
-                        )
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-                </TooltipProvider>
-                <div className="mt-1.5 flex items-center justify-between text-xs">
-                  <span className="text-muted-foreground">
-                    Total weight <b className="tabular-nums text-foreground">{roundWeight(totalWeight)} g</b>
-                    <span> · hover ⓘ for silver, making, GST breakdown</span>
-                  </span>
-                  <span className="text-muted-foreground">
-                    {editing && totalValue === 0 ? 'Order value (unchanged)' : 'Total amount'}{' '}
-                    <b className="tabular-nums text-foreground">
-                      {formatCurrency(totalValue > 0 ? totalValue : (editing?.value ?? 0))}
-                    </b>
-                  </span>
-                </div>
-              </div>
-
-                <div className="grid grid-cols-2 gap-2 lg:grid-cols-5">
+                <div>
+                  <div className="mb-2 flex items-center justify-between">
+                    <Label className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Weight & Pricing</Label>
+                    <span className="text-[11px] text-muted-foreground">Total Weight = Quantity × Weight Per Piece</span>
+                  </div>
+                  <div className="space-y-2">
+                    {lineItems.map((li, idx) => {
+                      const stockError = lineStockErrors[li.key]
+                      // A manually overridden total enters pricing as its per-unit
+                      // equivalent, so the breakdown always matches the line total.
+                      const effWeightPerPiece =
+                        li.qty > 0 && li.totalWeight != null && li.totalWeight > 0
+                          ? li.totalWeight / li.qty
+                          : li.netWeight ?? 0
+                      const makingCharge = li.makingCharge ?? 0
+                      const billableGrams =
+                        li.qty > 0 && li.totalWeight != null && li.totalWeight > 0
+                          ? li.totalWeight
+                          : effWeightPerPiece * li.qty
+                      // A Piece Rate line has no silver/making components to
+                      // break out: its fixed ₹/pc IS the calculation, and the
+                      // weight fields only record the physical item.
+                      const isPieceRate = Boolean(li.pieceRate && li.pieceRate > 0)
+                      const addOnPerPiece = li.priceAdjustment ?? 0
+                      // An add-on-only line (zero making charge) still has an
+                      // ex-GST variant add-on worth breaking out.
+                      const showBreakdown =
+                        !isPieceRate && Boolean(silverRate && effWeightPerPiece > 0 && (makingCharge > 0 || addOnPerPiece > 0))
+                      const breakdown = orderLinePriceBreakdown({
+                        silverRate,
+                        grams: billableGrams,
+                        makingCharge,
+                        priceAdjustment: addOnPerPiece,
+                        qty: li.qty,
+                        unitPrice: li.price,
+                      })
+                      return (
+                        <div key={li.key} className="rounded-lg border bg-muted/30 p-2.5">
+                          <p className="mb-2 truncate text-[11px] font-medium text-muted-foreground">
+                            {li.title || li.sku || 'Untitled line'}
+                          </p>
+                          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+                            <div>
+                              <Label className="text-xs text-muted-foreground">Quantity</Label>
+                              <Input
+                                type="number"
+                                min="1"
+                                step="1"
+                                aria-label={`Qty for line ${idx + 1}`}
+                                value={li.qty}
+                                onChange={(e) =>
+                                  updateLineItem(li.key, { qty: Math.max(1, Math.floor(Number(e.target.value) || 1)) })
+                                }
+                                className={cn(
+                                  stockError &&
+                                    'border-red-500 focus-visible:border-red-500 focus-visible:ring-red-500/40',
+                                )}
+                                aria-invalid={stockError ? true : undefined}
+                              />
+                              {stockError ? (
+                                <p className="mt-1 text-[11px] leading-snug text-red-600 dark:text-red-400">{stockError}</p>
+                              ) : null}
+                            </div>
+                            <div>
+                              <Label className="text-xs text-muted-foreground">Weight Per Piece (g)</Label>
+                              <Input
+                                type="number"
+                                min="0"
+                                step="0.001"
+                                aria-label={`Weight per piece for line ${idx + 1} (g)`}
+                                placeholder="e.g. 10"
+                                value={li.netWeight ?? ''}
+                                onChange={(e) => updateLineItem(li.key, { netWeight: parseNumberInput(e.target.value) })}
+                              />
+                            </div>
+                            <div>
+                              <Label className="text-xs text-muted-foreground">Total Weight (g)</Label>
+                              <Input
+                                type="number"
+                                min="0"
+                                step="0.001"
+                                aria-label={`Total weight for line ${idx + 1} (g)`}
+                                placeholder="Calculated"
+                                value={li.totalWeight ?? ''}
+                                onChange={(e) => updateLineItem(li.key, { totalWeight: parseNumberInput(e.target.value) })}
+                              />
+                            </div>
+                            <div>
+                              <Label className="text-xs text-muted-foreground">Making Charges (₹/g)</Label>
+                              <Input
+                                type="number"
+                                min="0"
+                                step="0.01"
+                                aria-label={`Making charge for line ${idx + 1} (₹/g)`}
+                                placeholder="0"
+                                value={li.makingCharge ?? ''}
+                                onChange={(e) => updateLineItem(li.key, { makingCharge: parseNumberInput(e.target.value) })}
+                              />
+                            </div>
+                            <div>
+                              <Label className="text-xs text-muted-foreground">Unit Price (₹)</Label>
+                              <Input
+                                type="number"
+                                min="0"
+                                step="0.01"
+                                aria-label={`Unit price for line ${idx + 1} (₹)`}
+                                value={li.price}
+                                onChange={(e) => updateLineItem(li.key, { price: Number(e.target.value) })}
+                              />
+                              {/* Price breakdown: the rate maths for a
+                                  weight-based line, the fixed ₹/pc for a
+                                  Piece Rate one (which never multiplies by
+                                  weight). */}
+                              {isPieceRate ? (
+                                <div className="mt-1 space-y-0.5 text-[10px] text-muted-foreground">
+                                  <div>
+                                    Fixed ₹{Number(li.pieceRate)}/pc × {li.qty} = ₹
+                                    {((Number(li.price) || 0) * (Number.isFinite(li.qty) ? li.qty : 0)).toFixed(2)}
+                                  </div>
+                                  <div className="font-medium text-foreground">
+                                    Total (incl. GST):{' '}
+                                    {formatCurrency((Number(li.price) || 0) * (Number.isFinite(li.qty) ? li.qty : 0))}
+                                  </div>
+                                </div>
+                              ) : showBreakdown ? (
+                                <div className="mt-1 space-y-0.5 text-[10px] text-muted-foreground">
+                                  <div>Silver: {silverRate!.toFixed(2)} × {effWeightPerPiece} × {li.qty} = ₹{breakdown.silver.toFixed(2)}</div>
+                                  <div>Making: {makingCharge.toFixed(2)} × {effWeightPerPiece} × {li.qty} = ₹{breakdown.making.toFixed(2)}</div>
+                                  {breakdown.addOn > 0 ? (
+                                    <div>Add-on (ex-GST): ₹{breakdown.addOn.toFixed(2)} taxable</div>
+                                  ) : null}
+                                  <div>Subtotal: ₹{breakdown.taxable.toFixed(2)}</div>
+                                  <div>GST (3%): ₹{breakdown.gst.toFixed(2)}</div>
+                                  <div className="font-medium">Total: ₹{breakdown.total.toFixed(2)}</div>
+                                </div>
+                              ) : null}
+                            </div>
+                            <div>
+                              <Label className="text-xs text-muted-foreground">Total Amount</Label>
+                              <div className="flex h-9 items-center text-sm font-semibold tabular-nums text-foreground">
+                                {formatCurrency(
+                                  (Number.isFinite(li.price) ? li.price : 0) * (Number.isFinite(li.qty) ? li.qty : 0),
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                  <div className="mt-2 flex items-center justify-between rounded-md bg-muted/50 px-3 py-2 text-xs">
+                    <span className="text-muted-foreground">
+                      Total weight: <b className="tabular-nums text-foreground">{roundWeight(totalWeight)} g</b>
+                    </span>
+                    <span className="text-muted-foreground">
+                      {editing && totalValue === 0 ? 'Order value (unchanged)' : 'Total amount'}:{' '}
+                      <b className="tabular-nums text-foreground">
+                        {formatCurrency(totalValue > 0 ? totalValue : (editing?.value ?? 0))}
+                      </b>
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-[11px] text-muted-foreground">
+                    Changing Quantity or Weight Per Piece recalculates Total Weight as Qty × Weight Per Piece. Editing
+                    Total Weight directly keeps your value until either changes. Products without a configured weight
+                    need the weight entered here.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                   <div>
                     <Label className="text-xs text-muted-foreground">Rung up at</Label>
                     <Select
@@ -2164,15 +2151,21 @@ export default function SalesOrdersPage() {
                   </div>
                 </div>
 
-                <div className="flex items-end gap-3">
-                  <div className="min-w-0 flex-1">
-                    <Label className="text-xs text-muted-foreground">Note</Label>
-                    <Input className="h-8 text-xs" value={note} onChange={(e) => setNote(e.target.value)} placeholder="Optional note for the order" />
+                <div>
+                  <Label className="text-xs text-muted-foreground">Note</Label>
+                  <Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Optional note for the order" />
+                </div>
+
+                <div className="flex items-center justify-between rounded-lg border bg-muted/30 px-3 py-2.5">
+                  <div>
+                    <p className="text-sm font-medium text-foreground">Sync to Shopify</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      {editing
+                        ? 'Update the note, email and shipping address on the existing Shopify order'
+                        : 'Create the order on Shopify with the selected payment status'}
+                    </p>
                   </div>
-                  <label className="flex h-8 shrink-0 items-center gap-2 text-xs text-muted-foreground">
-                    Sync to Shopify
-                    <Switch checked={syncToShopify} onCheckedChange={setSyncToShopify} />
-                  </label>
+                  <Switch checked={syncToShopify} onCheckedChange={setSyncToShopify} />
                 </div>
 
                 {formError ? (
@@ -2477,40 +2470,6 @@ function DetailRow({ label, value }: { label: string; value: string }) {
   )
 }
 
-function CompactAddressRow({
-  addr,
-  onChange,
-}: {
-  addr: OrderAddress
-  onChange: (a: OrderAddress) => void
-}) {
-  const set = (patch: Partial<OrderAddress>) => onChange({ ...addr, ...patch })
-  return (
-    <div className="grid grid-cols-2 gap-2 lg:grid-cols-5">
-      <div>
-        <Label className="text-[11px] text-muted-foreground">Address</Label>
-        <Input className="h-8 text-xs" value={addr.address1} onChange={(e) => set({ address1: e.target.value })} placeholder="Street address" />
-      </div>
-      <div>
-        <Label className="text-[11px] text-muted-foreground">City</Label>
-        <Input className="h-8 text-xs" value={addr.city} onChange={(e) => set({ city: e.target.value })} placeholder="City" />
-      </div>
-      <div>
-        <Label className="text-[11px] text-muted-foreground">State</Label>
-        <Input className="h-8 text-xs" value={addr.province} onChange={(e) => set({ province: e.target.value })} placeholder="State" />
-      </div>
-      <div>
-        <Label className="text-[11px] text-muted-foreground">PIN</Label>
-        <Input className="h-8 text-xs" value={addr.zip} onChange={(e) => set({ zip: e.target.value })} placeholder="PIN" />
-      </div>
-      <div>
-        <Label className="text-[11px] text-muted-foreground">Country</Label>
-        <Input className="h-8 text-xs" value={addr.country} onChange={(e) => set({ country: e.target.value })} placeholder="Country" />
-      </div>
-    </div>
-  )
-}
-
 function AddressFields({
   title,
   addr,
@@ -2561,14 +2520,114 @@ function AddressFields({
 }
 
 /** Customer 360: lifetime stats, recent orders, outstanding dues for this order's customer. */
+export type Customer360State = 'idle' | 'loading' | 'ready' | 'missing' | 'error'
+
+/**
+ * The body of the Customer 360 card. Split out (and exported) so each state is
+ * renderable in a unit test: a 404 must read as "no data yet" and a failure as
+ * "unavailable + retry" — the old card collapsed both into a perpetual
+ * "Loading…".
+ */
+export function Customer360Body({
+  state,
+  data,
+  onRetry,
+}: {
+  state: Customer360State
+  data: Customer360 | null
+  onRetry: () => void
+}) {
+  if (state === 'ready' && data) {
+    return (
+      <>
+        <div className="grid grid-cols-3 gap-2">
+          <div className="rounded-md border p-2">
+            <p className="text-[10px] text-muted-foreground">Lifetime value</p>
+            <p className="text-sm font-semibold tabular-nums">{formatCurrency(data.lifetimeValue)}</p>
+          </div>
+          <div className="rounded-md border p-2">
+            <p className="text-[10px] text-muted-foreground">Orders</p>
+            <p className="text-sm font-semibold tabular-nums">{data.totalOrders}</p>
+          </div>
+          <div className={cn('rounded-md border p-2', data.outstanding > 0 && 'border-red-500/40 bg-red-500/10')}>
+            <p className="text-[10px] text-muted-foreground">Outstanding</p>
+            <p className="text-sm font-semibold tabular-nums">{formatCurrency(data.outstanding)}</p>
+          </div>
+        </div>
+        {data.orders.length > 0 && (
+          <div>
+            <p className="mb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Recent orders</p>
+            <div className="space-y-1">
+              {data.orders.slice(0, 5).map((o) => (
+                <div key={o.id} className="flex items-center justify-between gap-2 text-xs">
+                  <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{o.internalId || o.shopifyId || o.id.slice(0, 8)}</span>
+                  <span className="shrink-0 text-muted-foreground">{o.date ? formatDate(o.date) : ''}</span>
+                  <span className="shrink-0 tabular-nums font-medium">{formatCurrency(Number(o.value ?? 0))}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+        {data.payments.filter((p) => (p.amount ?? 0) !== 0).length > 0 && (
+          <div>
+            <p className="mb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Recent payments</p>
+            <div className="space-y-1">
+              {data.payments.slice(0, 5).map((p) => (
+                <div key={p.id} className="flex items-center justify-between gap-2 text-xs">
+                  <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{p.invoice ?? p.ref ?? '—'}</span>
+                  <span className="shrink-0 text-muted-foreground">{p.date ? formatDate(p.date) : ''}</span>
+                  <span className={cn('shrink-0 tabular-nums font-medium', (p.amount ?? 0) < 0 && 'text-red-500 dark:text-red-400')}>
+                    {formatCurrency(Number(p.amount ?? 0))}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </>
+    )
+  }
+  if (state === 'missing') {
+    return <p className="text-xs text-muted-foreground">No 360 data recorded for this customer yet.</p>
+  }
+  if (state === 'error') {
+    return (
+      <p className="text-xs text-muted-foreground">
+        Customer 360 is unavailable right now.{' '}
+        <button type="button" className="font-medium text-foreground underline" onClick={onRetry}>
+          Retry
+        </button>
+      </p>
+    )
+  }
+  return <p className="text-xs text-muted-foreground">Loading…</p>
+}
+
 function Customer360Card({ customer }: { customer: string }) {
   const [data, setData] = useState<Customer360 | null>(null)
+  const [state, setState] = useState<Customer360State>('idle')
   const [open, setOpen] = useState(false)
 
+  const load = useCallback(() => {
+    setState('loading')
+    dbApi.customer360(customer)
+      .then((next) => {
+        setData(next)
+        setState('ready')
+      })
+      .catch((err: unknown) => {
+        setData(null)
+        // A 404 is a real answer (no 360 row for this customer yet); anything
+        // else is a transport/server failure. Both used to leave the card on a
+        // perpetual "Loading…" because `data` stayed null.
+        setState(err instanceof ApiError && err.status === 404 ? 'missing' : 'error')
+      })
+  }, [customer])
+
   useEffect(() => {
-    if (!open || !customer || data) return
-    dbApi.customer360(customer).then(setData).catch(() => setData(null))
-  }, [open, customer, data])
+    if (!open || !customer || state !== 'idle') return
+    load()
+  }, [open, customer, state, load])
 
   if (!customer) return null
   return (
@@ -2579,56 +2638,7 @@ function Customer360Card({ customer }: { customer: string }) {
       </button>
       {open && (
         <div className="mt-2 space-y-2">
-          {!data ? (
-            <p className="text-xs text-muted-foreground">Loading…</p>
-          ) : (
-            <>
-              <div className="grid grid-cols-3 gap-2">
-                <div className="rounded-md border p-2">
-                  <p className="text-[10px] text-muted-foreground">Lifetime value</p>
-                  <p className="text-sm font-semibold tabular-nums">{formatCurrency(data.lifetimeValue)}</p>
-                </div>
-                <div className="rounded-md border p-2">
-                  <p className="text-[10px] text-muted-foreground">Orders</p>
-                  <p className="text-sm font-semibold tabular-nums">{data.totalOrders}</p>
-                </div>
-                <div className={cn('rounded-md border p-2', data.outstanding > 0 && 'border-red-500/40 bg-red-500/10')}>
-                  <p className="text-[10px] text-muted-foreground">Outstanding</p>
-                  <p className="text-sm font-semibold tabular-nums">{formatCurrency(data.outstanding)}</p>
-                </div>
-              </div>
-              {data.orders.length > 0 && (
-                <div>
-                  <p className="mb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Recent orders</p>
-                  <div className="space-y-1">
-                    {data.orders.slice(0, 5).map((o) => (
-                      <div key={o.id} className="flex items-center justify-between gap-2 text-xs">
-                        <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{o.internalId || o.shopifyId || o.id.slice(0, 8)}</span>
-                        <span className="shrink-0 text-muted-foreground">{o.date ? formatDate(o.date) : ''}</span>
-                        <span className="shrink-0 tabular-nums font-medium">{formatCurrency(Number(o.value ?? 0))}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-              {data.payments.filter((p) => (p.amount ?? 0) !== 0).length > 0 && (
-                <div>
-                  <p className="mb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Recent payments</p>
-                  <div className="space-y-1">
-                    {data.payments.slice(0, 5).map((p) => (
-                      <div key={p.id} className="flex items-center justify-between gap-2 text-xs">
-                        <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{p.invoice ?? p.ref ?? '—'}</span>
-                        <span className="shrink-0 text-muted-foreground">{p.date ? formatDate(p.date) : ''}</span>
-                        <span className={cn('shrink-0 tabular-nums font-medium', (p.amount ?? 0) < 0 && 'text-red-500 dark:text-red-400')}>
-                          {formatCurrency(Number(p.amount ?? 0))}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </>
-          )}
+          <Customer360Body state={state} data={data} onRetry={load} />
         </div>
       )}
     </div>

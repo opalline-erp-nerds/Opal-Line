@@ -15,7 +15,15 @@ export const CONSTANTS = {
     'nose', 'cufflink', 'mala', 'jhumka', 'locket', 'giftcard', 'gift'
   ]),
   SHOPIFY_API_LIMIT: 250 as number,
-  SHOPIFY_MAX_PAGES: 5 as number,
+  /**
+   * Default page ceiling for a Shopify cursor walk (250 records/page →
+   * 100 pages = 25,000 records). Read through `shopifyMaxPages()` so
+   * `SHOPIFY_MAX_PAGES` can raise or lower it per install; the old value of
+   * 5 silently dropped everything past 1,250 records.
+   */
+  SHOPIFY_MAX_PAGES: 100 as number,
+  /** Hard ceiling regardless of env: a cursor loop can never walk forever. */
+  SHOPIFY_MAX_PAGES_HARD_CAP: 1000 as number,
   // A product can belong to many collections, so collects outnumber products;
   // the default 5-page cap silently dropped memberships for the tail of a
   // large catalogue — allow many more pages for membership reads.
@@ -57,3 +65,16 @@ export const CONSTANTS = {
 } as const
 
 export type Constants = typeof CONSTANTS
+
+/**
+ * Page ceiling for a Shopify cursor walk, from `SHOPIFY_MAX_PAGES`.
+ *
+ * - unset / invalid / < 1 → `CONSTANTS.SHOPIFY_MAX_PAGES` (100 pages = 25,000 records)
+ * - above `SHOPIFY_MAX_PAGES_HARD_CAP` → clamped (a broken cursor must not
+ *   walk the API forever)
+ */
+export function shopifyMaxPages(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = Number(env.SHOPIFY_MAX_PAGES ?? '')
+  if (!Number.isFinite(raw) || raw < 1) return CONSTANTS.SHOPIFY_MAX_PAGES
+  return Math.min(Math.floor(raw), CONSTANTS.SHOPIFY_MAX_PAGES_HARD_CAP)
+}

@@ -289,6 +289,80 @@ export async function createOrderFulfillment(orderId: string, req: FulfillReques
   }
 }
 
+export interface DispatchPushResult extends OrderActionResult {
+  /** True when the order has no Shopify link — nothing to push. */
+  notLinked?: boolean
+  /** True when Shopify already held the fulfilment/tracking — no write needed. */
+  skipped?: boolean
+}
+
+/**
+ * Report an ERP dispatch to Shopify: fulfil everything still waiting, carrying
+ * the shipment's carrier + tracking (and its URL when we have one).
+ *
+ *  - only lines Shopify still lists as unfulfilled are allocated, so an
+ *    already-fulfilled order is a clean no-op — never a second fulfilment;
+ *  - with nothing left to fulfil, tracking is attached to the live fulfilment
+ *    instead (or reported as skipped when there is none);
+ *  - `notifyCustomer` stays false: the ERP sends its own dispatch email, and a
+ *    second notification from Shopify would confuse the customer.
+ *
+ * Used by `dispatchOrder` after its transaction commits — a rejection here is
+ * reported, never thrown, so the local shipment cannot roll back.
+ */
+export async function pushDispatchFulfilment(
+  orderId: string,
+  req: { courier?: string | null; trackingNumber?: string | null; trackingUrl?: string | null },
+): Promise<DispatchPushResult> {
+  const local = await loadLocal(orderId)
+  if (!local) return { ok: false, error: 'Order not found' }
+  if (!local.shopifyId) return { ok: false, notLinked: true, error: 'This order is not linked to Shopify' }
+
+  const state = await fetchShopifyOrderState(orderId)
+  if (!state.ok) return { ok: false, error: state.error ?? 'Shopify request failed' }
+  if (state.cancelledAt) return { ok: false, skipped: true, error: 'A cancelled order cannot be fulfilled in Shopify' }
+  if (state.closedAt) return { ok: false, skipped: true, error: 'This order is archived in Shopify — reopen it there before fulfilling' }
+  if (state.fulfillmentDataAvailable === false) {
+    return {
+      ok: false,
+      error: 'Shopify did not grant fulfillmentOrders access to this app. Add read_fulfillments (or read_assigned_fulfillment_orders) and write_fulfillments to the Shopify app, then retry.',
+    }
+  }
+
+  const number = String(req.trackingNumber ?? '').trim()
+  const company = String(req.courier ?? '').trim()
+  const url = String(req.trackingUrl ?? '').trim()
+  const waiting = (state.lines ?? []).filter((line) => Number(line.remaining ?? 0) > 0)
+
+  if (waiting.length > 0) {
+    return createOrderFulfillment(orderId, {
+      items: waiting.map((line) => ({ sku: line.sku, quantity: line.remaining })),
+      trackingNumber: number || null,
+      trackingCompany: company || null,
+      trackingUrl: url || null,
+      notifyCustomer: false,
+    })
+  }
+
+  // Nothing is waiting: Shopify already fulfilled this order (the rest may be
+  // refunded). Creating another fulfilment would be a double-fulfil, so attach
+  // tracking to the live one instead — and read "no fulfilment yet" as a
+  // clean skip rather than a failure.
+  if (number) {
+    const tracked = await updateOrderTracking(orderId, {
+      trackingNumber: number,
+      trackingCompany: company || null,
+      trackingUrl: url || null,
+      notifyCustomer: false,
+    })
+    if (!tracked.ok && /no Shopify fulfillment yet/i.test(tracked.error ?? '')) {
+      return { ok: true, skipped: true, message: 'Shopify already shows this order fulfilled — no fulfilment to attach tracking to' }
+    }
+    return tracked
+  }
+  return { ok: true, skipped: true, message: 'Shopify already shows this order as fulfilled' }
+}
+
 export interface TrackingRequest {
   trackingNumber: string
   trackingCompany?: string | null

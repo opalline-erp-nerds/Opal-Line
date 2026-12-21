@@ -99,6 +99,7 @@ export default function ShopifyProductsPage() {
       subtitle="Catalog products pulled from Shopify with variant, price and stock snapshot."
       resourceLabel="Products"
       resource="products"
+      path="/shopify/products"
       icon={Package}
       loader={shopifyApi.getProducts}
       columns={columns}

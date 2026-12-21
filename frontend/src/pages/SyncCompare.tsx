@@ -14,7 +14,9 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { shopifyApi, type SyncCompareRow } from '@/lib/api'
+import { shopifyApi, ApiError, type SyncCompareRow } from '@/lib/api'
+import { useAuth } from '@/auth/auth-context'
+import { ShopifyNotConfigured } from '@/components/shopify/sync-cards'
 
 const fmt = (n: number | null) => (n == null ? '—' : n.toLocaleString('en-IN'))
 
@@ -47,11 +49,54 @@ function draftFromSeconds(seconds: number): { value: string; unit: IntervalUnit 
   return { value: String(seconds), unit: 'seconds' }
 }
 
+/**
+ * The auto-sync explainer sentence.
+ *
+ * `intervalLabel` comes from the backend's `formatAutoSyncInterval`, which
+ * already renders its own "Every " prefix when the schedule is on ("Every 10
+ * minutes", "Every 1 hour") — so the copy must NOT prepend another one.
+ * Exported (as a component, like `SyncNote` on the dashboard) so the exact
+ * wording can be pinned by a test.
+ */
+export function AutoSyncScheduleCopy({
+  enabled,
+  intervalLabel,
+}: {
+  enabled: boolean
+  intervalLabel: string
+}) {
+  if (enabled) {
+    return (
+      <>
+        <strong>{intervalLabel}</strong>, the sync runs both ways. An ERP edit is pushed to Shopify. A Shopify
+        edit of name, description, price, or stock is written into the ERP when that store edit is newer than
+        a pending ERP change. Orders and customers changed since the last run are pulled in on the same timer.
+        Issued invoices are not rewritten.
+      </>
+    )
+  }
+  return (
+    <>
+      Auto-sync is <strong>off</strong> ({intervalLabel}) — nothing runs on a timer until you save an interval
+      above. Use <strong>Full Sync Now</strong> for a one-off run: an ERP edit is pushed to Shopify, and a
+      newer Shopify edit of name, description, price, or stock is written into the ERP. Issued invoices are
+      not rewritten.
+    </>
+  )
+}
+
 export default function SyncComparePage() {
+  const { hasPagePermission } = useAuth()
+  // Full Sync Now POSTs /shopify/products/auto-sync (create); Save Interval and
+  // the per-row Pull are edits. A view-only role never sees those buttons —
+  // the API would only answer 403.
+  const canRunSync = hasPagePermission('/shopify/compare', 'create')
+  const canEdit = hasPagePermission('/shopify/compare', 'edit')
   const [rows, setRows] = useState<SyncCompareRow[]>([])
   const [syncedAt, setSyncedAt] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [configured, setConfigured] = useState(true)
   const [filter, setFilter] = useState<Filter>('diffs')
   const [pulling, setPulling] = useState<string | null>(null)
   const [pullMsg, setPullMsg] = useState<{ ok: boolean; text: string } | null>(null)
@@ -188,11 +233,24 @@ export default function SyncComparePage() {
     setError('')
     try {
       const res = await shopifyApi.compareProducts()
-      setRows(res.rows)
-      setSyncedAt(res.syncedAt)
+      setRows(res.rows ?? [])
+      setSyncedAt(res.syncedAt ?? null)
+      // `configured` is false ONLY for a store with no credentials. A
+      // configured run that failed comes back 200 with `ok: false` and the
+      // reason in `error` — that is an error to show, not a disconnected store.
+      setConfigured(res.configured !== false)
+      setError(res.ok === false ? res.error || 'Comparison failed' : '')
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Comparison failed')
       setRows([])
+      // Only a 503 means "Shopify is not configured" (an older backend that
+      // has not been updated yet); any other failure is a real error and must
+      // not masquerade as an unconfigured store — the error card below
+      // explains those on its own.
+      if (e instanceof ApiError && e.status === 503) {
+        setConfigured(false)
+      } else {
+        setError(e instanceof Error ? e.message : 'Comparison failed')
+      }
     } finally {
       setLoading(false)
     }
@@ -249,6 +307,8 @@ export default function SyncComparePage() {
           </Button>
         }
       />
+
+      {!configured && <ShopifyNotConfigured />}
 
       {syncedAt && (
         <p className="text-xs text-muted-foreground">Shopify catalog fetched {new Date(syncedAt).toLocaleString()}</p>
@@ -326,29 +386,34 @@ export default function SyncComparePage() {
                   { value: 'hours', label: 'Hours' },
                 ]}
               />
-              <span className="text-xs text-muted-foreground">0 = off · min 1 min when on</span>
-              <Button size="sm" variant="outline" onClick={saveInterval} disabled={autoBusy}>Save Interval</Button>
-              <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                <input
-                  type="checkbox"
-                  checked={removeMissing}
-                  onChange={(e) => setRemoveMissing(e.target.checked)}
-                  disabled={autoBusy}
-                />
-                Remove missing from ERP (manual only)
-              </label>
+              {canEdit ? (
+                <span className="text-xs text-muted-foreground">0 = off · min 1 min when on</span>
+              ) : null}
+              {canEdit ? (
+                <Button size="sm" variant="outline" onClick={saveInterval} disabled={autoBusy}>Save Interval</Button>
+              ) : null}
+              {canRunSync ? (
+                <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={removeMissing}
+                    onChange={(e) => setRemoveMissing(e.target.checked)}
+                    disabled={autoBusy}
+                  />
+                  Remove missing from ERP (manual only)
+                </label>
+              ) : null}
               <Button size="sm" variant="outline" onClick={() => void previewStock()} disabled={autoBusy}>
                 Preview stock push
               </Button>
-              <Button size="sm" variant="outline" onClick={() => void runNow()} disabled={autoBusy}>
-                <RefreshCw className={autoBusy ? 'h-3.5 w-3.5 animate-spin' : 'h-3.5 w-3.5'} /> Full Sync Now
-              </Button>
+              {canRunSync ? (
+                <Button size="sm" variant="outline" onClick={() => void runNow()} disabled={autoBusy}>
+                  <RefreshCw className={autoBusy ? 'h-3.5 w-3.5 animate-spin' : 'h-3.5 w-3.5'} /> Full Sync Now
+                </Button>
+              ) : null}
             </div>
             <p className="text-xs text-muted-foreground">
-              Every <strong>10 minutes</strong> (or whatever interval you save), the sync runs both ways. An ERP edit is
-              pushed to Shopify. A Shopify edit of name, description, price, or stock is written into the ERP when that
-              store edit is newer than a pending ERP change. Orders and customers changed since the last run are pulled
-              in on the same timer. Issued invoices are not rewritten. Set the interval to <strong>10 minutes</strong>.
+              <AutoSyncScheduleCopy enabled={auto.enabled} intervalLabel={auto.intervalLabel} />{' '}
               Removing products that Shopify no longer lists stays a separate, manual choice.
             </p>
             {stockPreview && stockPreview.samples.length > 0 && (
@@ -454,7 +519,7 @@ export default function SyncComparePage() {
                       <TableCell className="text-right text-sm">{fmt(r.shopifyStock)}</TableCell>
                       <TableCell>{stateBadge(r.state)}</TableCell>
                       <TableCell className="text-right">
-                        {r.localId && r.shopifyId && !['in-sync'].includes(r.state) ? (
+                        {r.localId && r.shopifyId && !['in-sync'].includes(r.state) && canEdit ? (
                           <Button size="sm" variant="outline" onClick={() => void pull(r)} disabled={pulling === r.localId}>
                             <ArrowDownUp className="h-3 w-3" />
                             {pulling === r.localId ? 'Pulling…' : 'Pull'}

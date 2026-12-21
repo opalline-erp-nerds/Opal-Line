@@ -10,6 +10,7 @@ import { backupApi, dbApi, shopifyApi } from '@/lib/api'
 import type { ConnectionSettings, DbStatus } from '@/types'
 import { PageHeader } from '@/components/ui/page-header'
 import { EnvConfigSection } from '@/components/EnvConfigSection'
+import { WebhookTopicList, type WebhookFailure } from '@/components/shopify/webhook-topic-list'
 
 const DEFAULT_CONNECTIONS: ConnectionSettings = {
   shopifyStoreUrl: '',
@@ -64,6 +65,10 @@ function ConnectionsTab() {
   const [testingWa, setTestingWa] = useState(false)
   const [waTest, setWaTest] = useState<{ ok: boolean; error?: string } | null>(null)
   const [hooks, setHooks] = useState<{ healthy: boolean; expectedAddress: string | null; entries: Array<{ topic: string; status: string; address?: string; id?: number }> } | null>(null)
+  // Per-topic reasons from the last "Verify & Repair" run. Without them the UI
+  // could only show a bare red `missing` badge while Shopify was refusing the
+  // topic for a scope the admin must grant.
+  const [hookFailures, setHookFailures] = useState<WebhookFailure[]>([])
   const [repairingHooks, setRepairingHooks] = useState(false)
   const [offsite, setOffsite] = useState<{ configured: boolean; bucket: string | null; endpoint: string | null } | null>(null)
   const [testingOffsite, setTestingOffsite] = useState(false)
@@ -231,6 +236,7 @@ function ConnectionsTab() {
     try {
       const res = await shopifyApi.repairWebhooks()
       setHooks((h) => ({ expectedAddress: h?.expectedAddress ?? null, healthy: res.healthy, entries: res.entries }))
+      setHookFailures(res.failures ?? [])
     } catch { /* keep previous state */ } finally {
       setRepairingHooks(false)
     }
@@ -592,19 +598,28 @@ function ConnectionsTab() {
           </div>
 
           {hooks && (
-            <div className="space-y-1">
-              {hooks.entries.map((e) => (
-                <div key={e.topic} className="flex items-center justify-between gap-2 text-xs">
-                  <span className="font-mono text-foreground">{e.topic}</span>
-                  <Badge variant={e.status === 'registered' ? 'success' : e.status === 'stale' ? 'warning' : 'danger'}>{e.status}</Badge>
-                </div>
-              ))
-              }
-            </div>
+            <WebhookTopicList entries={hooks.entries} failures={hookFailures} />
           )}
 
           {hooks && !hooks.expectedAddress && (
             <p className="text-xs text-muted-foreground">Set PUBLIC_BASE_URL in backend/.env (a public https URL) so Shopify can reach the webhook endpoint.</p>
+          )}
+
+          {hooks && (
+            <div className="space-y-1.5 rounded-md border bg-muted/30 p-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-foreground">Shopify Flow endpoint (PII recovery)</span>
+                <Badge variant="success">Flow</Badge>
+              </div>
+              <p className="break-all font-mono text-muted-foreground">{`${window.location.origin}/api/v1/shopify/flow-webhook`}</p>
+              <p className="text-muted-foreground">
+                Sent by a Shopify <strong>Flow workflow</strong>, not by the Admin API, so it is
+                <em> not</em> registered here and never appears in the list above. It requires
+                <code className="mx-1 rounded bg-card px-1 py-0.5">SHOPIFY_WEBHOOK_SECRET</code>
+                — without it the endpoint answers <code className="mx-1 rounded bg-card px-1 py-0.5">503</code>
+                (fail-closed). Setup: <code className="rounded bg-card px-1 py-0.5">docs/shopify-flow-webhook.md</code>.
+              </p>
+            </div>
           )}
 
           <Button size="sm" variant="outline" onClick={runWebhookRepair} disabled={repairingHooks}>

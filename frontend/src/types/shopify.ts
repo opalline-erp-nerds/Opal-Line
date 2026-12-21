@@ -80,6 +80,24 @@ export interface SyncPrice {
 export type SyncResource = 'orders' | 'products' | 'customers' | 'inventory' | 'price'
 export type SyncLogStatus = 'success' | 'failed' | 'skipped'
 
+/**
+ * One durable ERP → Shopify push job, as GET /shopify/outbound-queue reports
+ * it. `failed` rows have exhausted their retries and need a human.
+ */
+export interface OutboundQueueJob {
+  id: string
+  kind: string
+  productId: string
+  /** SKU of the product the job targets (null when the row is gone). */
+  productSku: string | null
+  status: string
+  attempts: number
+  /** Earliest time the worker may pick this job up (null once failed). */
+  nextAttemptAt: string | null
+  lastError: string | null
+  updatedAt: string | null
+}
+
 export interface SyncLogEntry {
   id: string
   /** Display bucket; the DB-backed feed may carry a raw lower-cased entity name. */
@@ -102,6 +120,19 @@ export interface ShopifyStatusTotals {
   price: number
 }
 
+export interface OrderAutoSyncStatus {
+  running: boolean
+  lastRunAt: string | null
+  nextRunAt: string | null
+  consecutiveFailures: number
+  /** Resolved interval (env/DB precedence applied); 0 = off. */
+  intervalSeconds: number
+  enabled: boolean
+  /** True when `ORDER_AUTO_SYNC_INTERVAL_SECONDS=0` is what switched it off. */
+  hardOffByEnv: boolean
+  lastResult?: { ok: boolean; message?: string } | null
+}
+
 export interface ShopifyStatus {
   configured: boolean
   store: string | null
@@ -116,6 +147,8 @@ export interface ShopifyStatus {
   queue?: { pending: number; failed: number }
   /** Most recent sync activity of any kind (DB-backed). */
   lastSyncAt?: string | null
+  /** Live background order-poll state; null for callers without `shopify:view`. */
+  orderAutoSync?: OrderAutoSyncStatus | null
   /** True when the caller lacks `shopify:view`: shell fields only, no sync data. */
   restricted?: boolean
 }

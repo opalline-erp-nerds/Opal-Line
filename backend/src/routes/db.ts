@@ -70,7 +70,7 @@ import {
 import { buildStockCountRows, stockCountDelta, stockCountVariantMismatch, stockAtLocation } from '../stockCount'
 import { splitQtyAcrossVariants } from '../lib/variantSplit'
 import { pushInventoryToShopify, getLatestSilverRate, isDefaultVariantRow } from '../shopify'
-import { queueProductOutbound } from '../shopifyOutbound'
+import { enqueueShopifyJob, isListedOnShopify, queueProductOutbound } from '../shopifyOutbound'
 import { fetchStoreLocations, isShopifyLocationId, type ShopifyStoreLocation } from '../shopifyLocations'
 import { escapeHtml } from '../htmlEscape'
 import { routeParam } from '../lib/routeParams'
@@ -1212,7 +1212,7 @@ dbRouter.post('/inventory/stock-anomalies/attribute', requirePermission('invento
     const moved = await db!.transaction(async (tx) => {
       // Product lock first — the same order every stock writer takes.
       const [product] = await tx
-        .select({ id: s.products.id, name: s.products.name, sku: s.products.sku })
+        .select({ id: s.products.id, name: s.products.name, sku: s.products.sku, shopifyId: s.products.shopifyId })
         .from(s.products)
         .where(eq(s.products.id, productId))
         .limit(1)
@@ -1286,7 +1286,16 @@ dbRouter.post('/inventory/stock-anomalies/attribute', requirePermission('invento
         .where(eq(s.stockLevels.productId, productId))
       await tx.update(s.products).set({ stock: Math.floor(Number(productTotal?.qty ?? 0)) })
         .where(eq(s.products.id, productId))
-      return { qty, productName: product.name, productSku: product.sku, variantTitle: variant.title, variantSku: variant.sku }
+
+      // The re-key bypasses applyStockMovement on purpose (it moves nothing —
+      // it only says WHICH variant already holds the balance), so no push would
+      // ever leave the ERP: queue one explicitly, riding this transaction, so
+      // Shopify's level matches the attribution.
+      const shopifyQueued = isListedOnShopify(product.shopifyId)
+        ? await enqueueShopifyJob({ kind: 'inventory', productId, tx, reason: 'stock anomaly attribution' })
+        : false
+
+      return { qty, productName: product.name, productSku: product.sku, variantTitle: variant.title, variantSku: variant.sku, shopifyQueued }
     })
 
     recordCrud('inventory/stock-anomalies', 'Attributed', req, {

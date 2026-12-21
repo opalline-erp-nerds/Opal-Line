@@ -7,8 +7,11 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { DataTable, type ColumnDef } from '@/components/ui/data-table'
+import { TablePagination } from '@/components/ui/table-pagination'
+import { slicePage } from '@/lib/pagination'
 import { Input } from '@/components/ui/input'
 import { useShopifyResource } from '@/lib/useShopifyResource'
+import { useAuth } from '@/auth/auth-context'
 import type { SyncResource } from '@/types/shopify'
 import { formatDateTime, formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -19,6 +22,8 @@ interface SyncPageProps<TData extends RowData> {
   subtitle: string
   resourceLabel: string
   resource: SyncResource
+  /** Page path this view is rendered under — drives the action gating. */
+  path: string
   icon: LucideIcon
   loader: () => Promise<{ syncedAt: string | null; data: TData[] }>
   columns: ColumnDef<TData>[]
@@ -33,6 +38,7 @@ export function ShopifySyncPage<TData extends RowData>({
   subtitle,
   resourceLabel,
   resource,
+  path,
   icon: Icon,
   loader,
   columns,
@@ -42,13 +48,23 @@ export function ShopifySyncPage<TData extends RowData>({
   actions,
 }: SyncPageProps<TData>) {
   const { data, syncedAt, loading, syncing, error, configured, load, syncNow } = useShopifyResource(resource, loader)
+  const { hasPagePermission } = useAuth()
+  // Sync Now POSTs /shopify/sync (a `create` action): a view-only role must
+  // never see a button that can only answer 403.
+  const canSync = hasPagePermission(path, 'create')
   const [query, setQuery] = useState('')
+  // One window at a time: the full set stays in memory for filtering and the
+  // "N of M records" count, but only `pageSize` rows are mounted.
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState<number>(25)
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     if (!q) return data
     return data.filter((row) => JSON.stringify(row).toLowerCase().includes(q))
   }, [data, query])
+
+  const paged = useMemo(() => slicePage(filtered, page, pageSize), [filtered, page, pageSize])
 
   return (
     <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-6 lg:px-7">
@@ -61,10 +77,12 @@ export function ShopifySyncPage<TData extends RowData>({
             <Button variant="outline" size="sm" onClick={() => load()} disabled={loading || syncing}>
               <RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} /> Refresh
             </Button>
-            <Button size="sm" onClick={syncNow} disabled={syncing || loading || !configured}>
-              <RefreshCw className={cn('h-4 w-4', syncing && 'animate-spin')} />
-              {syncing ? 'Syncing...' : 'Sync Now'}
-            </Button>
+            {canSync ? (
+              <Button size="sm" onClick={syncNow} disabled={syncing || loading || !configured}>
+                <RefreshCw className={cn('h-4 w-4', syncing && 'animate-spin')} />
+                {syncing ? 'Syncing...' : 'Sync Now'}
+              </Button>
+            ) : null}
           </>
         }
       />
@@ -108,12 +126,26 @@ export function ShopifySyncPage<TData extends RowData>({
 
               <DataTable
                 columns={columns}
-                data={filtered}
+                data={paged.rows}
                 loading={loading}
                 emptyMessage={query ? 'No records match your search' : emptyTitle}
               />
               {!loading && data.length === 0 ? (
                 <p className="-mt-2 px-2 pb-2 text-xs text-muted-foreground">{emptyDescription}</p>
+              ) : null}
+              {!loading && filtered.length > 0 ? (
+                <TablePagination
+                  total={paged.total}
+                  page={paged.page}
+                  pageSize={pageSize}
+                  pageCount={paged.pageCount}
+                  onPageChange={setPage}
+                  onPageSizeChange={(size) => {
+                    setPageSize(size)
+                    setPage(1)
+                  }}
+                  label="records"
+                />
               ) : null}
             </CardContent>
           </Card>

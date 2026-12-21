@@ -240,7 +240,21 @@ export const accountingApi = {
     return request<UnifiedTransaction[]>(`/accounts/unified-transactions${suffix}`)
   },
   reconcileShopify: (params?: { dateFrom?: string; dateTo?: string }) =>
-    request<{ totalShopifyOrders: number; matched: number; missingInvoice: number; mismatched: number; ordersWithRefunds: number; missingJournal: number; unmatchedRefunds: number }>(`/accounts/reconcile/shopify`, {
+    request<{
+      totalShopifyOrders: number
+      matched: number
+      missingInvoice: number
+      mismatched: number
+      ordersWithRefunds: number
+      /** Net completed refunds inside the window, in shop currency. */
+      refundedAmount: number
+      missingJournal: number
+      unmatchedRefunds: number
+      paymentsChecked: number
+      missingPaymentJournal: number
+      /** Mismatch tolerance the run used (0.01). */
+      tolerance: number
+    }>(`/accounts/reconcile/shopify`, {
       method: 'POST',
       body: JSON.stringify({ dateFrom: params?.dateFrom, dateTo: params?.dateTo }),
     }),
