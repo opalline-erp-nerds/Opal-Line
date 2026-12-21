@@ -2640,6 +2640,125 @@ export async function buildShopifyImages(local: LocalProductForPush): Promise<Ar
   return images
 }
 
+/**
+ * Shopify rejects `taxable` on a gift-card variant with
+ * `422 {"errors":{"taxable":["cannot be applied to gift cards"]}}`.
+ *
+ * A gift card can be spotted before the push from the ERP row (category,
+ * product type, collection) or — for a product imported earlier whose ERP
+ * category was edited afterwards — from the listing we are about to update.
+ * Both are consulted so the common case never costs a failed round trip.
+ */
+const GIFT_CARD_PATTERN = /gift[\s-]*card/i
+
+export function isGiftCardProduct(
+  local: Pick<LocalProductForPush, 'category' | 'productType' | 'collection'>,
+  listing?: { gift_card?: unknown; product_type?: unknown } | null,
+): boolean {
+  for (const value of [local.category, local.productType, local.collection]) {
+    if (typeof value === 'string' && GIFT_CARD_PATTERN.test(value)) return true
+  }
+  if (!listing) return false
+  if (listing.gift_card === true) return true
+  return typeof listing.product_type === 'string' && GIFT_CARD_PATTERN.test(listing.product_type)
+}
+
+/**
+ * The exact answer Shopify gives for a gift-card variant carrying `taxable`.
+ *
+ * Both halves are required: a generic 422 (price cap, duplicate SKU, …) must
+ * keep its own status and body, because a blind resend would hide the real
+ * cause behind a second, equally failing call.
+ */
+export function isGiftCardTaxableRejection(status: number, body: string): boolean {
+  if (status !== 422) return false
+  const lower = body.toLowerCase()
+  return lower.includes('taxable') && lower.includes('gift card')
+}
+
+/**
+ * Drop `taxable` from every variant of a product create/update payload,
+ * leaving the rest of the body byte-identical.
+ */
+export function stripTaxableFromPayload(payload: Record<string, unknown>): Record<string, unknown> {
+  const product = payload.product
+  if (!product || typeof product !== 'object') return payload
+  const variants = (product as { variants?: unknown }).variants
+  if (!Array.isArray(variants)) return payload
+  return {
+    ...payload,
+    product: {
+      ...(product as Record<string, unknown>),
+      variants: variants.map((v) => {
+        if (!v || typeof v !== 'object') return v
+        const { taxable: _dropped, ...rest } = v as Record<string, unknown>
+        return rest
+      }),
+    },
+  }
+}
+
+/** True when any variant in a product payload still carries `taxable`. */
+function payloadCarriesTaxable(payload: Record<string, unknown>): boolean {
+  const product = payload.product
+  if (!product || typeof product !== 'object') return false
+  const variants = (product as { variants?: unknown }).variants
+  if (!Array.isArray(variants)) return false
+  return variants.some((v) => Boolean(v) && typeof v === 'object' && 'taxable' in (v as object))
+}
+
+export interface ProductPayloadResult {
+  ok: boolean
+  status: number
+  /**
+   * Response body, read only when the send failed so the caller can put it in
+   * the error message. `''` on success, where `response` still holds an unread
+   * body for the caller to parse.
+   */
+  text: string
+  /** The final response. Its body is unread exactly when `ok` is true. */
+  response: Response
+  /** True when a gift-card 422 was answered by one clean resend without `taxable`. */
+  retriedWithoutTaxable: boolean
+}
+
+/**
+ * Send a product create/update payload, carrying the resilient half of the
+ * gift-card fix: if Shopify answers `422` because `taxable` cannot apply to a
+ * gift card, strip it from the variants and send the payload exactly once
+ * more. Every other failure keeps its original status and body, and a payload
+ * that never carried `taxable` is never sent twice.
+ */
+export async function sendProductPayloadWithTaxableFallback(
+  send: (payload: Record<string, unknown>) => Promise<Response>,
+  payload: Record<string, unknown>,
+): Promise<ProductPayloadResult> {
+  const first = await send(payload)
+  if (first.status !== 422) {
+    return {
+      ok: first.ok,
+      status: first.status,
+      text: first.ok ? '' : await first.text().catch(() => ''),
+      response: first,
+      retriedWithoutTaxable: false,
+    }
+  }
+
+  const rejected = await first.text().catch(() => '')
+  if (!isGiftCardTaxableRejection(422, rejected) || !payloadCarriesTaxable(payload)) {
+    return { ok: false, status: 422, text: rejected, response: first, retriedWithoutTaxable: false }
+  }
+
+  const second = await send(stripTaxableFromPayload(payload))
+  return {
+    ok: second.ok,
+    status: second.status,
+    text: second.ok ? '' : await second.text().catch(() => ''),
+    response: second,
+    retriedWithoutTaxable: true,
+  }
+}
+
 async function createShopifyProduct(local: LocalProductForPush): Promise<{
   productId: number
   variantId: number
@@ -2654,13 +2773,15 @@ async function createShopifyProduct(local: LocalProductForPush): Promise<{
   const price = Number(local.sellingPrice)
   const trackInventory = local.trackInventory !== false
   const chargeOnTax = local.chargeOnTax !== false
+  // Proactive half: a gift card never gets `taxable` in the payload at all.
+  const giftCard = isGiftCardProduct(local)
   const variant: Record<string, string | number | boolean> = {}
   if (price > 0) variant.price = price.toFixed(2)
   if (Number(local.compareAtPrice) > 0) variant.compare_at_price = Number(local.compareAtPrice).toFixed(2)
   if (local.sku) variant.sku = local.sku
   if (local.barcode) variant.barcode = local.barcode
   if (trackInventory) variant.inventory_management = 'shopify'
-  variant.taxable = chargeOnTax
+  if (!giftCard) variant.taxable = chargeOnTax
 
   const tags = buildShopifyTags(local)
 
@@ -2678,7 +2799,7 @@ async function createShopifyProduct(local: LocalProductForPush): Promise<{
         if (v.sku) entry.sku = v.sku
         if (v.barcode) entry.barcode = v.barcode
         if (trackInventory) entry.inventory_management = 'shopify'
-        entry.taxable = chargeOnTax
+        if (!giftCard) entry.taxable = chargeOnTax
         entry.option1 = String(v.optionValues[0] ?? '')
         entry.option2 = String(v.optionValues[1] ?? '')
         entry.option3 = String(v.optionValues[2] ?? '')
@@ -2708,21 +2829,24 @@ async function createShopifyProduct(local: LocalProductForPush): Promise<{
     body.product = { ...(body.product as object), images }
   }
 
-  const res = await shopifyFetch(url, {
-    method: 'POST',
-    headers: {
-      'X-Shopify-Access-Token': config.accessToken,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify(body),
-  })
+  const outcome = await sendProductPayloadWithTaxableFallback(
+    (payload) =>
+      shopifyFetch(url, {
+        method: 'POST',
+        headers: {
+          'X-Shopify-Access-Token': config.accessToken,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(payload),
+      }),
+    body,
+  )
 
-  if (!res.ok) {
-    const text = await res.text().catch(() => '')
-    throw new ShopifyError(`Shopify API error ${res.status}: ${text.slice(0, 200)}`, res.status)
+  if (!outcome.ok) {
+    throw new ShopifyError(`Shopify API error ${outcome.status}: ${outcome.text.slice(0, 200)}`, outcome.status)
   }
-  const json = (await res.json()) as { product?: { id?: number; variants?: Array<{ id?: number; sku?: string | null; inventory_item_id?: number }> } }
+  const json = (await outcome.response.json()) as { product?: { id?: number; variants?: Array<{ id?: number; sku?: string | null; inventory_item_id?: number }> } }
   const productId = Number(json.product?.id ?? 0)
   // The listing exists now — make storefront collection membership match the
   // local collection. Best-effort; never fails the product create.
@@ -2768,14 +2892,24 @@ async function updateShopifyProductContent(local: LocalProductForPush): Promise<
   let listingBefore: Array<{ id?: number; alt?: string | null; src?: string }> = []
   let previousCollection: string | null = null
   let listingVariants: Array<{ id?: number; sku?: string | null }> = []
+  /** Gift-card signals from the listing, for an ERP row that no longer says so. */
+  let listingGiftCard: { gift_card?: boolean; product_type?: string | null } | null = null
   try {
     const get = await shopifyFetch(url, {
       headers: { 'X-Shopify-Access-Token': config.accessToken, Accept: 'application/json' },
     })
     if (get.ok) {
-      const json = (await get.json()) as { product?: { images?: Array<{ id?: number; alt?: string | null; src?: string }>; variants?: Array<{ id?: number; sku?: string | null }> } }
+      const json = (await get.json()) as {
+        product?: {
+          images?: Array<{ id?: number; alt?: string | null; src?: string }>
+          variants?: Array<{ id?: number; sku?: string | null }>
+          gift_card?: boolean
+          product_type?: string | null
+        }
+      }
       listingBefore = json.product?.images ?? []
       listingVariants = json.product?.variants ?? []
+      listingGiftCard = json.product ?? null
       // Remember the collection the app pushed last time so a collection
       // change can drop exactly the membership it created earlier.
       previousCollection = collectionFromTags((json as { product?: { tags?: unknown } }).product?.tags)
@@ -2829,6 +2963,10 @@ async function updateShopifyProductContent(local: LocalProductForPush): Promise<
   // update in place, new combinations are created, and listing variants no
   // longer present locally are deleted afterwards.
   const localVariants = local.variants ?? []
+  // Proactive half: the ERP row OR the live listing can identify a gift card
+  // (an imported gift card whose ERP category was edited away still reports
+  // `gift_card: true` here), in which case `taxable` never leaves the ERP.
+  const giftCard = isGiftCardProduct(local, listingGiftCard)
   if ((local.options?.length ?? 0) > 0 && localVariants.length > 0) {
     const shopifyBySku = new Map<string, number>()
     for (const v of listingVariants) {
@@ -2842,8 +2980,8 @@ async function updateShopifyProductContent(local: LocalProductForPush): Promise<
         option2: String(v.optionValues[1] ?? ''),
         option3: String(v.optionValues[2] ?? ''),
         sku: v.sku,
-        taxable: local.chargeOnTax !== false,
       }
+      if (!giftCard) entry.taxable = local.chargeOnTax !== false
       // Base + add-on for a real option row; the Default-Title mirror prices
       // from the base alone — same rule as the create path.
       const final = variantPushPrice(local.sellingPrice, v)
@@ -2858,24 +2996,33 @@ async function updateShopifyProductContent(local: LocalProductForPush): Promise<
       }
       return entry
     })
-    const variantRes = await shopifyFetch(url, {
-      method: 'PUT',
-      headers: {
-        'X-Shopify-Access-Token': config.accessToken,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify({
+    const variantOutcome = await sendProductPayloadWithTaxableFallback(
+      (payload) =>
+        shopifyFetch(url, {
+          method: 'PUT',
+          headers: {
+            'X-Shopify-Access-Token': config.accessToken,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(payload),
+        }),
+      {
         product: {
           id,
           options: (local.options ?? []).map((o) => ({ name: o.name, values: o.values })),
           variants: variantPayloads,
         },
-      }),
-    })
-    if (!variantRes.ok) {
-      const text = await variantRes.text().catch(() => '')
-      throw new ShopifyError(`Shopify API error ${variantRes.status} while syncing variants: ${text.slice(0, 200)}`, variantRes.status)
+      },
+    )
+    if (!variantOutcome.ok) {
+      throw new ShopifyError(
+        `Shopify API error ${variantOutcome.status} while syncing variants: ${variantOutcome.text.slice(0, 200)}`,
+        variantOutcome.status,
+      )
+    }
+    if (variantOutcome.retriedWithoutTaxable) {
+      logger.warn({ productId: id }, 'Shopify: dropped `taxable` from a gift-card variant after a 422')
     }
     // Delete listing variants that no longer exist locally (best-effort;
     // Shopify requires at least one variant, which the PUT above guarantees).

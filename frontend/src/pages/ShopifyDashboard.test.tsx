@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { ShoppingBag } from 'lucide-react'
 import ShopifyDashboardPage, { FailedJobsPanel, ShopifyStatusView, SyncNote } from './ShopifyDashboard'
@@ -281,6 +282,36 @@ test('the Retry button is gated by the shopify:edit grant', () => {
   assert.doesNotMatch(viewer, />Retry</, 'a view-only role never sees a control that would 403')
   assert.match(viewer, /missing required scopes/, 'the diagnosis is still shown')
   assert.match(viewer, /Failed outbound pushes/, 'so is the job itself')
+})
+
+test('Dismiss sits beside Retry, behind the same shopify:edit grant', () => {
+  const editor = openChip({ canDismissFailedJobs: true, onDismissFailedJob: () => {} })
+  assert.match(editor, />Retry</, 'an editor can still re-run the job')
+  assert.match(editor, />Dismiss</, 'and can drop one that retrying could only fail again')
+  assert.match(editor, /aria-label="1 failed outbound jobs — hide details"/, 'the chip is unchanged')
+
+  // Retry granted but no dismiss handler wired: never an orphan control.
+  const retryOnly = openChip()
+  assert.doesNotMatch(retryOnly, />Dismiss</, 'Dismiss renders only with its handler')
+
+  // Both actions take the identical grant, so a view-only role loses both.
+  const viewer = openChip({ canRetryFailedJobs: false, canDismissFailedJobs: false })
+  assert.doesNotMatch(viewer, />Dismiss</, 'a view-only role is never offered Dismiss')
+  assert.doesNotMatch(viewer, />Retry</, 'nor the Retry beside it')
+  assert.match(viewer, /missing required scopes/, 'the diagnosis is still shown')
+})
+
+test('the page feeds Dismiss the exact grant it feeds Retry', () => {
+  // `hasPagePermission('/shopify/dashboard', 'edit')` is read once; wiring the
+  // two buttons to different grants would let the panel offer a control the
+  // other half of the page thinks the role cannot use.
+  const page = readFileSync(new URL('./ShopifyDashboard.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n')
+  assert.ok(
+    page.includes('canDismissFailedJobs={canRetryFailedJobs}'),
+    'Dismiss reuses the Retry grant rather than reading the permission again',
+  )
+  assert.ok(page.includes('onDismissFailedJob={(id) => void dismissFailedJob(id)}'), 'the page wires the handler')
+  assert.ok(page.includes('shopifyApi.dismissOutboundJob(id)'), 'and posts to the dismiss endpoint')
 })
 
 test('an empty or still-loading panel says so instead of showing nothing', () => {

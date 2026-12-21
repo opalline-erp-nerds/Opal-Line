@@ -11,6 +11,7 @@ import {
   RotateCcw,
   ShoppingBag,
   Users,
+  X,
 } from 'lucide-react'
 import { PageHeader } from '@/components/ui/page-header'
 import { Button } from '@/components/ui/button'
@@ -62,7 +63,9 @@ export function SyncNote({ note }: { note: { ok: boolean; message: string } | nu
  * failed or offered a way to re-run it. Each row names the push kind, the
  * product it targets and the exact `lastError`, with a Retry button that is
  * only rendered for a role holding `shopify:edit` — a view-only operator must
- * never be offered a control that can only answer 403.
+ * never be offered a control that can only answer 403. Dismiss sits beside
+ * Retry behind the same grant, for the job whose cause is permanent and which
+ * retrying could only ever fail again.
  */
 export function FailedJobsPanel({
   jobs,
@@ -70,12 +73,19 @@ export function FailedJobsPanel({
   canRetry = false,
   onRetry,
   retryingId = null,
+  canDismiss = false,
+  onDismiss,
+  dismissingId = null,
 }: {
   jobs: OutboundQueueJob[] | null
   loading?: boolean
   canRetry?: boolean
   onRetry?: (id: string) => void
   retryingId?: string | null
+  /** Same `shopify:edit` grant as Retry — Dismiss also writes to the queue. */
+  canDismiss?: boolean
+  onDismiss?: (id: string) => void
+  dismissingId?: string | null
 }) {
   return (
     <Card data-testid="failed-outbound-jobs" className="border-red-200 bg-red-50/40 dark:border-red-500/30">
@@ -111,6 +121,17 @@ export function FailedJobsPanel({
                         {retryingId === job.id ? 'Retrying…' : 'Retry'}
                       </Button>
                     ) : null}
+                    {canDismiss && onDismiss ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => onDismiss(job.id)}
+                        disabled={dismissingId === job.id}
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        {dismissingId === job.id ? 'Dismissing…' : 'Dismiss'}
+                      </Button>
+                    ) : null}
                   </span>
                 </div>
                 {job.lastError ? (
@@ -140,9 +161,12 @@ export function ShopifyStatusView({
   failedJobs = null,
   failedJobsLoading = false,
   canRetryFailedJobs = false,
+  canDismissFailedJobs = false,
   onToggleFailedJobs,
   onRetryFailedJob,
+  onDismissFailedJob,
   retryingJobId = null,
+  dismissingJobId = null,
 }: {
   status: ShopifyStatus
   dbSyncInfo?: Record<string, string> | null
@@ -153,9 +177,13 @@ export function ShopifyStatusView({
   failedJobsLoading?: boolean
   /** False without the `shopify:edit` grant — the Retry buttons disappear. */
   canRetryFailedJobs?: boolean
+  /** Same grant — Dismiss deletes the row rather than re-arming it. */
+  canDismissFailedJobs?: boolean
   onToggleFailedJobs?: () => void
   onRetryFailedJob?: (id: string) => void
+  onDismissFailedJob?: (id: string) => void
   retryingJobId?: string | null
+  dismissingJobId?: string | null
 }) {
   const queue = status.queue
   const queueActive = Boolean(queue && (queue.pending > 0 || queue.failed > 0))
@@ -233,6 +261,9 @@ export function ShopifyStatusView({
           canRetry={canRetryFailedJobs}
           onRetry={onRetryFailedJob}
           retryingId={retryingJobId}
+          canDismiss={canDismissFailedJobs}
+          onDismiss={onDismissFailedJob}
+          dismissingId={dismissingJobId}
         />
       ) : null}
 
@@ -310,8 +341,10 @@ export default function ShopifyDashboardPage() {
   const [failedJobs, setFailedJobs] = useState<OutboundQueueJob[] | null>(null)
   const [failedJobsLoading, setFailedJobsLoading] = useState(false)
   const [retryingJobId, setRetryingJobId] = useState<string | null>(null)
+  const [dismissingJobId, setDismissingJobId] = useState<string | null>(null)
   // Retry POSTs /shopify/outbound-queue/:id/retry (`shopify:edit`): a view-only
-  // role must not be offered a button that can only answer 403.
+  // role must not be offered a button that can only answer 403. Dismiss writes
+  // to the same queue, so it takes the identical grant.
   const canRetryFailedJobs = hasPagePermission('/shopify/dashboard', 'edit')
 
   const loadFailedJobs = useCallback(async () => {
@@ -347,6 +380,22 @@ export default function ShopifyDashboardPage() {
         setError(e instanceof Error ? e.message : 'Could not retry the job')
       } finally {
         setRetryingJobId(null)
+      }
+    },
+    [loadFailedJobs, load],
+  )
+
+  const dismissFailedJob = useCallback(
+    async (id: string) => {
+      setDismissingJobId(id)
+      try {
+        await shopifyApi.dismissOutboundJob(id)
+        await loadFailedJobs()
+        await load()
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Could not dismiss the job')
+      } finally {
+        setDismissingJobId(null)
       }
     },
     [loadFailedJobs, load],
@@ -448,9 +497,12 @@ export default function ShopifyDashboardPage() {
           failedJobs={failedJobs}
           failedJobsLoading={failedJobsLoading}
           canRetryFailedJobs={canRetryFailedJobs}
+          canDismissFailedJobs={canRetryFailedJobs}
           onToggleFailedJobs={toggleFailedJobs}
           onRetryFailedJob={(id) => void retryFailedJob(id)}
+          onDismissFailedJob={(id) => void dismissFailedJob(id)}
           retryingJobId={retryingJobId}
+          dismissingJobId={dismissingJobId}
         />
       ) : null}
 

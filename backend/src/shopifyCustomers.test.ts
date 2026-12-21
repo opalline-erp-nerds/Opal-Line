@@ -11,6 +11,9 @@
 //   - a null/empty/redacted CSV value keeps stored data (never blanks it)
 //   - identity matching prevents duplicates: shopify_id first, then
 //     case-normalized email, then digits-normalized phone
+//
+// The fixture database is dropped again after the run: `opal_line_customer_test`
+// used to survive every run and pile up on the machine.
 import 'dotenv/config'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
@@ -28,7 +31,7 @@ function scratchUrl(base: string): string {
 test(
   'Shopify customer data sync fixes (real schema, scratch DB)',
   { skip: baseDbUrl ? false : 'DATABASE_URL is not set — needs a local PostgreSQL to create the scratch database' },
-  async () => {
+  async (t) => {
     const admin = postgres(baseDbUrl, { max: 1 })
     try {
       await admin.unsafe(`DROP DATABASE IF EXISTS ${TEST_DB} WITH (FORCE)`)
@@ -36,6 +39,18 @@ test(
     } finally {
       await admin.end({ timeout: 5 })
     }
+
+    // Teardown: drop the fixture database again whether the assertions above
+    // pass or throw, so a run never leaves `opal_line_customer_test` behind.
+    // `WITH (FORCE)` also severs the drizzle pool this test opened.
+    t.after(async () => {
+      const cleanup = postgres(baseDbUrl, { max: 1 })
+      try {
+        await cleanup.unsafe(`DROP DATABASE IF EXISTS ${TEST_DB} WITH (FORCE)`)
+      } finally {
+        await cleanup.end({ timeout: 5 })
+      }
+    })
 
     process.env.DATABASE_URL = scratchUrl(baseDbUrl)
     const marker = `ct-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
