@@ -14,6 +14,7 @@ import {
   MessageCircle,
   Pencil,
   Printer,
+  Receipt,
   RefreshCw,
   ShieldCheck,
   ShoppingBag,
@@ -25,6 +26,7 @@ import { Button } from '@/components/ui/button'
 import { InvoiceReturnDialog } from '@/components/invoice-return-dialog'
 import { PrintTemplatePicker } from '@/components/print-template-picker'
 import { printDocument, mergePrintConfig, invoicePrintDoc } from '@/lib/printTemplate'
+import { printInvoiceThermalReceipt } from '@/lib/thermalReceipt'
 import { printTemplatesApi } from '@/lib/api'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -37,6 +39,7 @@ import { formatCurrency, formatDateTime, formatWeight } from '@/lib/format'
 import {
   displayInvoiceLines,
   hasRealRazorpayPayment,
+  invoiceBalanceDue as invoiceDue,
   invoicePaymentState,
   isRazorpayPaymentId,
   lineMoney,
@@ -54,20 +57,9 @@ function isUnsettledInvoice(invoice: Invoice): boolean {
   return state === 'pending' || state === 'partial' || state === 'failed'
 }
 
-/** Mirror the backend dues rule: settled credits reduce the linked invoice. */
-function invoiceDue(invoice: Invoice, payments: Array<{ invoice?: string | null; amount?: number | null; status?: string | null; gateway?: string | null }>): number {
-  const collected = payments
-    .filter((p) => p.invoice === invoice.number)
-    .reduce((sum, p) => {
-      const amount = Number(p.amount ?? 0)
-      const status = String(p.status ?? '').toLowerCase()
-      const gateway = String(p.gateway ?? '').toLowerCase()
-      return (amount > 0 && ['success', 'settled', 'paid'].includes(status)) || (amount < 0 && gateway === 'return')
-        ? sum + amount
-        : sum
-    }, 0)
-  return Math.max(0, Math.round((Number(invoice.grandTotal ?? 0) - collected + Number.EPSILON) * 100) / 100)
-}
+// `invoiceDue` is the shared backend-dues rule from lib/invoicePresentation
+// (imported above), so this screen, the payment link and the thermal receipt
+// all read the same collected/owed figures.
 
 /**
  * Header badge: the real stored payment state, never a hard-coded PAID.
@@ -532,6 +524,15 @@ export default function InvoiceDetailPage() {
             <PrintTemplatePicker docType="invoice" onSelect={(config) => printInvoice(config)} />
             <Button variant="outline" size="sm" onClick={() => printInvoice()}><Printer className="h-3.5 w-3.5" /> Print</Button>
             <Button variant="outline" size="sm" onClick={() => printInvoice({ mode: 'pdf' })}><Download className="h-3.5 w-3.5" /> Save as PDF</Button>
+            {/* Extra option beside the A4 invoice: the 80mm thermal roll. The
+                standard Print / Save as PDF above stays the default. */}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void printInvoiceThermalReceipt(invoice, { settings })}
+            >
+              <Receipt className="h-3.5 w-3.5" /> Thermal Print (80mm)
+            </Button>
             {isUnsettledInvoice(invoice) && !invoice.paymentLinkId ? (
               <Button variant="outline" size="sm" onClick={() => void createPaymentLink()} disabled={paymentBusy !== null}>
                 {paymentBusy === 'create' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Link2 className="h-3.5 w-3.5" />} Payment Link

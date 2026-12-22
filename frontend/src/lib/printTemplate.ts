@@ -1104,19 +1104,50 @@ const POPUP_BLOCKED_ERROR =
   'The print window was blocked by the browser — allow pop-ups for this site, then try again.'
 
 /**
+ * Reserve the print window from the SYNCHRONOUS part of a click handler.
+ *
+ * A popup blocker only honours `window.open()` while the user gesture is still
+ * live. Building a document after `await getSettings()` / `getPayments()` can
+ * outlive that window — `window.open()` then returns null and the print fails
+ * silently, which is what the invoice dialog did after creating a bill. The
+ * desktop bridge has no popup at all, so it returns null and the Electron path
+ * is used unchanged. Pass the result as the last argument of
+ * `printDocument` / `printHtmlToPrinter` / `exportHtmlPdf`.
+ */
+export function reservePrintWindow(): Window | null {
+  if (printBridge()) return null
+  try {
+    const w = window.open('', '_blank', 'width=900,height=760')
+    if (w) w.opener = null
+    return w
+  } catch {
+    return null
+  }
+}
+
+/**
  * Open the built document in a popup that prints itself on load.
  * Returns false when the popup was refused. Callers must surface that: a
  * blocked window used to end in a "Labels saved as PDF" toast with no file
  * written anywhere, which is exactly what "Save as PDF does nothing" looked
  * like from the user's side.
+ *
+ * `reserved` is a window already opened by `reservePrintWindow()` while the
+ * click gesture was still live; without one a fresh window is opened here.
  */
-function popupWithPrint(html: string): boolean {
-  const w = window.open('', '_blank', 'width=900,height=760')
+function popupWithPrint(html: string, reserved?: Window | null): boolean {
+  const w = reserved ?? window.open('', '_blank', 'width=900,height=760')
   if (!w) return false
-  w.opener = null
-  w.document.write(html + `<script>window.onload=function(){window.focus();window.print();}</script>`)
-  w.document.close()
-  return true
+  try {
+    w.opener = null
+    w.document.write(html + `<script>window.onload=function(){window.focus();window.print();}</script>`)
+    w.document.close()
+    return true
+  } catch {
+    // A reserved window that never accepted the document is still a failure —
+    // reporting it is how the caller gets to toast instead of going quiet.
+    return false
+  }
 }
 
 /** Ask how to print: native chooser (Default printer / Save as PDF… /
@@ -1154,11 +1185,12 @@ export async function printHtmlToPrinter(
   html: string,
   title?: string,
   mode?: PrintModeChoice,
+  reserved?: Window | null,
 ): Promise<void> {
   const picked = mode ?? (await choosePrintMode())
   if (picked === 'cancel') return
   if (picked === 'pdf') {
-    const res = await exportHtmlPdf(html, title)
+    const res = await exportHtmlPdf(html, title, reserved)
     // A failed save must reach the caller — swallowing it is how a blocked
     // popup used to look like a successful export.
     if (!res.ok && !res.cancelled) throw new Error(res.error || 'PDF export failed')
@@ -1174,7 +1206,7 @@ export async function printHtmlToPrinter(
     }
     return
   }
-  if (!popupWithPrint(html)) throw new Error(POPUP_BLOCKED_ERROR)
+  if (!popupWithPrint(html, reserved)) throw new Error(POPUP_BLOCKED_ERROR)
 }
 
 /**
@@ -1248,6 +1280,7 @@ export async function openHtmlPreview(html: string, title?: string): Promise<voi
 export async function exportHtmlPdf(
   html: string,
   suggestedName?: string,
+  reserved?: Window | null,
 ): Promise<PdfBridgeResult> {
   const api = printBridge()
   if (api?.exportPdf) {
@@ -1260,7 +1293,7 @@ export async function exportHtmlPdf(
   // Plain browser: the popup is where the user picks Chrome's own
   // "Save as PDF". If it never opened, no PDF will ever exist — say so
   // instead of reporting a success the user cannot find on disk.
-  if (!popupWithPrint(html)) return { ok: false, error: POPUP_BLOCKED_ERROR }
+  if (!popupWithPrint(html, reserved)) return { ok: false, error: POPUP_BLOCKED_ERROR }
   return { ok: true }
 }
 
@@ -1274,23 +1307,30 @@ export function printDocument(
   config: PrintDesignerConfig,
   extras: PrintDocExtras,
   mode?: PrintModeChoice,
+  reserved?: Window | null,
 ): void {
   // Kick off the chooser before any work; an explicit mode (batch flows)
   // resolves immediately without a second dialog.
   const pick = mode !== undefined ? Promise.resolve(mode) : choosePrintMode()
   void (async () => {
     const picked = await pick
-    if (picked === 'cancel') return
+    if (picked === 'cancel') {
+      // Nothing was written into the reserved window — take it off screen
+      // rather than leave a blank tab behind.
+      reserved?.close()
+      return
+    }
     const html = buildPrintHtml(doc, config, extras)
     if (picked === 'pdf') {
-      const res = await exportHtmlPdf(html, `${extras.docType}-${doc.number}`)
+      const res = await exportHtmlPdf(html, `${extras.docType}-${doc.number}`, reserved)
       if (!res.ok && !res.cancelled) console.warn('[print] pdf export failed:', res.error)
       return
     }
-    await printHtmlToPrinter(html, undefined, picked)
+    await printHtmlToPrinter(html, undefined, picked, reserved)
   })().catch((err) => {
     // A blocked popup (or any print-stage failure) must not surface as an
     // unhandled rejection — it is reported like every other print failure.
     console.warn('[print] failed:', err)
+    reserved?.close()
   })
 }
