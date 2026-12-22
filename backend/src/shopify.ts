@@ -2540,7 +2540,8 @@ export async function pushProductPriceToShopify(localProductId: string): Promise
   }
 }
 
-interface LocalProductForPush {
+/** The ERP row as it travels to a product create/content push. */
+export interface LocalProductForPush {
   id: string
   name: string
   sku: string
@@ -2676,35 +2677,46 @@ export function isGiftCardTaxableRejection(status: number, body: string): boolea
   return lower.includes('taxable') && lower.includes('gift card')
 }
 
-/**
- * Drop `taxable` from every variant of a product create/update payload,
- * leaving the rest of the body byte-identical.
- */
-export function stripTaxableFromPayload(payload: Record<string, unknown>): Record<string, unknown> {
+/** The variant list of a product payload, or null when it carries none. */
+function payloadVariantList(payload: Record<string, unknown>): unknown[] | null {
   const product = payload.product
-  if (!product || typeof product !== 'object') return payload
+  if (!product || typeof product !== 'object') return null
   const variants = (product as { variants?: unknown }).variants
-  if (!Array.isArray(variants)) return payload
+  return Array.isArray(variants) ? variants : null
+}
+
+/**
+ * The corrected payload for a gift-card 422: `taxable: false` on every variant.
+ *
+ * `false` is the only value Shopify accepts on a gift card, and it is the only
+ * field-level change that helps from BOTH directions the rejection arrives
+ * from — an attempt that sent `taxable: true`, and an attempt that omitted the
+ * key while the listing still STORES `taxable: true` from an earlier push
+ * (Shopify re-validates the stored value on every variant save). Dropping the
+ * key instead leaves `true` in place or resends a byte-identical body, and
+ * fails the same way — which is how the original fix escaped.
+ *
+ * Returns the ORIGINAL payload (same reference) when there is no variant list
+ * or every variant already sent `taxable: false`, so the caller can see that a
+ * resend could not change anything and skip it rather than burn a duplicate
+ * request.
+ */
+export function giftCardRetryPayload(payload: Record<string, unknown>): Record<string, unknown> {
+  const variants = payloadVariantList(payload)
+  if (!variants || variants.length === 0) return payload
+  const needsCorrecting = variants.some(
+    (v) => Boolean(v) && typeof v === 'object' && (v as Record<string, unknown>).taxable !== false,
+  )
+  if (!needsCorrecting) return payload
   return {
     ...payload,
     product: {
-      ...(product as Record<string, unknown>),
-      variants: variants.map((v) => {
-        if (!v || typeof v !== 'object') return v
-        const { taxable: _dropped, ...rest } = v as Record<string, unknown>
-        return rest
-      }),
+      ...(payload.product as Record<string, unknown>),
+      variants: variants.map((v) =>
+        v && typeof v === 'object' ? { ...(v as Record<string, unknown>), taxable: false } : v,
+      ),
     },
   }
-}
-
-/** True when any variant in a product payload still carries `taxable`. */
-function payloadCarriesTaxable(payload: Record<string, unknown>): boolean {
-  const product = payload.product
-  if (!product || typeof product !== 'object') return false
-  const variants = (product as { variants?: unknown }).variants
-  if (!Array.isArray(variants)) return false
-  return variants.some((v) => Boolean(v) && typeof v === 'object' && 'taxable' in (v as object))
 }
 
 export interface ProductPayloadResult {
@@ -2718,16 +2730,23 @@ export interface ProductPayloadResult {
   text: string
   /** The final response. Its body is unread exactly when `ok` is true. */
   response: Response
-  /** True when a gift-card 422 was answered by one clean resend without `taxable`. */
-  retriedWithoutTaxable: boolean
+  /** True when a gift-card 422 was answered by one clean resend at `taxable: false`. */
+  retriedGiftCard: boolean
 }
 
 /**
  * Send a product create/update payload, carrying the resilient half of the
  * gift-card fix: if Shopify answers `422` because `taxable` cannot apply to a
- * gift card, strip it from the variants and send the payload exactly once
- * more. Every other failure keeps its original status and body, and a payload
- * that never carried `taxable` is never sent twice.
+ * gift card, correct the variant list through `giftCardRetryPayload` and send
+ * the payload exactly once more. Every other failure keeps its original status
+ * and body.
+ *
+ * The retry deliberately does NOT require the first attempt to have carried
+ * `taxable`: the proactive half now sends `taxable: false` itself, so gating
+ * on the key's presence would once again skip the retry for the shape that
+ * most needs it. Instead the resend is skipped only when it could not change
+ * anything — `giftCardRetryPayload` hands back the very same object when there
+ * is no variant list or every variant is already `taxable: false`.
  */
 export async function sendProductPayloadWithTaxableFallback(
   send: (payload: Record<string, unknown>) => Promise<Response>,
@@ -2740,22 +2759,26 @@ export async function sendProductPayloadWithTaxableFallback(
       status: first.status,
       text: first.ok ? '' : await first.text().catch(() => ''),
       response: first,
-      retriedWithoutTaxable: false,
+      retriedGiftCard: false,
     }
   }
 
   const rejected = await first.text().catch(() => '')
-  if (!isGiftCardTaxableRejection(422, rejected) || !payloadCarriesTaxable(payload)) {
-    return { ok: false, status: 422, text: rejected, response: first, retriedWithoutTaxable: false }
+  const corrected = giftCardRetryPayload(payload)
+  if (!isGiftCardTaxableRejection(422, rejected) || corrected === payload) {
+    // Either not the gift-card rule (a price cap or duplicate SKU must keep
+    // its own error), or there is nothing left to correct — a resend could
+    // only repeat the identical request.
+    return { ok: false, status: 422, text: rejected, response: first, retriedGiftCard: false }
   }
 
-  const second = await send(stripTaxableFromPayload(payload))
+  const second = await send(corrected)
   return {
     ok: second.ok,
     status: second.status,
     text: second.ok ? '' : await second.text().catch(() => ''),
     response: second,
-    retriedWithoutTaxable: true,
+    retriedGiftCard: true,
   }
 }
 
@@ -2773,15 +2796,19 @@ async function createShopifyProduct(local: LocalProductForPush): Promise<{
   const price = Number(local.sellingPrice)
   const trackInventory = local.trackInventory !== false
   const chargeOnTax = local.chargeOnTax !== false
-  // Proactive half: a gift card never gets `taxable` in the payload at all.
+  // Proactive half: a gift card is always sent `taxable: false` EXPLICITLY.
+  // Omitting the key would let Shopify default a NEW variant to taxable:true
+  // and leave an EXISTING one stored as taxable:true — both of which it then
+  // rejects with the gift-card 422. Everything else keeps its own value.
   const giftCard = isGiftCardProduct(local)
+  const taxable = giftCard ? false : chargeOnTax
   const variant: Record<string, string | number | boolean> = {}
   if (price > 0) variant.price = price.toFixed(2)
   if (Number(local.compareAtPrice) > 0) variant.compare_at_price = Number(local.compareAtPrice).toFixed(2)
   if (local.sku) variant.sku = local.sku
   if (local.barcode) variant.barcode = local.barcode
   if (trackInventory) variant.inventory_management = 'shopify'
-  if (!giftCard) variant.taxable = chargeOnTax
+  variant.taxable = taxable
 
   const tags = buildShopifyTags(local)
 
@@ -2799,7 +2826,7 @@ async function createShopifyProduct(local: LocalProductForPush): Promise<{
         if (v.sku) entry.sku = v.sku
         if (v.barcode) entry.barcode = v.barcode
         if (trackInventory) entry.inventory_management = 'shopify'
-        if (!giftCard) entry.taxable = chargeOnTax
+        entry.taxable = taxable
         entry.option1 = String(v.optionValues[0] ?? '')
         entry.option2 = String(v.optionValues[1] ?? '')
         entry.option3 = String(v.optionValues[2] ?? '')
@@ -2876,8 +2903,12 @@ async function createShopifyProduct(local: LocalProductForPush): Promise<{
  * through their own dedicated sync paths. Images already present on the
  * listing (matched by their stable alt marker / URL path) are filtered out
  * so re-pushes never duplicate the gallery.
+ *
+ * Exported so the gift-card 422 fallback can be proven end-to-end against a
+ * mocked `fetch` — the "while syncing variants" failure it guards only ever
+ * surfaced from inside this function.
  */
-async function updateShopifyProductContent(local: LocalProductForPush): Promise<void> {
+export async function updateShopifyProductContent(local: LocalProductForPush): Promise<void> {
   if (!isConfigured()) {
     throw new ShopifyError('Shopify is not configured. Set SHOPIFY_STORE_URL and SHOPIFY_ACCESS_TOKEN in server/.env', 503)
   }
@@ -2965,8 +2996,13 @@ async function updateShopifyProductContent(local: LocalProductForPush): Promise<
   const localVariants = local.variants ?? []
   // Proactive half: the ERP row OR the live listing can identify a gift card
   // (an imported gift card whose ERP category was edited away still reports
-  // `gift_card: true` here), in which case `taxable` never leaves the ERP.
+  // `gift_card: true` here), in which case the variants go out as an explicit
+  // `taxable: false` rather than the omitted key Shopify would answer with a
+  // stored `taxable: true`.
   const giftCard = isGiftCardProduct(local, listingGiftCard)
+  // Proactive half, same rule as create: an explicit `taxable: false`, never an
+  // omitted key — omission lets Shopify keep the listing's stored `taxable: true`.
+  const taxable = giftCard ? false : local.chargeOnTax !== false
   if ((local.options?.length ?? 0) > 0 && localVariants.length > 0) {
     const shopifyBySku = new Map<string, number>()
     for (const v of listingVariants) {
@@ -2981,7 +3017,7 @@ async function updateShopifyProductContent(local: LocalProductForPush): Promise<
         option3: String(v.optionValues[2] ?? ''),
         sku: v.sku,
       }
-      if (!giftCard) entry.taxable = local.chargeOnTax !== false
+      entry.taxable = taxable
       // Base + add-on for a real option row; the Default-Title mirror prices
       // from the base alone — same rule as the create path.
       const final = variantPushPrice(local.sellingPrice, v)
@@ -3021,8 +3057,8 @@ async function updateShopifyProductContent(local: LocalProductForPush): Promise<
         variantOutcome.status,
       )
     }
-    if (variantOutcome.retriedWithoutTaxable) {
-      logger.warn({ productId: id }, 'Shopify: dropped `taxable` from a gift-card variant after a 422')
+    if (variantOutcome.retriedGiftCard) {
+      logger.warn({ productId: id }, 'Shopify: forced taxable=false on a gift-card variant after a 422')
     }
     // Delete listing variants that no longer exist locally (best-effort;
     // Shopify requires at least one variant, which the PUT above guarantees).
@@ -3309,7 +3345,23 @@ export interface ShopifyPushResult {
   message?: string
 }
 
-export async function pushProductsToShopify(ids?: string[]): Promise<ShopifyPushResult> {
+export interface PushProductsOptions {
+  /**
+   * Write this push's own rows to `sync_logs`. Defaults to true for a direct
+   * "Push to Shopify". The outbound worker passes false: its `recordJobLog`
+   * already writes one row per attempt for the same push, so without this the
+   * identical outcome landed twice at the same timestamp — once keyed by the
+   * listing id and once by the SKU, with the SKU also prefixed onto the error
+   * text.
+   */
+  persistSyncLog?: boolean
+}
+
+export async function pushProductsToShopify(
+  ids?: string[],
+  options: PushProductsOptions = {},
+): Promise<ShopifyPushResult> {
+  const persistSyncLog = options.persistSyncLog !== false
   if (!(await acquireSyncLock('products'))) return { ok: false, created: 0, skipped: 0, errors: [], message: 'A sync is already in progress' }
   if (!isConfigured()) {
     releaseSyncLock()
@@ -3382,12 +3434,19 @@ export async function pushProductsToShopify(ids?: string[]): Promise<ShopifyPush
             await updateShopifyProductContent(row)
             updated++
             addLog('products', 'success', 1, `Updated on Shopify: ${row.sku}`)
-            await persistLog({ entity: 'Product', shopifyId: row.shopifyId ?? row.sku, direction: 'out', action: 'Update', status: 'success' })
+            if (persistSyncLog) {
+              await persistLog({ entity: 'Product', shopifyId: row.shopifyId ?? row.sku, direction: 'out', action: 'Update', status: 'success' })
+            }
           } catch (err) {
             const message = err instanceof Error ? err.message : 'Unknown error'
             errors.push(`${row.sku}: ${message}`)
             addLog('products', 'failed', 1, message)
-            await persistLog({ entity: 'Product', shopifyId: row.shopifyId ?? row.sku, direction: 'out', action: 'Update', status: 'failed', error: message, retry: true })
+            // Only when this push owns its own log row: the outbound worker
+            // records the same attempt through recordJobLog, and two identical
+            // `Products · Update` rows at one timestamp read as two failures.
+            if (persistSyncLog) {
+              await persistLog({ entity: 'Product', shopifyId: row.shopifyId ?? row.sku, direction: 'out', action: 'Update', status: 'failed', error: message, retry: true })
+            }
           }
         } else {
           skipped++
@@ -3406,7 +3465,9 @@ export async function pushProductsToShopify(ids?: string[]): Promise<ShopifyPush
         await writebackShopifyImageUrls(row.id, productId)
         created++
         addLog('products', 'success', 1, `Created on Shopify: ${row.sku}`)
-        await persistLog({ entity: 'Product', shopifyId: String(productId), direction: 'out', action: 'Create', status: 'success' })
+        if (persistSyncLog) {
+          await persistLog({ entity: 'Product', shopifyId: String(productId), direction: 'out', action: 'Create', status: 'success' })
+        }
         if (row.trackInventory !== false) {
           try {
             if (locations.length === 0) locations = await fetchLocations()
@@ -3439,7 +3500,9 @@ export async function pushProductsToShopify(ids?: string[]): Promise<ShopifyPush
         const message = err instanceof Error ? err.message : 'Unknown error'
         errors.push(`${row.sku}: ${message}`)
         addLog('products', 'failed', 1, message)
-        await persistLog({ entity: 'Product', shopifyId: row.sku, direction: 'out', action: 'Create', status: 'failed', error: message, retry: true })
+        if (persistSyncLog) {
+          await persistLog({ entity: 'Product', shopifyId: row.sku, direction: 'out', action: 'Create', status: 'failed', error: message, retry: true })
+        }
       }
     }
     if (created + updated > 0) {

@@ -322,3 +322,33 @@ test('the outbound-queue routes exist with the right permissions', () => {
     'and dismiss one by id',
   )
 })
+
+test('the worker does not double-log a failed product push', () => {
+  // One failed attempt used to land in `sync_logs` TWICE at the same
+  // timestamp: pushProductsToShopify's own `Products · Update` row (error
+  // text unprefixed) and the worker's recordJobLog row (the same text with
+  // `${sku}: ` in front). The worker owns the log for its own attempts, so it
+  // suppresses the inner one.
+  const outbound = readFileSync(join(__dirname, 'shopifyOutbound.ts'), 'utf8').replace(/\r\n/g, '\n')
+  assert.ok(
+    outbound.includes('pushProductsToShopify([row.id], { persistSyncLog: false })'),
+    'the outbound worker opts out of the inner sync_logs write',
+  )
+
+  const source = readFileSync(join(__dirname, 'shopify.ts'), 'utf8').replace(/\r\n/g, '\n')
+  const pushStart = source.indexOf('export async function pushProductsToShopify(')
+  assert.ok(pushStart > 0, 'pushProductsToShopify is registered')
+  const pushBody = source.slice(pushStart, source.indexOf('\nexport ', pushStart + 10))
+
+  assert.ok(
+    pushBody.includes('const persistSyncLog = options.persistSyncLog !== false'),
+    'the switch defaults to on for a direct Push to Shopify',
+  )
+  const guardedWrites =
+    pushBody.match(/if \(persistSyncLog\) \{\s*await persistLog\(\{ entity: 'Product'.*?status: '(?:success|failed)'/g) ?? []
+  assert.equal(
+    guardedWrites.length,
+    4,
+    'all four product push log writes (Update/Create x success/failed) sit behind the switch',
+  )
+})
