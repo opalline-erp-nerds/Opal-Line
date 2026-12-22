@@ -18,6 +18,7 @@ import {
 } from './orderAutoSync'
 import { applyPriceSync, applySilverRate, createShopifyDraftOrder, DraftOrderAddressInput, DraftOrderResult, draftOrderInputLines, ensureSynced, getLatestSilverRate, getSilverRateProgress, importShopifyOrders, isDefaultVariantRow, purgeProducts, pushInventoryToShopify, pushProductPriceToShopify, pushProductsToShopify, resolveShopifyVariantTargets, runSync, store, syncProductsToDb, testShopifyConnection, updateShopifyOrder } from './shopify'
 import { buildPricedOrder, fixedPieceRateFor, ORDER_GST_RATE, type OrderCatalogueRow, type ValidatedOrderItem } from './orderPricing'
+import { settleShopSaleInvoice } from './shopSale'
 import type { SyncResource } from './types'
 import { db, schema, checkDbHealth, getDbStats } from './db/client'
 import { deductOrderLineStock, resolveMovementLocation, restoreOrderLineStock } from './stock'
@@ -269,6 +270,43 @@ const emailSendLimiter = rateLimit({
 })
 // Mounted after session resolution (below) so `req.userId` is present and
 // these budgets are per user, not per IP.
+
+// Public invoice view for the QR on a shop-sale bill. The token is random and
+// carries no customer contact details — phone, email and address stay off this
+// response. Registered with the other unauthenticated GETs; middleware order
+// above is unchanged.
+app.get('/api/v1/public/invoices/:token', async (req, res) => {
+  const token = String(req.params.token ?? '')
+  if (!/^[a-f0-9]{36}$/.test(token) || !db) {
+    return res.status(404).json({ error: 'Invoice not found' })
+  }
+  const [invoice] = await db.select().from(schema.salesInvoices).where(eq(schema.salesInvoices.publicToken, token)).limit(1)
+  if (!invoice) return res.status(404).json({ error: 'Invoice not found' })
+  const items = await db.select().from(schema.salesInvoiceItems).where(eq(schema.salesInvoiceItems.invoiceId, invoice.id))
+  const [settings] = await db.select().from(schema.settings).limit(1)
+  res.json({
+    number: invoice.number,
+    date: invoice.date,
+    customer: invoice.customer,
+    billType: invoice.billType === 'estimate' ? 'estimate' : 'tax',
+    paymentStatus: invoice.paymentStatus,
+    subtotal: invoice.subtotal,
+    gst: invoice.gst,
+    gstAmount: invoice.gstAmount,
+    discount: invoice.discount,
+    grandTotal: invoice.grandTotal,
+    items: items.map((item) => ({
+      product: item.product,
+      huid: item.huid,
+      qty: item.qty,
+      weight: item.weight,
+      amount: item.amount,
+    })),
+    businessName: settings?.businessName ?? null,
+    businessGstin: settings?.gstin ?? null,
+    businessAddress: settings?.address ?? null,
+  })
+})
 
 app.get('/api/v1/health', async (_req, res) => {
   const dbHealth = await checkDbHealth()
@@ -2309,7 +2347,7 @@ async function shopifyDraftLines(lines: ReadonlyArray<unknown> | null | undefine
 // This bypasses the Admin API PII limitations on development stores.
 // The Flow sends: order name, customer name, email, phone, billing/shipping addresses
 app.post('/api/v1/shopify/orders/create', requirePermission('shopify', 'create'), validate(createOrderSchema), async (req, res) => {
-  const { customer, email, phone, payment: rawPayment, fulfillment: rawFulfillment, status, date, note, items, billingAddress, shippingAddress, syncToShopify, locationId: reqLocation } = req.body
+  const { customer, email, phone, payment: rawPayment, fulfillment: rawFulfillment, status, date, note, items, billingAddress, shippingAddress, syncToShopify, locationId: reqLocation, shopSale, discount: shopDiscount, oldSilverValue, paidAmount, paymentMethod, billType, salesperson } = req.body
 
   // Normalize payment and fulfillment values to handle non-standard values from Shopify/webhooks
   const payment = rawPayment === 'Online' || rawPayment === 'online' ? 'paid' : (rawPayment ?? 'pending')
@@ -2403,7 +2441,8 @@ app.post('/api/v1/shopify/orders/create', requirePermission('shopify', 'create')
           items: itemCount,
           tags: 'manual-order',
           currency: 'INR',
-          discount: 0,
+          discount: shopSale ? Math.max(0, Number(shopDiscount ?? 0) + Number(oldSilverValue ?? 0)) : 0,
+          ...(shopSale && billType === 'estimate' ? { gst: 0 } : {}),
           lineItems: itemsWithCalculatedPrice,
           billingAddress: billingAddress ?? null,
           shippingAddress: shippingAddress ?? null,
@@ -2468,7 +2507,20 @@ app.post('/api/v1/shopify/orders/create', requirePermission('shopify', 'create')
         throw new Error('Customer email and phone belong to different records. Resolve the customer identity before creating this order.')
       }
 
-      const existing = emailCustomer ?? phoneCustomer
+      // A walk-in bill often has no phone or email. Matching that default name
+      // keeps one counter customer instead of inserting a new row on every sale.
+      // Any other name still matches only on email or phone.
+      let walkIn: typeof schema.customers.$inferSelect | undefined
+      if (shopSale && !normalizedEmail && !normalizedPhone && String(customer).trim() === 'Walk-in customer') {
+        const named = await tx
+          .select()
+          .from(schema.customers)
+          .where(sql`lower(btrim(coalesce(${schema.customers.name}, ''))) = 'walk-in customer'`)
+          .limit(2)
+        if (named.length === 1) walkIn = named[0]
+      }
+
+      const existing = emailCustomer ?? phoneCustomer ?? walkIn
 
       if (existing) {
         orderCustomerId = existing.id
@@ -2593,6 +2645,25 @@ app.post('/api/v1/shopify/orders/create', requirePermission('shopify', 'create')
           autoInvoice = await createInvoiceForOrderRow(savedRow, { deductStock: false })
         }
         if (autoInvoice) {
+          // The order pipeline stores GST on the full subtotal and takes the
+          // discount off afterwards. A shop sale takes discount and old silver
+          // off first, so the just-raised invoice is rewritten to that bill.
+          if (shopSale) {
+            const huidBySku: Record<string, string> = {}
+            for (const li of items as Array<{ sku?: string; huid?: string }>) {
+              const huid = String(li.huid ?? '').trim()
+              if (li.sku && huid) huidBySku[String(li.sku)] = huid
+            }
+            await settleShopSaleInvoice(autoInvoice, {
+              discount: Number(shopDiscount ?? 0),
+              oldSilverValue: Number(oldSilverValue ?? 0),
+              paidAmount: Number(paidAmount ?? 0),
+              paymentMethod: String(paymentMethod ?? '').trim(),
+              billType: billType === 'estimate' ? 'estimate' : 'tax',
+              salesperson: String(salesperson ?? '').trim(),
+              huidBySku,
+            })
+          }
           const [fresh] = await db
             .select()
             .from(schema.salesOrders)

@@ -93,6 +93,8 @@ export const createOrderSchema = z.object({
     netWeight: z.number().min(0).max(100000).optional(),
     weight: z.number().min(0).max(1000000).optional(),
     makingCharge: z.number().min(0).max(1000000).optional(),
+    /** Hallmark HUID typed at the counter. Zod strips undeclared keys. */
+    huid: z.string().max(40).optional().or(z.literal('')),
   })).min(1, 'At least one item is required'),
   billingAddress: z.object({
     name: z.string().max(255).optional(),
@@ -115,6 +117,15 @@ export const createOrderSchema = z.object({
     country: z.string().max(100).optional(),
   }).optional(),
   syncToShopify: z.boolean().optional(),
+  // Shop-sale bill fields. Undeclared keys are stripped, so the counter
+  // screen's discount, paid amount and bill type would never reach settlement.
+  shopSale: z.boolean().optional(),
+  discount: z.number().min(0).max(10000000).optional(),
+  oldSilverValue: z.number().min(0).max(10000000).optional(),
+  paidAmount: z.number().min(0).max(10000000).optional(),
+  paymentMethod: z.string().max(50).optional().or(z.literal('')),
+  billType: z.enum(['tax', 'estimate']).optional(),
+  salesperson: z.string().max(255).optional().or(z.literal('')),
 })
 
 export const updateOrderSchema = createOrderSchema.partial()

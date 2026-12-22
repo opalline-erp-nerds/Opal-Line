@@ -140,6 +140,20 @@ const INVOICE_LINE_DETAIL_DDL: string[] = [
 ]
 
 /**
+ * Shop-sale invoice fields. Additive only: historical invoices stay NULL,
+ * which means "no public link, tax invoice, nothing paid recorded here".
+ * The unique index ignores NULLs, so existing rows are left as they are.
+ */
+const SHOP_SALE_INVOICE_DDL: string[] = [
+  `ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS public_token text`,
+  `ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS salesperson text`,
+  `ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS bill_type text`,
+  `ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS old_silver_value numeric`,
+  `ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS paid_amount numeric`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS sales_invoices_public_token_idx ON sales_invoices (public_token) WHERE public_token IS NOT NULL`,
+]
+
+/**
  * Razorpay payment-link reconciliation state. Applied only from applyUpgrades
  * (which also runs on fresh installs after every table exists): the payments
  * table is created later in createSchema, so running these ALTERs in that
@@ -1077,6 +1091,7 @@ async function createSchema(sql: postgres.Sql): Promise<void> {
     for (const stmt of BOOKING_FULFILMENT_DDL) await tx.unsafe(stmt)
     for (const stmt of INVOICE_VARIANT_DDL) await tx.unsafe(stmt)
     for (const stmt of INVOICE_LINE_DETAIL_DDL) await tx.unsafe(stmt)
+    for (const stmt of SHOP_SALE_INVOICE_DDL) await tx.unsafe(stmt)
 
     // ── Finance ───────────────────────────────────────────────────────────
     await tx.unsafe(`
@@ -1757,6 +1772,7 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
     ...BOOKING_FULFILMENT_DDL,
     ...INVOICE_VARIANT_DDL,
     ...INVOICE_LINE_DETAIL_DDL,
+    ...SHOP_SALE_INVOICE_DDL,
     ...RAZORPAY_RECONCILIATION_DDL,
       // Quotations carry the same durable variant add-on as invoices. Existing
       // installs need the column too, or a saved add-on is silently dropped.

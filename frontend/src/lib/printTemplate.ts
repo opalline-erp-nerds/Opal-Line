@@ -280,6 +280,8 @@ export interface PrintDoc {
   businessAddress?: string | null
   businessPhone?: string | null
   businessEmail?: string | null
+  /** Shop purity, e.g. 92.5, printed as 925 on the tax invoice. */
+  purity?: number | null
   gst: number
   gstAmount: number
   discount: number
@@ -342,6 +344,7 @@ export function invoicePrintDoc(
       makingCharge: i.makingCharge,
       tax: i.tax,
       amount: i.amount,
+      huid: i.huid ?? null,
       image: opts.imagesBySku?.get(i.sku),
     })),
   }
@@ -641,11 +644,223 @@ export function buildBarcodeLabelHtml(doc: PrintDoc, config: PrintDesignerConfig
 }
 
 /**
+ * Green tax-invoice sheet for sales invoices. Amounts stay the stored
+ * invoice figures; only the page layout follows the Opal Line tax invoice.
+ * Other document types keep the shared designer layout.
+ */
+function buildSalesInvoiceHtml(doc: PrintDoc, config: PrintDesignerConfig, extras: PrintDocExtras): string {
+  const c = config
+  const gstRate = Number(doc.gst) || 0
+  const taxable = Math.max(0, Number(doc.subtotal) || 0)
+  const totalTax = Number(doc.gstAmount) || 0
+  const discount = Number(doc.discount) || 0
+  const grandTotal = Number(doc.grandTotal) || 0
+  const items = reconcileInvoiceLines(doc.items ?? [], totalTax)
+  const stateCode = (g: unknown) => (/^\d{2}/.test(String(g ?? '')) ? String(g).slice(0, 2) : null)
+  const interState =
+    stateCode(doc.businessGstin) !== null &&
+    stateCode(doc.customerGstin) !== null &&
+    stateCode(doc.businessGstin) !== stateCode(doc.customerGstin)
+  const halfTax = Math.round((totalTax / 2) * 100) / 100
+  const roundOff = Math.round((grandTotal - (taxable + totalTax - discount)) * 100) / 100
+  const hsnCodes = [...new Set(items.map((i) => String(i.hsn ?? '')).filter(Boolean))]
+  const hsnDisplay = hsnCodes.length > 0 ? hsnCodes.join(', ') : '7113'
+  const totalWeight = items.reduce((a, i) => a + (Number(i.weight) || 0), 0)
+  const totalQty = items.reduce((a, i) => a + (Number(i.qty) || 0), 0)
+  const weightCell = (v: unknown) => (Number(v) > 0 ? Number(v).toFixed(2) : '—')
+  const money = (v: unknown) => (Number(v) > 0 ? `₹${fmt(Number(v))}` : '—')
+  const makingCell = (weight: unknown, charge: unknown) => {
+    const grams = Number(weight) || 0
+    const perGram = Number(charge) || 0
+    return grams > 0 && perGram > 0 ? `₹${fmt(Math.round(grams * perGram * 100) / 100)}` : '—'
+  }
+  const purityValue = Number(doc.purity)
+  const purityText = purityValue > 0
+    ? String(purityValue <= 100 ? Math.round(purityValue * 10) : Math.round(purityValue))
+    : '—'
+  const payState = paymentStateLabel(invoicePaymentState(doc))
+  const payMode = paymentMethodLabel(doc.paymentMethod)
+  const address = [doc.customerAddress, [doc.customerCity, doc.customerState, doc.customerPincode].filter(Boolean).join(', ')]
+    .filter(Boolean)
+    .join(', ')
+  const buyerStateCode = stateCode(doc.customerGstin)
+  const placeOfSupply = [doc.customerState, buyerStateCode ? `(${buyerStateCode})` : ''].filter(Boolean).join(' ') || '—'
+  const party = `
+    <div class="party-name">${escapeHtml(doc.customer || 'Guest')}</div>
+    ${address ? `<div>${escapeHtml(address)}</div>` : ''}
+    ${doc.customerPhone || doc.customerState ? `<div>${[doc.customerPhone, doc.customerState ? `${doc.customerState}${buyerStateCode ? ` (${buyerStateCode})` : ''}` : ''].filter(Boolean).map((v) => escapeHtml(String(v))).join(' · ')}</div>` : ''}
+    <div>Buyer GSTIN: ${doc.customerGstin ? escapeHtml(String(doc.customerGstin)) : '— (unregistered)'}</div>
+    ${extras.notes ? `<div>${escapeHtml(extras.notes)}</div>` : ''}`
+
+  const head = [
+    '<th>#</th>',
+    '<th>Product</th>',
+    '<th>Purity / HUID</th>',
+    c.showHsn ? '<th>HSN</th>' : '',
+    '<th class="num">Qty</th>',
+    c.showWeight ? '<th class="num">Net wt (g)</th>' : '',
+    c.showRate ? '<th class="num">Rate/g</th>' : '',
+    c.showRate ? '<th class="num">Making</th>' : '',
+    '<th class="num">Taxable value</th>',
+  ].join('')
+
+  const rows = items.map((i, idx) => {
+    const { taxable: lineTaxable } = lineMoney(i as { amount: number; tax: number })
+    const huid = String(i.huid ?? '').trim()
+    return `<tr>
+      <td>${idx + 1}</td>
+      <td>${escapeHtml(String(i.product ?? ''))}<br/><span class="sku">${escapeHtml(String(i.sku ?? ''))}</span></td>
+      <td>${escapeHtml(purityText)}${huid ? `<br/><span class="sku">HUID ${escapeHtml(huid)}</span>` : ''}</td>
+      ${c.showHsn ? `<td>${escapeHtml(String(i.hsn ?? hsnDisplay))}</td>` : ''}
+      <td class="num">${Number(i.qty) || 0}</td>
+      ${c.showWeight ? `<td class="num">${weightCell(i.weight)}</td>` : ''}
+      ${c.showRate ? `<td class="num">${money(i.silverRate)}</td>` : ''}
+      ${c.showRate ? `<td class="num">${makingCell(i.weight, i.makingCharge)}</td>` : ''}
+      <td class="num">₹${fmt(lineTaxable)}</td>
+    </tr>`
+  }).join('')
+
+  const taxRows = gstRate > 0
+    ? interState
+      ? `<div class="tot"><span>IGST @ ${gstRate}%</span><span>₹${fmt(totalTax)}</span></div>`
+      : `<div class="tot"><span>CGST @ ${gstRate / 2}%</span><span>₹${fmt(halfTax)}</span></div>
+         <div class="tot"><span>SGST @ ${gstRate / 2}%</span><span>₹${fmt(halfTax)}</span></div>
+         <div class="tot"><span>Total GST</span><span>₹${fmt(totalTax)}</span></div>`
+    : ''
+  // Discount is stored after GST in this ERP, so it prints after the tax rows.
+  const payLine = payMode && payMode !== '—' ? `${payState} · ${payMode}` : payState
+
+  const logo = c.showLogo && c.logoDataUrl
+    ? `<img class="logo" src="${c.logoDataUrl}" alt=""/>`
+    : `<div class="mark">OL</div>`
+  const qr = c.showQr && c.qrDataUrl
+    ? `<div class="qr"><img src="${c.qrDataUrl}" alt="QR"/><div>${escapeHtml(c.qrCaption || 'Scan to view invoice')}</div></div>`
+    : ''
+  const signatory = c.signatoryName || doc.businessName || 'OPAL LINE JEWELS LLP'
+  const bizCode = stateCode(doc.businessGstin)
+  const contactLine = [doc.businessPhone, doc.businessEmail].filter(Boolean).map((v) => escapeHtml(String(v))).join(' · ')
+
+  return `<!doctype html><html><head><title>${escapeHtml(doc.number)}</title><style>
+    *{box-sizing:border-box;margin:0;padding:0;}
+    body{font-family:Arial,Helvetica,sans-serif;color:#1c2b28;background:#fff;padding:${c.margins.top}mm ${c.margins.right}mm ${c.margins.bottom}mm ${c.margins.left}mm;font-size:11px;}
+    .banner{background:#0e4f4a;color:#fff;padding:14px 16px;display:flex;justify-content:space-between;gap:16px;align-items:center;}
+    .brand{display:flex;align-items:center;gap:10px;}
+    .mark{width:42px;height:42px;border-radius:50%;background:#fff;color:#0e4f4a;font-weight:800;display:flex;align-items:center;justify-content:center;font-size:14px;}
+    .logo{max-height:46px;max-width:80px;object-fit:contain;background:#fff;border-radius:4px;padding:2px;}
+    h1{font-size:20px;letter-spacing:.6px;font-weight:800;text-transform:uppercase;}
+    .tag{font-size:9px;letter-spacing:1.6px;margin-top:2px;opacity:.9;}
+    .biz{text-align:right;font-size:9px;line-height:1.45;}
+    .title-row{display:flex;justify-content:space-between;align-items:center;padding:10px 2px 8px;}
+    .title-row h2{font-size:16px;letter-spacing:1.2px;}
+    .copy{font-size:10px;color:#5c6b67;}
+    .party{display:flex;gap:10px;margin-bottom:10px;}
+    .card{flex:1;border:1px solid #d5e3df;border-radius:6px;padding:8px 10px;}
+    .card h3{font-size:9px;letter-spacing:1px;color:#b08948;margin-bottom:4px;}
+    .party-name{font-weight:700;font-size:12px;}
+    .card div{line-height:1.45;font-size:10px;}
+    .ship{margin-top:6px;color:#0e4f4a;font-size:9px;font-weight:700;letter-spacing:.6px;}
+    .meta{display:flex;justify-content:space-between;gap:8px;margin:2px 0;font-size:10px;}
+    .meta span{color:#5c6b67;}
+    table{width:100%;border-collapse:collapse;margin-bottom:8px;}
+    th,td{padding:5px 6px;vertical-align:top;font-size:10px;border-bottom:1px solid #e4eeeb;}
+    th{background:#0e4f4a;color:#fff;font-size:9px;font-weight:700;text-align:left;}
+    td.num,th.num{text-align:right;white-space:nowrap;}
+    td:nth-child(2){font-weight:700;}
+    .sku{color:#5c6b67;font-size:8.5px;font-weight:400;}
+    tfoot td{background:#e7f3f0;font-weight:700;border-bottom:none;}
+    .totals{width:250px;margin-left:auto;}
+    .tot{display:flex;justify-content:space-between;padding:2px 0;font-size:11px;}
+    .grand{display:flex;justify-content:space-between;margin-top:6px;background:#0e4f4a;color:#fff;padding:6px 8px;border-radius:4px;font-weight:800;font-size:13px;}
+    .words{margin-top:8px;background:#e7f3f0;border-left:3px solid #0e4f4a;padding:6px 8px;font-size:10px;}
+    .decl{margin-top:8px;font-size:9px;color:#4b5c58;line-height:1.45;}
+    .bottom{display:flex;justify-content:space-between;align-items:flex-end;margin-top:12px;gap:12px;}
+    .qr{display:flex;align-items:center;gap:8px;font-size:9px;color:#4b5c58;}
+    .qr img{width:64px;height:64px;object-fit:contain;}
+    .signs{display:flex;gap:24px;font-size:10px;}
+    .signs div{width:150px;text-align:center;}
+    .signs .line{border-top:1px solid #1c2b28;margin-top:28px;padding-top:3px;}
+    .thanks{margin-top:12px;background:#0e4f4a;color:#fff;text-align:center;padding:6px;font-size:10px;letter-spacing:1.2px;font-weight:700;}
+    .bank{font-size:9px;white-space:pre-line;margin-top:6px;}
+    @page{size:${c.pageSize === 'letter' ? 'letter' : 'A4'};margin:8mm;}
+    @media print{
+      body{padding:0;}
+      .banner,.thanks,th,.grand,tfoot td,.words{-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+    }
+  </style></head><body>
+    <div class="banner">
+      <div class="brand">
+        ${logo}
+        <div>
+          <h1>${escapeHtml(doc.businessName || 'OPAL LINE JEWELS')}</h1>
+          <div class="tag">FINE SILVER · EST. LLP</div>
+        </div>
+      </div>
+      <div class="biz">
+        ${doc.businessAddress ? `<div>${escapeHtml(doc.businessAddress)}</div>` : ''}
+        ${contactLine ? `<div>${contactLine}</div>` : ''}
+        ${c.showGSTIN && doc.businessGstin ? `<div>GSTIN ${escapeHtml(doc.businessGstin)}${bizCode ? ` · State code ${escapeHtml(bizCode)}` : ''}</div>` : ''}
+      </div>
+    </div>
+    <div class="title-row"><h2>TAX INVOICE</h2><div class="copy">Original for recipient</div></div>
+    <div class="party">
+      <div class="card">
+        <h3>BILLED TO</h3>
+        ${party}
+        <div class="ship">SHIPPED TO Same as billed</div>
+      </div>
+      <div class="card party-right pay-meta">
+        <h3>INVOICE DETAILS</h3>
+        <div class="meta"><span>Invoice no</span><b>${escapeHtml(doc.number)}</b></div>
+        <div class="meta"><span>Date</span><b>${escapeHtml(formatPrintDate(doc.date))}</b></div>
+        ${c.showPayment ? `<div class="meta"><span>Payment</span><b>${escapeHtml(payLine)}</b></div>` : ''}
+        ${doc.shopifyOrder ? `<div class="meta"><span>Order</span><b>${escapeHtml(String(doc.shopifyOrder))}</b></div>` : ''}
+        <div class="meta"><span>Place of supply</span><b>${escapeHtml(placeOfSupply)}</b></div>
+        <div class="meta"><span>Supply</span><b>${interState ? `Inter-state supply · IGST @ ${gstRate}%` : `Intra-state supply · GST @ ${gstRate}%`}</b></div>
+        <div class="meta"><span>Reverse charge</span><b>No</b></div>
+      </div>
+    </div>
+    <table>
+      <thead><tr>${head}</tr></thead>
+      <tbody>${rows}</tbody>
+      <tfoot><tr>
+        <td></td>
+        <td>Total: ${totalQty} item${totalQty === 1 ? '' : 's'}</td>
+        <td></td>
+        ${c.showHsn ? '<td></td>' : ''}
+        <td class="num">${totalQty}</td>
+        ${c.showWeight ? `<td class="num">${totalWeight.toFixed(2)}</td>` : ''}
+        ${c.showRate ? '<td></td><td></td>' : ''}
+        <td class="num">₹${fmt(taxable)}</td>
+      </tr></tfoot>
+    </table>
+    <div class="totals">
+      <div class="tot"><span>Taxable Value</span><span>₹${fmt(taxable)}</span></div>
+      ${taxRows}
+      ${discount > 0 ? `<div class="tot"><span>Discount</span><span>- ₹${fmt(discount)}</span></div>` : ''}
+      ${roundOff !== 0 ? `<div class="tot"><span>Round off</span><span>${roundOff > 0 ? '+' : ''}₹${fmt(roundOff)}</span></div>` : ''}
+      <div class="grand"><span>Total</span><span>₹${fmt(grandTotal)}</span></div>
+    </div>
+    ${c.showAmountWords ? `<div class="words"><b>Amount in words:</b> ${escapeHtml(numberToIndianWords(grandTotal))} Rupees Only</div>` : ''}
+    ${c.showDeclaration ? `<div class="decl"><b>Declaration &amp; terms:</b> ${escapeHtml(c.declaration)}</div>` : ''}
+    ${c.bankDetails ? `<div class="bank"><b>Bank details:</b>\n${escapeHtml(c.bankDetails)}</div>` : ''}
+    <div class="bottom">
+      ${qr || '<div></div>'}
+      ${c.showSignature ? `<div class="signs">
+        <div><div class="line">Customer signature</div></div>
+        <div><div class="line">For ${escapeHtml(signatory)}<br/>Authorised signatory</div></div>
+      </div>` : ''}
+    </div>
+    <div class="thanks">THANK YOU · VISIT AGAIN</div>
+  </body></html>`
+}
+
+/**
  * Build the complete printable HTML document (A4/Letter, print-CSS ready).
  * The returned string is opened in a print window or embedded in an iframe.
  */
 export function buildPrintHtml(doc: PrintDoc, config: PrintDesignerConfig, extras: PrintDocExtras): string {
   if (extras.docType === 'barcode-label') return buildBarcodeLabelHtml(doc, config, extras)
+  if (extras.docType === 'invoice') return buildSalesInvoiceHtml(doc, config, extras)
   const c = config
   const docItems = doc.items ?? []
   const gstRate = Number(doc.gst) || 0
@@ -661,7 +876,7 @@ export function buildPrintHtml(doc: PrintDoc, config: PrintDesignerConfig, extra
   // of the STORED document GST (never a freshly derived base → no double count).
   // Purchase invoices carry a real per-line GST snapshot, but legacy rows get
   // the same fallback so their GST column never prints as a dash.
-  const lineTaxDoc = extras.docType === 'invoice' || extras.docType === 'purchase-invoice'
+  const lineTaxDoc = extras.docType === 'purchase-invoice'
   const items = lineTaxDoc ? reconcileInvoiceLines(docItems, totalTax) : docItems
   // Supply type: a buyer GSTIN in another state than the business GSTIN means
   // an inter-state supply, taxed as IGST instead of CGST + SGST — the same
@@ -895,7 +1110,7 @@ export function buildPrintHtml(doc: PrintDoc, config: PrintDesignerConfig, extra
   // Pending". The status and the real method now have separate labels.
   const printPaymentState = invoicePaymentState(doc)
   const showPaymentBox =
-    c.showPayment && (extras.docType === 'invoice' || Boolean(doc.paymentMethod || doc.paymentStatus || doc.status))
+    c.showPayment && Boolean(doc.paymentMethod || doc.paymentStatus || doc.status)
   const infoBoxes = c.showContactBoxes
     ? `<div class="header-row">
         <div class="info-row">

@@ -1122,6 +1122,12 @@ export interface Invoice {
   businessAddress?: string
   businessPhone?: string
   businessEmail?: string
+  /** Random token for the public invoice link. Absent on older invoices. */
+  publicToken?: string | null
+  salesperson?: string | null
+  billType?: 'tax' | 'estimate' | string | null
+  oldSilverValue?: number | null
+  paidAmount?: number | null
 }
 
 export interface InvoiceItem {

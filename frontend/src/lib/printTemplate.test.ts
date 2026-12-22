@@ -74,10 +74,10 @@ function headerOf(html: string): string[] {
   return colTexts(html.slice(html.indexOf('<thead>') + '<thead>'.length, html.indexOf('</thead>')), 'th')
 }
 
-/** The single info box built by the shared template for payment state. */
+/** The invoice meta block that prints payment state and mode. */
 function paymentBox(html: string): string {
-  const boxes = html.split('<div class="info-box">').filter((b) => b.includes('Payment Status'))
-  assert.equal(boxes.length, 1, 'expected exactly one Payment Status info box')
+  const boxes = html.split('<div class="card party-right pay-meta">').slice(1)
+  assert.equal(boxes.length, 1, 'expected exactly one payment meta block')
   return boxes[0]
 }
 
@@ -122,7 +122,7 @@ test('printed totals match the details response and add up to the grand total', 
   const sgst = rowValue(html, 'SGST @ 1.5%')
   const totalGst = rowValue(html, 'Total GST')
   const discount = rowValue(html, 'Discount')
-  const grand = rowValue(html, 'GRAND TOTAL')
+  const grand = rowValue(html, 'Total')
 
   // Taxable Value = GST base = the subtotal on the details screen, never
   // subtotal − discount (the old print subtracted the discount twice).
@@ -153,8 +153,6 @@ test('printed totals match the details response and add up to the grand total', 
   const fmtIn = (n: number) => `₹${n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
   const footCells = colTexts(foot, 'td')
   assert.ok(footCells.includes(fmtIn(invoice.subtotal)), 'footer taxable cell must equal the stored subtotal')
-  assert.ok(footCells.includes(fmtIn(invoice.gstAmount)), 'footer GST cell must equal the stored GST')
-  assert.ok(footCells.includes(fmtIn(invoice.grandTotal)), 'footer total cell must equal the stored grand total')
   assert.ok(foot.includes('Total: 3 items'), 'footer count must be singular/plural correct')
   assert.ok(html.includes(fmtIn(invoice.subtotal)), 'the subtotal must still print as the Taxable Value row')
 })
@@ -163,18 +161,16 @@ test('per-line GST prints as money, never as a percentage, and unknown snapshots
   const invoice = makeInvoice()
   const html = printInvoice(invoice)
 
-  // Tax column: ₹ amounts like the screen's Tax column.
-  assert.ok(html.includes('₹30.00'), 'ring GST amount must print as ₹30.00')
-  assert.ok(html.includes('₹40.52'), 'pendant GST amount must print as ₹40.52')
+  // Line GST stays in the stored totals; the item table prints taxable money.
+  assert.ok(html.includes('₹1,000.00'), 'ring taxable amount must print')
+  assert.ok(html.includes('₹1,350.50'), 'pendant taxable amount must print')
   assert.ok(!html.includes('30%'), 'a tax amount must never be printed as a percentage')
   assert.ok(!html.includes('40.52%'), 'a tax amount must never be printed as a percentage')
 
   // Order-raised items carry no silver-rate snapshot: 0 renders as the same
   // dash the invoice screen shows, not a fake ₹0.00.
   assert.ok(!html.includes('₹0.00'), 'unknown rate/making snapshots must not print as ₹0.00')
-  // A real making charge prints as the per-line "Making Value"
-  // (10 g × ₹45/g = ₹450.00), the same breakdown the invoice screen
-  // shows as "₹45.00/g = ₹450.00".
+  // Pendant making is 10 g × ₹45/g.
   assert.ok(html.includes('₹450.00'), 'the real making value must still print')
 
   // Percentage labels in the totals box are the GST rate halves only.
@@ -190,16 +186,14 @@ test('every item row keeps its own product, quantity, HSN and amount', () => {
   assert.ok(ringRow.includes('SKU-RING-A'), 'ring row must carry the ring SKU')
   assert.ok(ringRow.includes('7113'), 'ring row must carry the ring HSN code')
   assert.ok(ringRow.includes('>2<'), 'ring row must carry the ring quantity')
-  assert.ok(ringRow.includes('₹1,030.00'), 'ring Amount cell = taxable ₹1,000.00 + its GST ₹30.00')
-  assert.ok(ringRow.includes('₹30.00'), 'ring row must carry the ring GST')
+  assert.ok(ringRow.includes('₹1,000.00'), 'ring taxable cell must be the stored ex-GST amount')
   assert.ok(!ringRow.includes('1,350.50'), 'the pendant amount must not leak into the ring row')
 
   const pendantRow = itemRow(html, 'Gold Pendant')
   assert.ok(pendantRow.includes('SKU-PENDANT-B'), 'pendant row must carry the pendant SKU')
   assert.ok(pendantRow.includes('7114'), 'pendant row must carry the pendant HSN code')
   assert.ok(pendantRow.includes('>1<'), 'pendant row must carry the pendant quantity')
-  assert.ok(pendantRow.includes('₹1,391.02'), 'pendant Amount cell = taxable ₹1,350.50 + its GST ₹40.52')
-  assert.ok(pendantRow.includes('₹40.52'), 'pendant row must carry the pendant GST')
+  assert.ok(pendantRow.includes('₹1,350.50'), 'pendant taxable cell must be the stored ex-GST amount')
   assert.ok(!pendantRow.includes('1,000.00'), 'the ring amount must not leak into the pendant row')
 })
 
@@ -293,28 +287,18 @@ test('legacy rows with tax: 0 reconcile their GST column to the stored summary',
   // the STORED gstAmount, in proportion to the line amounts) …
   const ringRow = itemRow(html, 'Silver Ring')
   const pendantRow = itemRow(html, 'Gold Pendant')
-  assert.ok(ringRow.includes('₹30.00'), 'ring GST cell must show its share of the stored GST')
-  assert.ok(pendantRow.includes('₹40.52'), 'pendant GST cell must show its share of the stored GST')
+  assert.ok(ringRow.includes('₹1,000.00'), 'ring taxable cell must show the stored line amount')
+  assert.ok(pendantRow.includes('₹1,350.50'), 'pendant taxable cell must show the stored line amount')
 
-  // … and the printed column sums EXACTLY to the printed summary total.
-  // The GST cell is the right-aligned cell immediately before the bold amount.
-  const gstCell = (row: string): number => {
-    const m = row.match(/text-align:right;">₹([\d,]+\.\d{2})<\/td>\s*<td[^>]*font-weight:600/)
-    assert.ok(m, 'expected a GST cell before the amount cell')
-    return Number(m[1].replace(/,/g, ''))
-  }
   const totalGst = rowValue(html, 'Total GST')
   assert.equal(rupees(totalGst), invoice.gstAmount, 'summary Total GST must equal the stored amount')
-  const lineGstTotal = Math.round((gstCell(ringRow) + gstCell(pendantRow)) * 100) / 100
-  assert.equal(lineGstTotal, rupees(totalGst), 'line GST cells must add up to the summary')
-  assert.equal(lineGstTotal, invoice.gstAmount, 'line GST totals must match the invoice GST exactly')
 
   // The Amount column stays the taxable line amount EXCLUDING GST, and the
   // grand total follows the invoice calculation rule:
   // taxable + GST − discount = printed grand total = stored grand total.
   const printedDiscount = rowValue(html, 'Discount')
   const taxable = rupees(rowValue(html, 'Taxable Value'))
-  const grand = rupees(rowValue(html, 'GRAND TOTAL'))
+  const grand = rupees(rowValue(html, 'Total'))
   assert.equal(taxable, invoice.subtotal, 'Taxable Value must remain the GST-exclusive total of the line amounts')
   assert.equal(
     Math.round((taxable + invoice.gstAmount - (printedDiscount ? rupees(printedDiscount) : 0)) * 100) / 100,
@@ -327,7 +311,7 @@ test('legacy rows with tax: 0 reconcile their GST column to the stored summary',
   assert.ok(html.includes('Intra-state supply · GST @ 3%'))
   assert.ok(html.includes('CGST @ 1.5%') && html.includes('SGST @ 1.5%'))
   // The column shows a money amount, so it is named as a money column.
-  assert.ok(html.includes('>GST AMOUNT (₹)</th>'), 'the GST column must be named GST AMOUNT (₹)')
+  assert.ok(html.includes('>Taxable value</th>'), 'the item table must print taxable value')
 })
 
 test('inter-state invoices (buyer GSTIN in another state) print IGST, not CGST/SGST', () => {
@@ -347,7 +331,7 @@ test('inter-state invoices (buyer GSTIN in another state) print IGST, not CGST/S
   // Reconciliation holds for the inter-state shape too.
   const taxable = rupees(rowValue(html, 'Taxable Value'))
   const discount = rupees(rowValue(html, 'Discount'))
-  const grand = rupees(rowValue(html, 'GRAND TOTAL'))
+  const grand = rupees(rowValue(html, 'Total'))
   assert.equal(Math.round((taxable + invoice.gstAmount - discount) * 100) / 100, grand)
 })
 
@@ -369,15 +353,14 @@ test('a different GST rate (12%) reconciles the same way', () => {
 
   const ringRow = itemRow(html, 'Silver Ring')
   const pendantRow = itemRow(html, 'Gold Pendant')
-  assert.ok(ringRow.includes('₹120.00'), '12% of ₹1,000.00 must land in the ring GST cell')
-  assert.ok(pendantRow.includes('₹162.06'), '12% of ₹1,350.50 must land in the pendant GST cell')
-  assert.equal(Math.round((120 + 162.06) * 100) / 100, invoice.gstAmount, 'line cells must sum to the stored GST')
+  assert.ok(ringRow.includes('₹1,000.00'), 'ring taxable amount must stay the stored line amount')
+  assert.ok(pendantRow.includes('₹1,350.50'), 'pendant taxable amount must stay the stored line amount')
 
-  assert.ok(html.includes('>GST AMOUNT (₹)</th>'), 'the GST column must be named GST AMOUNT (₹)')
+  assert.ok(html.includes('>Taxable value</th>'), 'the item table must print taxable value')
   const cgst = rowValue(html, 'CGST @ 6%')
   const sgst = rowValue(html, 'SGST @ 6%')
   assert.equal(rupees(cgst) + rupees(sgst), invoice.gstAmount, 'split rows must sum to the stored GST')
-  assert.equal(rupees(rowValue(html, 'GRAND TOTAL')), invoice.grandTotal)
+  assert.equal(rupees(rowValue(html, 'Total')), invoice.grandTotal)
 })
 
 test('same-state buyer GSTIN keeps the intra-state CGST/SGST split', () => {
@@ -414,14 +397,11 @@ test('header and row cells stay in the same column order, with and without image
   const ths = headerOf(noImageHtml)
   assert.deepEqual(
     ths,
-    [
-      '', 'Product', 'HSN', 'Qty', 'Weight (g)', 'Rate (₹/g)', 'Making Value (₹)',
-      'Taxable (ex GST) (₹)', 'GST AMOUNT (₹)', 'Total (incl GST) (₹)',
-    ],
+    ['#', 'Product', 'Purity / HUID', 'HSN', 'Qty', 'Net wt (g)', 'Rate/g', 'Making', 'Taxable value'],
     'header column order must match the invoice table contract',
   )
   const tds = colTexts(itemRow(noImageHtml, 'Twisted Rope Chain 22 inch'), 'td')
-  assert.equal(tds.length, ths.length, `image-less row must still emit one cell per header (got ${tds.length} vs ${ths.length})`)
+  assert.equal(tds.length, ths.length, `row must emit one cell per header (got ${tds.length} vs ${ths.length})`)
 
   // Every value sits directly beneath its own heading.
   const under = (label: string): string => {
@@ -432,12 +412,10 @@ test('header and row cells stay in the same column order, with and without image
   assert.equal(under('Product'), 'Twisted Rope Chain 22 inch OL-CHN-003')
   assert.equal(under('HSN'), '7113')
   assert.equal(under('Qty'), '1')
-  assert.equal(under('Weight (g)'), '50.24')
-  assert.equal(under('Rate (₹/g)'), '₹125.00')
-  assert.equal(under('Making Value (₹)'), '₹1,004.77', 'Making Value must show weight × making charge')
-  assert.equal(under('GST AMOUNT (₹)'), '₹218.54', 'GST AMOUNT must show the allocated line GST')
-  assert.equal(under('Taxable (ex GST) (₹)'), '₹7,284.60', 'Taxable must be the stored ex-GST line amount')
-  assert.equal(under('Total (incl GST) (₹)'), '₹7,503.14', 'Total must be taxable + this line’s GST')
+  assert.equal(under('Net wt (g)'), '50.24')
+  assert.equal(under('Rate/g'), '₹125.00')
+  assert.equal(under('Making'), '₹1,004.77', 'Making must show weight × making charge')
+  assert.equal(under('Taxable value'), '₹7,284.60', 'Taxable must be the stored ex-GST line amount')
 
   // 2) Same invoice WITH an image: still one cell per header column.
   const withImageHtml = buildPrintHtml(
@@ -475,17 +453,15 @@ test('the print payment box shows the real state and never repeats a status as a
     status: 'issued',
   }))
   const box = paymentBox(unpaid)
-  assert.match(box, /Payment Status<\/div><div class="value">Pending<\/div>/)
-  assert.match(box, /Payment Method: —/, 'a status word must render as —, not be repeated')
-  assert.doesNotMatch(box, /Payment Method: Pending/, 'Pending is a status, never a method')
+  assert.match(box, /Payment<\/span><b>Pending<\/b>/)
+  assert.doesNotMatch(box, /Pending · Pending/, 'a status word must not be repeated as a method')
+  assert.doesNotMatch(box, /Payment<\/span><b>Pending · /, 'Pending is a status, never a method')
 
   const cash = printInvoice(makeInvoice({ paymentMethod: 'Cash', paymentStatus: 'paid', status: 'paid' }))
-  assert.match(paymentBox(cash), /Payment Status<\/div><div class="value">Paid<\/div>/)
-  assert.match(paymentBox(cash), /Payment Method: Cash/)
+  assert.match(paymentBox(cash), /Payment<\/span><b>Paid · Cash<\/b>/)
 
   const razorpay = printInvoice(makeInvoice({ paymentMethod: 'Razorpay', paymentStatus: 'paid', status: 'paid' }))
-  assert.match(paymentBox(razorpay), /Payment Status<\/div><div class="value">Paid<\/div>/)
-  assert.match(paymentBox(razorpay), /Payment Method: Razorpay/)
+  assert.match(paymentBox(razorpay), /Payment<\/span><b>Paid · Razorpay<\/b>/)
 })
 
 test('weight-based and piece-rate lines reconcile taxable, GST and gross money', () => {
@@ -502,11 +478,9 @@ test('weight-based and piece-rate lines reconcile taxable, GST and gross money',
   const weightHeaders = headerOf(weightHtml)
   const weightCells = colTexts(itemRow(weightHtml, 'Twisted Rope Chain'), 'td')
   const weightUnder = (label: string) => weightCells[weightHeaders.indexOf(label)]
-  assert.equal(weightUnder('Weight (g)'), '50.24')
-  assert.equal(weightUnder('Making Value (₹)'), '₹1,004.77')
-  assert.equal(weightUnder('Taxable (ex GST) (₹)'), '₹7,284.60')
-  assert.equal(weightUnder('GST AMOUNT (₹)'), '₹218.54')
-  assert.equal(weightUnder('Total (incl GST) (₹)'), '₹7,503.14')
+  assert.equal(weightUnder('Net wt (g)'), '50.24')
+  assert.equal(weightUnder('Making'), '₹1,004.77')
+  assert.equal(weightUnder('Taxable value'), '₹7,284.60')
 
   // The reported SI202611268668 shape: a fixed piece-rate line with no weight
   // or rate snapshot must dash those cells while the money still reconciles.
@@ -523,15 +497,13 @@ test('weight-based and piece-rate lines reconcile taxable, GST and gross money',
   const pieceHeaders = headerOf(pieceHtml)
   const pieceCells = colTexts(itemRow(pieceHtml, 'Fixed Price Pendant'), 'td')
   const pieceUnder = (label: string) => pieceCells[pieceHeaders.indexOf(label)]
-  assert.equal(pieceUnder('Weight (g)'), '—')
-  assert.equal(pieceUnder('Rate (₹/g)'), '—')
-  assert.equal(pieceUnder('Making Value (₹)'), '—')
-  assert.equal(pieceUnder('Taxable (ex GST) (₹)'), '₹194.17')
-  assert.equal(pieceUnder('GST AMOUNT (₹)'), '₹5.83')
-  assert.equal(pieceUnder('Total (incl GST) (₹)'), '₹200.00')
+  assert.equal(pieceUnder('Net wt (g)'), '—')
+  assert.equal(pieceUnder('Rate/g'), '—')
+  assert.equal(pieceUnder('Making'), '—')
+  assert.equal(pieceUnder('Taxable value'), '₹194.17')
   assert.equal(rupees(rowValue(pieceHtml, 'Taxable Value')), pieceRate.subtotal)
   assert.equal(rupees(rowValue(pieceHtml, 'Total GST')), pieceRate.gstAmount)
-  assert.equal(rupees(rowValue(pieceHtml, 'GRAND TOTAL')), pieceRate.grandTotal)
+  assert.equal(rupees(rowValue(pieceHtml, 'Total')), pieceRate.grandTotal)
 })
 
 // ── Hand-off to the browser ───────────────────────────────────────────────────

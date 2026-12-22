@@ -377,6 +377,28 @@ export function sampleDocument(docType: PrintDocType): Record<string, unknown> {
       })),
     }
   }
+  if (docType === 'invoice') {
+    // Designer preview only. Making is stored per gram on real invoices, so
+    // these sample charges are chosen to print the same line making amounts
+    // the tax-invoice preview is meant to show.
+    return {
+      ...base,
+      businessGstin: '27AAACO1234F1Z5',
+      businessAddress: '2nd Floor, 18 Opera House, Mumbai',
+      businessPhone: '+91 22 4000 1234',
+      businessEmail: 'hello@opalline.example',
+      purity: 92.5,
+      // Line amounts, GST and grand total reconcile: 16,503.80 + 495.11 − 500.
+      subtotal: 16503.8,
+      gstAmount: 495.11,
+      grandTotal: 16498.91,
+      items: [
+        { product: 'Rajwadi Necklace Set', sku: 'OL-RN-001', hsn: '7113', qty: 1, weight: 42.5, silverRate: 92, makingCharge: 4500 / 42.5, tax: 3, amount: 8410, huid: 'AB12C3' },
+        { product: 'Temple Jhumka Earrings', sku: 'OL-TE-014', hsn: '7113', qty: 2, weight: 18.75, silverRate: 92, makingCharge: 2200 / 18.75, tax: 3, amount: 3865, huid: 'EF34GH' },
+        { product: 'Oxidised Anklet Pair', sku: 'OA-AK-022', hsn: '7113', qty: 1, weight: 26.4, silverRate: 92, makingCharge: 1800 / 26.4, tax: 3, amount: 4228.8, huid: 'IJ56KL' },
+      ],
+    }
+  }
   if (docType === 'quotation') {
     return { ...base, number: 'QT-2026-00045', validUntil: new Date(Date.now() + 15 * 86400000).toISOString(), status: 'sent', notes: 'Prices valid for 15 days. Silver rate as on date.' }
   }

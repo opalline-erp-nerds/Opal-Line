@@ -403,6 +403,7 @@ export default function InvoiceDetailPage() {
         businessAddress: settings?.address || invoice.businessAddress || null,
         businessPhone: settings?.phone || invoice.businessPhone || null,
         businessEmail: settings?.email || invoice.businessEmail || null,
+        purity: settings?.defaultPurity ?? null,
       },
     })
     // An explicit config comes from the saved-template picker; otherwise the

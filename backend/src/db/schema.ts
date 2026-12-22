@@ -434,8 +434,16 @@ export const salesInvoices = pgTable('sales_invoices', {
   date: ts('date'),
   dueDate: ts('due_date'),
   currency: text('currency').default('INR'),
+  /** Random token for the public invoice link. NULL on invoices raised before shop sales. */
+  publicToken: text('public_token'),
+  salesperson: text('salesperson'),
+  /** `tax` or `estimate`. NULL means the historical tax invoice. */
+  billType: text('bill_type'),
+  oldSilverValue: numericNumber('old_silver_value'),
+  paidAmount: numericNumber('paid_amount'),
 }, (table) => ({
   numberIdx: uniqueIndex('sales_invoices_number_idx').on(table.number),
+  publicTokenIdx: uniqueIndex('sales_invoices_public_token_idx').on(table.publicToken).where(sql`${table.publicToken} is not null`),
   shopifyOrderIdx: index('sales_invoices_shopify_order_idx').on(table.shopifyOrder),
   customerIdx: index('sales_invoices_customer_idx').on(table.customer),
   dateIdx: index('sales_invoices_date_idx').on(table.date),
