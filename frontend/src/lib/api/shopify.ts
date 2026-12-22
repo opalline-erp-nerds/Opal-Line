@@ -19,6 +19,7 @@ interface OrderItemPayload {
   title: string
   sku?: string
   productSku?: string
+  productId?: string
   quantity: number
   /** Per-unit, GST-inclusive. */
   price: number
@@ -29,6 +30,7 @@ interface OrderItemPayload {
   weight?: number
   /** Making charge per gram. */
   makingCharge?: number
+  huid?: string
 }
 
 export const shopifyApi = {
@@ -78,10 +80,20 @@ export const shopifyApi = {
       country?: string
     }
     syncToShopify?: boolean
+    locationId?: string
+    shopSale?: boolean
+    discount?: number
+    oldSilverValue?: number
+    paidAmount?: number
+    paymentMethod?: string
+    billType?: 'tax' | 'estimate'
+    salesperson?: string
   }) =>
     request<{
       order: SalesOrder
       shopifySync: { ok: boolean; draftId?: string; name?: string; completed?: boolean; errors: string[]; message?: string } | null
+      autoInvoice?: string | null
+      autoInvoiceError?: string | null
     }>('/shopify/orders/create', { method: 'POST', body: JSON.stringify(body) }),
   updateOrder: (id: string, body: {
     customer: string

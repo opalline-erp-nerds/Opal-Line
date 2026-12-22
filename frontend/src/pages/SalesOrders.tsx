@@ -48,6 +48,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { dbApi, shopifyApi, printTemplatesApi, formatApiError } from '@/lib/api'
+import { ShopSaleDialog } from '@/components/shop-sale-dialog'
 import { computeLineStockErrors, stockErrorsFromApiError } from '@/lib/orderStock'
 import { useOrderAutoRefresh } from '@/hooks/use-order-auto-refresh'
 import { newOrdersMessage } from '@/lib/orderAutoRefresh'
@@ -276,6 +277,7 @@ export default function SalesOrdersPage() {
   }
 
   const [dialogOpen, setDialogOpen] = useState(false)
+  const [shopSaleOpen, setShopSaleOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   const [formError, setFormError] = useState('')
   const [created, setCreated] = useState<CreateResult | null>(null)
@@ -1018,39 +1020,6 @@ export default function SalesOrdersPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dialogOpen])
 
-  const openDialog = () => {
-    setEditing(null)
-    setFormError('')
-    setServerStockErrors({})
-    setCreated(null)
-    setCustomerSel('')
-    setCustomerName('')
-    setCustomerEmail('')
-    setCustomerPhone('')
-    setBillingAddr(emptyAddress())
-    setShippingAddr(emptyAddress())
-    setSameAsBilling(true)
-    setOrderDate(todayIST())
-    setPayment('paid')
-    setFulfillment('unfulfilled')
-    setOrderStatus('confirmed')
-    setNote('')
-    setSyncToShopify(true)
-    setLineItems([emptyLine()])
-    setSilverRate(null)
-    setDialogOpen(true)
-    // Fetch the current applied silver rate from Silver Rate Management
-    setSilverRateLoading(true)
-    dbApi.getSilverRate()
-      .then((rate) => {
-        setSilverRate(rate.rate)
-        setSilverRateLoading(false)
-      })
-      .catch(() => {
-        setSilverRateLoading(false)
-      })
-  }
-
   const totalValue = useMemo(() => orderLinesTotal(lineItems), [lineItems])
 
   // Weight & Pricing summary: every line's total weight (g), summed.
@@ -1546,7 +1515,7 @@ export default function SalesOrdersPage() {
             <Button variant="outline" size="sm" onClick={repairPii} disabled={syncingOrders}>
               <UserRoundCheck className="h-3.5 w-3.5" /> Repair customer info
             </Button>
-            <Button size="sm" className="gap-1.5" onClick={openDialog}>
+            <Button size="sm" className="gap-1.5" onClick={() => setShopSaleOpen(true)}>
               <Plus className="h-4 w-4" /> Manual Order
             </Button>
           </>
@@ -1662,6 +1631,18 @@ export default function SalesOrdersPage() {
           />
         </CardContent>
       </Card>
+
+      <ShopSaleDialog
+        open={shopSaleOpen}
+        onOpenChange={setShopSaleOpen}
+        customers={customers}
+        products={products}
+        onSaved={reload}
+        onEdit={(order) => {
+          setShopSaleOpen(false)
+          startEdit(order)
+        }}
+      />
 
       <AppDialog
         open={dialogOpen}
