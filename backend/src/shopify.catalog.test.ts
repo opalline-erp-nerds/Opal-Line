@@ -255,6 +255,51 @@ describe('normalizeProduct (Shopify-style options & variants)', () => {
     assert.equal(p.variants?.length, 1)
     assert.equal(p.inventoryQuantity, 4)
   })
+
+  // [P1-9] The pull sliced to 200 variants with no trace: a listing past the
+  // cap lost variants silently and the ERP then believed it held the full set.
+  test('reaching the variant slice limit warns with the product id and title', async () => {
+    const { logger } = await import('./logger')
+    const warns: unknown[][] = []
+    const original = logger.warn
+    const target = logger as unknown as { warn: unknown }
+    const descriptor = Object.getOwnPropertyDescriptor(target, 'warn')
+    Object.defineProperty(target, 'warn', {
+      ...descriptor,
+      value: (...args: unknown[]) => {
+        warns.push(args)
+      },
+      writable: true,
+      configurable: true,
+    })
+    try {
+      const overCap = Array.from({ length: 201 }, (_, i) => ({
+        id: i + 1,
+        sku: `V${i}`,
+        price: '100',
+        inventory_quantity: 1,
+      }))
+      const p = shopify.normalizeProduct({ id: 4242, title: 'Century Ring', variants: overCap })
+      assert.equal(p.variants?.length, shopify.SHOPIFY_VARIANT_SLICE_LIMIT, 'the cap is applied')
+      assert.equal(warns.length, 1, 'the truncation is logged, never silent')
+      const [payload, message] = warns[0] as [Record<string, unknown>, string]
+      assert.equal(payload.productId, 4242, 'the product id is named')
+      assert.equal(payload.title, 'Century Ring', 'the product title is named')
+      assert.equal(payload.variants, 201)
+      assert.equal(payload.kept, 200)
+      assert.match(String(message), /variant slice limit/i)
+
+      const underCap = shopify.normalizeProduct({ id: 7, title: 'Small', variants: overCap.slice(0, 199) })
+      assert.equal(underCap.variants?.length, 199, 'a product under the cap is untouched')
+      assert.equal(warns.length, 1, 'nothing to warn about below the limit')
+    } finally {
+      if (descriptor) {
+        Object.defineProperty(target, 'warn', { ...descriptor, value: original, writable: true, configurable: true })
+      } else {
+        delete (target as { warn?: unknown }).warn
+      }
+    }
+  })
 })
 
 describe('applyLiveCatalog (variant sync)', () => {

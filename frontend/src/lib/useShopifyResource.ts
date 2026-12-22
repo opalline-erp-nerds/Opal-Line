@@ -15,7 +15,7 @@ export interface SyncResourceResult<T> {
 
 export function useShopifyResource<T>(
   resource: SyncResource,
-  loader: () => Promise<{ syncedAt: string | null; data: T[] }>,
+  loader: () => Promise<{ syncedAt: string | null; data: T[]; configured?: boolean }>,
 ): SyncResourceResult<T> {
   const [data, setData] = useState<T[]>([])
   const [syncedAt, setSyncedAt] = useState<string | null>(null)
@@ -32,7 +32,7 @@ export function useShopifyResource<T>(
         const result = await loader()
         setData(result.data)
         setSyncedAt(result.syncedAt)
-        setConfigured(true)
+        setConfigured(result.configured ?? true)
       } catch (err) {
         if (err instanceof ApiError && err.status === 503) setConfigured(false)
         else setError(err instanceof Error ? err.message : 'Could not reach the backend server')

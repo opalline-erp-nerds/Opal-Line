@@ -577,7 +577,8 @@ export async function findRedactedCustomerForOrder(orderNumber: string): Promise
  *   2. an existing customer matching by email or phone,
  *   3. create a new customer row.
  */
-async function ensureCustomerFromEmail(d: OrderEmailData): Promise<void> {
+/** Exported for tests: mailbox PII must match case-insensitively (no duplicates). */
+export async function ensureCustomerFromEmail(d: OrderEmailData): Promise<void> {
   if (!db) return
   const email = d.email || null
   const phone = d.phone || null
@@ -604,25 +605,44 @@ async function ensureCustomerFromEmail(d: OrderEmailData): Promise<void> {
   }
 
   // 2. Identity match by email or phone.
+  //    Mailbox PII arrives with whatever casing/format the email used
+  //    ("Asha@Example.COM" vs "asha@example.com", "+91 98…" vs "98…"), so both
+  //    sides are normalised here — an exact comparison created a DUPLICATE row
+  //    for a customer the ERP already had.
   const identityConditions = []
-  if (email) identityConditions.push(eq(schema.customers.email, email))
-  if (phone) identityConditions.push(eq(schema.customers.phone, phone))
-  const [existing] = await db.select().from(schema.customers).where(or(...identityConditions)).limit(1)
-  if (existing) {
-    await db
-      .update(schema.customers)
-      .set({
-        // Same rule as the API sync: a real name replaces a placeholder
-        // ("Shopify Customer #<id>") / Guest / blank, but never a real name
-        // — an email-parsed pseudo-name must not clobber it.
-        name: realName ? upgradeName(existing.name, realName) : undefined,
-        ...(email ? { email } : {}),
-        ...(phone ? { phone } : {}),
-        ...(city ? { city } : {}),
-        ...(province ? { province } : {}),
-      })
-      .where(eq(schema.customers.id, existing.id))
-    return
+  const emailKey = String(email ?? '').trim().toLowerCase()
+  if (emailKey) {
+    identityConditions.push(sql`lower(trim(coalesce(${schema.customers.email}, ''))) = ${emailKey}`)
+  }
+  const phoneKey = String(phone ?? '').replace(/\D/g, '')
+  if (phoneKey) {
+    // Digit-normalised on BOTH sides, plus a country-code-tolerant suffix
+    // match (`+91 98765 43210` vs `9876543210`): a strict equality missed the
+    // national number and created a duplicate. The length guards keep a blank
+    // stored phone (or a short tail) from matching anything.
+    const digits = sql`regexp_replace(coalesce(${schema.customers.phone}, ''), '[^0-9]', '', 'g')`
+    identityConditions.push(
+      sql`(${digits} = ${phoneKey} OR (length(${digits}) >= 10 AND length(${phoneKey}) >= 10 AND (${digits} LIKE '%' || ${phoneKey} OR ${phoneKey} LIKE '%' || ${digits})))`,
+    )
+  }
+  if (identityConditions.length > 0) {
+    const [existing] = await db.select().from(schema.customers).where(or(...identityConditions)).limit(1)
+    if (existing) {
+      await db
+        .update(schema.customers)
+        .set({
+          // Same rule as the API sync: a real name replaces a placeholder
+          // ("Shopify Customer #<id>") / Guest / blank, but never a real name
+          // — an email-parsed pseudo-name must not clobber it.
+          name: realName ? upgradeName(existing.name, realName) : undefined,
+          ...(email ? { email } : {}),
+          ...(phone ? { phone } : {}),
+          ...(city ? { city } : {}),
+          ...(province ? { province } : {}),
+        })
+        .where(eq(schema.customers.id, existing.id))
+      return
+    }
   }
   await db
     .insert(schema.customers)
@@ -709,8 +729,12 @@ export async function mergeOrderData(d: OrderEmailData): Promise<{ updated: bool
     return { updated: true, created: false }
   }
 
-  // Create the order if webhook missed it
-  await db
+  // Create the order if webhook missed it.
+  //
+  // `.returning()` decides `created`: `onConflictDoNothing()` silently drops a
+  // row that raced in (or a duplicate key) and returns NOTHING, so the old
+  // unconditional `created: true` reported a creation that never happened.
+  const inserted = await db
     .insert(schema.salesOrders)
     .values({
       id: `email-${d.orderNumber}-${Date.now()}`,
@@ -731,7 +755,8 @@ export async function mergeOrderData(d: OrderEmailData): Promise<{ updated: bool
       customerPhone: d.phone || undefined,
     })
     .onConflictDoNothing()
-  return { updated: false, created: true }
+    .returning({ id: schema.salesOrders.id })
+  return { updated: false, created: inserted.length > 0 }
 }
 
 // ─── Auto-invoice ───────────────────────────────────────────────

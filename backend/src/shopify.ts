@@ -16,13 +16,15 @@ import {
 } from './shopifyCustomerData'
 import type { SilverRateStepLog, SilverRateStepRecord } from './db/schema'
 import type { SyncCustomer, SyncLogEntry, SyncOrder, SyncPrice, SyncProduct, SyncResource, SyncStore } from './types'
-import { CONSTANTS } from './constants'
+import { CONSTANTS, shopifyMaxPages } from './constants'
 import { logger } from './logger'
-import { noteShopifyVersionDrift } from './shopifyApiVersion'
-import { FetchTimeoutError, fetchWithTimeout } from './lib/fetchTimeout'
+import { noteShopifyCallLimit } from './shopifyCallLimit'
+import { FetchTimeoutError } from './lib/fetchTimeout'
+import { shopifyHttpFetch } from './lib/shopifyHttp'
+import { logGraphQLErrors } from './lib/shopifyGraphql'
 import { recordAudit } from './activity'
 import { listLocationMappings, resolveErpLocationForShopify } from './shopifyLocations'
-import { importedErpStatus } from './shopifyOrderPipeline'
+import { importedErpStatus, paymentForGateways } from './shopifyOrderPipeline'
 import { applyStockMovement, resolveMovementLocation, setStockTotalTo } from './stock'
 import { SALES_GST_RATE } from './variantPricing'
 function escapeHtml(str: string): string {
@@ -164,23 +166,52 @@ class ShopifyError extends Error {
   }
 }
 
-const SHOPIFY_REQUEST_TIMEOUT_MS = 20_000
-
-/** Every Admin API call gets a deadline; a timeout becomes a clear 502-class error. */
+/**
+ * Every Admin API call gets a deadline; a timeout becomes a clear 502-class
+ * error. Single attempt — the callers that already retry (shopifyRequest,
+ * the GraphQL clients) keep owning their own loop so retries are never
+ * doubled. `shopifyMutationFetch` below is the retrying variant.
+ */
 async function shopifyFetch(input: Parameters<typeof fetch>[0], init?: RequestInit): Promise<Response> {
   try {
-    const res = await fetchWithTimeout(input, init, SHOPIFY_REQUEST_TIMEOUT_MS, 'Shopify')
-    // Shopify reports the version it actually served in this header; when it
-    // differs from the configured one the store silently fell forward (our
-    // version is retired) or the config is wrong. Log it (rate-limited) so the
-    // drift is visible long before a sunsetting date. Never let the header
-    // read break the call itself (test doubles ship no header map).
+    const res = await shopifyHttpFetch(input, init, { attempts: 1 })
+    // shopifyHttpFetch inspects this header too; the check is repeated here
+    // because every hand-rolled retry loop in this file goes through
+    // shopifyFetch rather than the shared helper. The warning is rate-limited
+    // per reading, so the duplicate inspection never doubles the log line.
     try {
-      noteShopifyVersionDrift(config.apiVersion, res.headers.get('x-shopify-api-version'))
+      noteShopifyCallLimit(res.headers?.get?.('x-shopify-shop-api-call-limit') ?? null)
     } catch {
-      /* a Response without a usable header map is not a transport failure */
+      /* a test double without a header map — nothing to inspect */
     }
     return res
+  } catch (err) {
+    if (err instanceof FetchTimeoutError) throw new ShopifyError(err.message, 504)
+    throw err
+  }
+}
+
+/**
+ * A Shopify mutation with bounded transient retries.
+ *
+ * 429 is always safe to replay (Shopify rejected the request before running
+ * it). 5xx and transport errors are replayed only when the caller marks the
+ * mutation safe: a full-document update (orderUpdate) is idempotent, while a
+ * create (draftOrderCreate / draftOrderComplete) must never be replayed after
+ * an ambiguous timeout or it would duplicate work.
+ */
+async function shopifyMutationFetch(
+  input: Parameters<typeof fetch>[0],
+  init?: RequestInit,
+  options: { retry5xx?: boolean; retryNetwork?: boolean; attempts?: number } = {},
+): Promise<Response> {
+  try {
+    return await shopifyHttpFetch(input, init, {
+      attempts: options.attempts ?? 3,
+      baseDelayMs: 500,
+      retry5xx: options.retry5xx ?? false,
+      retryNetwork: options.retryNetwork ?? false,
+    })
   } catch (err) {
     if (err instanceof FetchTimeoutError) throw new ShopifyError(err.message, 504)
     throw err
@@ -390,17 +421,101 @@ export async function testShopifyConnection(overrides?: {
   }
 }
 
-async function paginate<T>(resource: string, initialQuery = '', maxPages = CONSTANTS.SHOPIFY_MAX_PAGES): Promise<T[]> {
+/** One page of a Shopify cursor walk plus whether the walk was cut short. */
+export interface ShopifyPagination<T> {
+  items: T[]
+  /** true when the page cap stopped the walk while Shopify still had a next page. */
+  truncated: boolean
+  pages: number
+  maxPages: number
+}
+
+/**
+ * The most recent truncation, kept so tests (and any caller) can read the
+ * warning that was logged instead of guessing. Cleared by every walk that
+ * completes inside its cap.
+ */
+let lastTruncationRecord: {
+  resource: string
+  message: string
+  pages: number
+  maxPages: number
+  items: number
+  at: string
+} | null = null
+
+export function lastPaginationTruncation(): typeof lastTruncationRecord {
+  return lastTruncationRecord
+}
+
+/** `sync_logs.entity` for a Shopify resource name. */
+function paginationEntity(resource: string): string {
+  const known: Record<string, string> = {
+    products: 'Product',
+    orders: 'Order',
+    customers: 'Customer',
+    inventory_levels: 'Inventory',
+    collects: 'Collection',
+    custom_collections: 'Collection',
+    smart_collections: 'Collection',
+  }
+  return known[resource] ?? resource.charAt(0).toUpperCase() + resource.slice(1)
+}
+
+/**
+ * Walk a Shopify collection resource through its cursor pages.
+ *
+ * The old walk stopped at `SHOPIFY_MAX_PAGES` and returned whatever it had,
+ * so a catalogue larger than the cap lost its tail with no trace. The cap is
+ * now env-tunable (`SHOPIFY_MAX_PAGES`, default 100 pages = 25,000 records,
+ * hard-clamped) and hitting it records an explicit `truncated` result, a
+ * `logger.warn` and a `sync_logs` warning naming the resource and the cap.
+ */
+export async function paginateDetailed<T>(
+  resource: string,
+  initialQuery = '',
+  maxPages = shopifyMaxPages(),
+): Promise<ShopifyPagination<T>> {
+  const cap = Math.max(1, Math.floor(Number(maxPages) || 1))
   const out: T[] = []
   let query = initialQuery
-  for (let page = 0; page < maxPages; page++) {
+  let pages = 0
+  for (let page = 0; page < cap; page++) {
     const res = await shopifyRequest<Record<string, T[]>>(resource, query)
+    pages++
     out.push(...(res.json[resource] ?? []))
-    if (!res.nextPageToken) break
+    if (!res.nextPageToken) {
+      lastTruncationRecord = null
+      return { items: out, truncated: false, pages, maxPages: cap }
+    }
     query = `page_info=${encodeURIComponent(res.nextPageToken)}`
   }
-  return out
+  // Every page in the walk ended with a next cursor, so the cap — not the
+  // store — ended it: records past this point were NOT fetched.
+  const message = `Shopify ${resource} pull stopped at the ${cap}-page cap after ${out.length} records — the rest of the store was not fetched (raise SHOPIFY_MAX_PAGES to reach it)`
+  lastTruncationRecord = { resource, message, pages, maxPages: cap, items: out.length, at: new Date().toISOString() }
+  logger.warn({ resource, truncated: true, pages, maxPages: cap, items: out.length }, 'Shopify pagination cap hit — results truncated')
+  await persistLog({
+    entity: paginationEntity(resource),
+    direction: 'in',
+    action: 'Pull (truncated at page cap)',
+    status: 'skipped',
+    error: message,
+  })
+  return { items: out, truncated: true, pages, maxPages: cap }
 }
+
+async function paginate<T>(resource: string, initialQuery = '', maxPages = shopifyMaxPages()): Promise<T[]> {
+  const result = await paginateDetailed<T>(resource, initialQuery, maxPages)
+  return result.items
+}
+
+/**
+ * Shopify caps a product at 200 variants; the pull slices to the same number.
+ * Reaching it means variants past the cap were dropped — that must never be
+ * silent, so `normalizeProduct` warns with the product id and title.
+ */
+export const SHOPIFY_VARIANT_SLICE_LIMIT = 200
 
 export function normalizeProduct(raw: any): SyncProduct {
   const variant = raw.variants?.[0] ?? {}
@@ -417,8 +532,16 @@ export function normalizeProduct(raw: any): SyncProduct {
         }))
         .filter((o: { name: string; values: string[] }) => o.name !== '' && o.values.length > 0)
     : []
-  const variants: NonNullable<SyncProduct['variants']> = Array.isArray(raw.variants)
-    ? raw.variants.slice(0, 200).map((v: any) => ({
+  const allVariants = Array.isArray(raw.variants) ? raw.variants : []
+  if (allVariants.length >= SHOPIFY_VARIANT_SLICE_LIMIT) {
+    logger.warn(
+      { productId: raw.id, title: raw.title, variants: allVariants.length, kept: SHOPIFY_VARIANT_SLICE_LIMIT },
+      `Shopify product reached the ${SHOPIFY_VARIANT_SLICE_LIMIT}-variant slice limit — variants past the cap are NOT synced`,
+    )
+  }
+  const variants: NonNullable<SyncProduct['variants']> = allVariants
+    .slice(0, SHOPIFY_VARIANT_SLICE_LIMIT)
+    .map((v: any) => ({
         id: Number(v?.id ?? 0),
         title: String(v?.title ?? ''),
         option1: v?.option1 ?? null,
@@ -431,7 +554,6 @@ export function normalizeProduct(raw: any): SyncProduct {
         inventoryQuantity: Number(v?.inventory_quantity ?? 0),
         inventoryItemId: Number(v?.inventory_item_id ?? 0),
       }))
-    : []
   const rawTags = typeof raw.tags === 'string' ? raw.tags : Array.isArray(raw.tags) ? raw.tags.join(',') : ''
   const tagList = rawTags.split(',').map((t: string) => t.trim()).filter(Boolean)
   const collectionTag = tagList.find((t: string) => t.startsWith('opal-collection:'))
@@ -2518,6 +2640,125 @@ export async function buildShopifyImages(local: LocalProductForPush): Promise<Ar
   return images
 }
 
+/**
+ * Shopify rejects `taxable` on a gift-card variant with
+ * `422 {"errors":{"taxable":["cannot be applied to gift cards"]}}`.
+ *
+ * A gift card can be spotted before the push from the ERP row (category,
+ * product type, collection) or — for a product imported earlier whose ERP
+ * category was edited afterwards — from the listing we are about to update.
+ * Both are consulted so the common case never costs a failed round trip.
+ */
+const GIFT_CARD_PATTERN = /gift[\s-]*card/i
+
+export function isGiftCardProduct(
+  local: Pick<LocalProductForPush, 'category' | 'productType' | 'collection'>,
+  listing?: { gift_card?: unknown; product_type?: unknown } | null,
+): boolean {
+  for (const value of [local.category, local.productType, local.collection]) {
+    if (typeof value === 'string' && GIFT_CARD_PATTERN.test(value)) return true
+  }
+  if (!listing) return false
+  if (listing.gift_card === true) return true
+  return typeof listing.product_type === 'string' && GIFT_CARD_PATTERN.test(listing.product_type)
+}
+
+/**
+ * The exact answer Shopify gives for a gift-card variant carrying `taxable`.
+ *
+ * Both halves are required: a generic 422 (price cap, duplicate SKU, …) must
+ * keep its own status and body, because a blind resend would hide the real
+ * cause behind a second, equally failing call.
+ */
+export function isGiftCardTaxableRejection(status: number, body: string): boolean {
+  if (status !== 422) return false
+  const lower = body.toLowerCase()
+  return lower.includes('taxable') && lower.includes('gift card')
+}
+
+/**
+ * Drop `taxable` from every variant of a product create/update payload,
+ * leaving the rest of the body byte-identical.
+ */
+export function stripTaxableFromPayload(payload: Record<string, unknown>): Record<string, unknown> {
+  const product = payload.product
+  if (!product || typeof product !== 'object') return payload
+  const variants = (product as { variants?: unknown }).variants
+  if (!Array.isArray(variants)) return payload
+  return {
+    ...payload,
+    product: {
+      ...(product as Record<string, unknown>),
+      variants: variants.map((v) => {
+        if (!v || typeof v !== 'object') return v
+        const { taxable: _dropped, ...rest } = v as Record<string, unknown>
+        return rest
+      }),
+    },
+  }
+}
+
+/** True when any variant in a product payload still carries `taxable`. */
+function payloadCarriesTaxable(payload: Record<string, unknown>): boolean {
+  const product = payload.product
+  if (!product || typeof product !== 'object') return false
+  const variants = (product as { variants?: unknown }).variants
+  if (!Array.isArray(variants)) return false
+  return variants.some((v) => Boolean(v) && typeof v === 'object' && 'taxable' in (v as object))
+}
+
+export interface ProductPayloadResult {
+  ok: boolean
+  status: number
+  /**
+   * Response body, read only when the send failed so the caller can put it in
+   * the error message. `''` on success, where `response` still holds an unread
+   * body for the caller to parse.
+   */
+  text: string
+  /** The final response. Its body is unread exactly when `ok` is true. */
+  response: Response
+  /** True when a gift-card 422 was answered by one clean resend without `taxable`. */
+  retriedWithoutTaxable: boolean
+}
+
+/**
+ * Send a product create/update payload, carrying the resilient half of the
+ * gift-card fix: if Shopify answers `422` because `taxable` cannot apply to a
+ * gift card, strip it from the variants and send the payload exactly once
+ * more. Every other failure keeps its original status and body, and a payload
+ * that never carried `taxable` is never sent twice.
+ */
+export async function sendProductPayloadWithTaxableFallback(
+  send: (payload: Record<string, unknown>) => Promise<Response>,
+  payload: Record<string, unknown>,
+): Promise<ProductPayloadResult> {
+  const first = await send(payload)
+  if (first.status !== 422) {
+    return {
+      ok: first.ok,
+      status: first.status,
+      text: first.ok ? '' : await first.text().catch(() => ''),
+      response: first,
+      retriedWithoutTaxable: false,
+    }
+  }
+
+  const rejected = await first.text().catch(() => '')
+  if (!isGiftCardTaxableRejection(422, rejected) || !payloadCarriesTaxable(payload)) {
+    return { ok: false, status: 422, text: rejected, response: first, retriedWithoutTaxable: false }
+  }
+
+  const second = await send(stripTaxableFromPayload(payload))
+  return {
+    ok: second.ok,
+    status: second.status,
+    text: second.ok ? '' : await second.text().catch(() => ''),
+    response: second,
+    retriedWithoutTaxable: true,
+  }
+}
+
 async function createShopifyProduct(local: LocalProductForPush): Promise<{
   productId: number
   variantId: number
@@ -2532,13 +2773,15 @@ async function createShopifyProduct(local: LocalProductForPush): Promise<{
   const price = Number(local.sellingPrice)
   const trackInventory = local.trackInventory !== false
   const chargeOnTax = local.chargeOnTax !== false
+  // Proactive half: a gift card never gets `taxable` in the payload at all.
+  const giftCard = isGiftCardProduct(local)
   const variant: Record<string, string | number | boolean> = {}
   if (price > 0) variant.price = price.toFixed(2)
   if (Number(local.compareAtPrice) > 0) variant.compare_at_price = Number(local.compareAtPrice).toFixed(2)
   if (local.sku) variant.sku = local.sku
   if (local.barcode) variant.barcode = local.barcode
   if (trackInventory) variant.inventory_management = 'shopify'
-  variant.taxable = chargeOnTax
+  if (!giftCard) variant.taxable = chargeOnTax
 
   const tags = buildShopifyTags(local)
 
@@ -2556,7 +2799,7 @@ async function createShopifyProduct(local: LocalProductForPush): Promise<{
         if (v.sku) entry.sku = v.sku
         if (v.barcode) entry.barcode = v.barcode
         if (trackInventory) entry.inventory_management = 'shopify'
-        entry.taxable = chargeOnTax
+        if (!giftCard) entry.taxable = chargeOnTax
         entry.option1 = String(v.optionValues[0] ?? '')
         entry.option2 = String(v.optionValues[1] ?? '')
         entry.option3 = String(v.optionValues[2] ?? '')
@@ -2586,21 +2829,24 @@ async function createShopifyProduct(local: LocalProductForPush): Promise<{
     body.product = { ...(body.product as object), images }
   }
 
-  const res = await shopifyFetch(url, {
-    method: 'POST',
-    headers: {
-      'X-Shopify-Access-Token': config.accessToken,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify(body),
-  })
+  const outcome = await sendProductPayloadWithTaxableFallback(
+    (payload) =>
+      shopifyFetch(url, {
+        method: 'POST',
+        headers: {
+          'X-Shopify-Access-Token': config.accessToken,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(payload),
+      }),
+    body,
+  )
 
-  if (!res.ok) {
-    const text = await res.text().catch(() => '')
-    throw new ShopifyError(`Shopify API error ${res.status}: ${text.slice(0, 200)}`, res.status)
+  if (!outcome.ok) {
+    throw new ShopifyError(`Shopify API error ${outcome.status}: ${outcome.text.slice(0, 200)}`, outcome.status)
   }
-  const json = (await res.json()) as { product?: { id?: number; variants?: Array<{ id?: number; sku?: string | null; inventory_item_id?: number }> } }
+  const json = (await outcome.response.json()) as { product?: { id?: number; variants?: Array<{ id?: number; sku?: string | null; inventory_item_id?: number }> } }
   const productId = Number(json.product?.id ?? 0)
   // The listing exists now — make storefront collection membership match the
   // local collection. Best-effort; never fails the product create.
@@ -2646,14 +2892,24 @@ async function updateShopifyProductContent(local: LocalProductForPush): Promise<
   let listingBefore: Array<{ id?: number; alt?: string | null; src?: string }> = []
   let previousCollection: string | null = null
   let listingVariants: Array<{ id?: number; sku?: string | null }> = []
+  /** Gift-card signals from the listing, for an ERP row that no longer says so. */
+  let listingGiftCard: { gift_card?: boolean; product_type?: string | null } | null = null
   try {
     const get = await shopifyFetch(url, {
       headers: { 'X-Shopify-Access-Token': config.accessToken, Accept: 'application/json' },
     })
     if (get.ok) {
-      const json = (await get.json()) as { product?: { images?: Array<{ id?: number; alt?: string | null; src?: string }>; variants?: Array<{ id?: number; sku?: string | null }> } }
+      const json = (await get.json()) as {
+        product?: {
+          images?: Array<{ id?: number; alt?: string | null; src?: string }>
+          variants?: Array<{ id?: number; sku?: string | null }>
+          gift_card?: boolean
+          product_type?: string | null
+        }
+      }
       listingBefore = json.product?.images ?? []
       listingVariants = json.product?.variants ?? []
+      listingGiftCard = json.product ?? null
       // Remember the collection the app pushed last time so a collection
       // change can drop exactly the membership it created earlier.
       previousCollection = collectionFromTags((json as { product?: { tags?: unknown } }).product?.tags)
@@ -2707,6 +2963,10 @@ async function updateShopifyProductContent(local: LocalProductForPush): Promise<
   // update in place, new combinations are created, and listing variants no
   // longer present locally are deleted afterwards.
   const localVariants = local.variants ?? []
+  // Proactive half: the ERP row OR the live listing can identify a gift card
+  // (an imported gift card whose ERP category was edited away still reports
+  // `gift_card: true` here), in which case `taxable` never leaves the ERP.
+  const giftCard = isGiftCardProduct(local, listingGiftCard)
   if ((local.options?.length ?? 0) > 0 && localVariants.length > 0) {
     const shopifyBySku = new Map<string, number>()
     for (const v of listingVariants) {
@@ -2720,8 +2980,8 @@ async function updateShopifyProductContent(local: LocalProductForPush): Promise<
         option2: String(v.optionValues[1] ?? ''),
         option3: String(v.optionValues[2] ?? ''),
         sku: v.sku,
-        taxable: local.chargeOnTax !== false,
       }
+      if (!giftCard) entry.taxable = local.chargeOnTax !== false
       // Base + add-on for a real option row; the Default-Title mirror prices
       // from the base alone — same rule as the create path.
       const final = variantPushPrice(local.sellingPrice, v)
@@ -2736,24 +2996,33 @@ async function updateShopifyProductContent(local: LocalProductForPush): Promise<
       }
       return entry
     })
-    const variantRes = await shopifyFetch(url, {
-      method: 'PUT',
-      headers: {
-        'X-Shopify-Access-Token': config.accessToken,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify({
+    const variantOutcome = await sendProductPayloadWithTaxableFallback(
+      (payload) =>
+        shopifyFetch(url, {
+          method: 'PUT',
+          headers: {
+            'X-Shopify-Access-Token': config.accessToken,
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(payload),
+        }),
+      {
         product: {
           id,
           options: (local.options ?? []).map((o) => ({ name: o.name, values: o.values })),
           variants: variantPayloads,
         },
-      }),
-    })
-    if (!variantRes.ok) {
-      const text = await variantRes.text().catch(() => '')
-      throw new ShopifyError(`Shopify API error ${variantRes.status} while syncing variants: ${text.slice(0, 200)}`, variantRes.status)
+      },
+    )
+    if (!variantOutcome.ok) {
+      throw new ShopifyError(
+        `Shopify API error ${variantOutcome.status} while syncing variants: ${variantOutcome.text.slice(0, 200)}`,
+        variantOutcome.status,
+      )
+    }
+    if (variantOutcome.retriedWithoutTaxable) {
+      logger.warn({ productId: id }, 'Shopify: dropped `taxable` from a gift-card variant after a 422')
     }
     // Delete listing variants that no longer exist locally (best-effort;
     // Shopify requires at least one variant, which the PUT above guarantees).
@@ -2994,7 +3263,7 @@ export async function purgeProducts(): Promise<ShopifyPurgeResult> {
 
   let all: any[] = []
   try {
-    all = await paginate<any>('products', '', CONSTANTS.SHOPIFY_MAX_PAGES * 4)
+    all = await paginate<any>('products', '', shopifyMaxPages() * 4)
   } catch (err) {
     errors.push(err instanceof Error ? err.message : 'Failed to list Shopify products')
   }
@@ -4213,9 +4482,46 @@ interface ResolveCustomerInput {
   billingAddress?: Record<string, unknown>
 }
 
-async function findShopifyCustomerId(query: string): Promise<string | undefined> {
+/**
+ * Phone equality after normalisation: exact digits, or one number carrying the
+ * other's country-code prefix (`919876543210` vs `9876543210`). The shorter
+ * side must be a real national number (≥10 digits) so a short tail can never
+ * "match" by suffix.
+ */
+export function shopifyPhoneDigitsMatch(a: string | null, b: string | null): boolean {
+  if (!a || !b) return false
+  if (a === b) return true
+  const [short, long] = a.length <= b.length ? [a, b] : [b, a]
+  return short.length >= 10 && long.endsWith(short)
+}
+
+/**
+ * True when a `customers/search.json` candidate actually IS the person we
+ * searched for. Search is fuzzy (prefix/phonetic), so `customers[0]` can be a
+ * partial match — adopting it would attach this order's data to a stranger.
+ */
+export function customerSearchCandidateMatches(
+  candidate: { email?: unknown; phone?: unknown },
+  expect: { email?: string | null; phone?: string | null },
+): boolean {
+  const email = normalizeEmail(expect.email)
+  const phone = normalizePhone(expect.phone)
+  // Every identity WE hold must agree with the candidate's: if we searched by
+  // email, the candidate must carry that email (a candidate without one is not
+  // proof of anything); the phone is checked when that is all we have.
+  if (email) return normalizeEmail(candidate.email) === email
+  if (phone) return shopifyPhoneDigitsMatch(normalizePhone(candidate.phone), phone)
+  return false
+}
+
+async function findShopifyCustomerId(
+  query: string,
+  expect?: { email?: string | null; phone?: string | null },
+): Promise<string | undefined> {
   try {
-    const url = `https://${config.shop}.myshopify.com/admin/api/${config.apiVersion}/customers/search.json?limit=5&query=${encodeURIComponent(query)}`
+    // `fields` keeps the response small and carries exactly what is verified
+    // below — an unverified first hit must never be adopted.
+    const url = `https://${config.shop}.myshopify.com/admin/api/${config.apiVersion}/customers/search.json?limit=5&fields=id,email,phone&query=${encodeURIComponent(query)}`
     const res = await shopifyFetch(url, {
       headers: {
         'X-Shopify-Access-Token': config.accessToken,
@@ -4224,9 +4530,14 @@ async function findShopifyCustomerId(query: string): Promise<string | undefined>
       },
     })
     if (!res.ok) return undefined
-    const json = (await res.json().catch(() => null)) as { customers?: Array<{ id?: number | string }> } | null
-    const id = json?.customers?.[0]?.id
-    return id != null ? String(id) : undefined
+    const json = (await res.json().catch(() => null)) as
+      | { customers?: Array<{ id?: number | string; email?: string | null; phone?: string | null }> }
+      | null
+    for (const candidate of json?.customers ?? []) {
+      if (candidate.id == null) continue
+      if (!expect || customerSearchCandidateMatches(candidate, expect)) return String(candidate.id)
+    }
+    return undefined
   } catch {
     return undefined
   }
@@ -4277,7 +4588,8 @@ async function createShopifyCustomer(input: ResolveCustomerInput): Promise<strin
   }
 }
 
-async function resolveShopifyCustomerId(input: ResolveCustomerInput): Promise<string | undefined> {
+/** Exported for tests: the search must never adopt an unverified candidate. */
+export async function resolveShopifyCustomerId(input: ResolveCustomerInput): Promise<string | undefined> {
   const queries: string[] = []
   if (input.email) queries.push(`email:${input.email}`)
   if (input.phone) queries.push(`phone:${input.phone}`)
@@ -4285,7 +4597,9 @@ async function resolveShopifyCustomerId(input: ResolveCustomerInput): Promise<st
   // GraphQL API requires it. Persisting the gid form ("gid://shopify/Customer/…")
   // into customers.shopify_id broke every bare-id match and created duplicates.
   for (const q of queries) {
-    const found = await findShopifyCustomerId(q)
+    // Every candidate is verified against the identity we searched with: a
+    // fuzzy/partial search hit must never be adopted blindly.
+    const found = await findShopifyCustomerId(q, { email: input.email, phone: input.phone })
     if (found) return found
   }
   if (input.email || input.phone || input.name) {
@@ -4375,7 +4689,8 @@ export async function createShopifyDraftOrder(payload: DraftOrderPayload): Promi
   }`
 
   try {
-    const res = await shopifyFetch(url, {
+    // 429-only replay: a create must never be duplicated by a late retry.
+    const res = await shopifyMutationFetch(url, {
       method: 'POST',
       headers: {
         'X-Shopify-Access-Token': config.accessToken,
@@ -4407,6 +4722,11 @@ export async function createShopifyDraftOrder(payload: DraftOrderPayload): Promi
       return { ok: false, errors: [text], message: withScopeFixHint(text) }
     }
 
+    // 200 + errors[] (a deprecated/unknown DraftOrderInput field, for one)
+    // is logged with the operation name; the userErrors below already reach
+    // sync_logs, this puts it in the server log too.
+    logGraphQLErrors('draftOrderCreate', json?.errors ?? [])
+
     const result = json?.data?.draftOrderCreate
     if (!result?.draftOrder?.id) {
       const msg =
@@ -4425,7 +4745,8 @@ export async function createShopifyDraftOrder(payload: DraftOrderPayload): Promi
     let completionError: string | null = null
 
     try {
-      const completeRes = await shopifyFetch(url, {
+      // Completing is a create too: replay only a rejected (429) request.
+      const completeRes = await shopifyMutationFetch(url, {
         method: 'POST',
         headers: {
           'X-Shopify-Access-Token': config.accessToken,
@@ -4453,6 +4774,7 @@ export async function createShopifyDraftOrder(payload: DraftOrderPayload): Promi
             errors?: Array<{ message?: string }>
           }
         | null
+      logGraphQLErrors('draftOrderComplete', completeJson?.errors ?? [])
       const completeResult = completeJson?.data?.draftOrderComplete
       const completedOrder = completeResult?.draftOrder?.order
       if (completedOrder?.id || completedOrder?.name) {
@@ -4546,7 +4868,12 @@ async function findShopifyOrderIdByName(name: string): Promise<string | undefine
       if (res.ok) {
         const json = (await res.json().catch(() => null)) as {
           data?: { orders?: { edges?: Array<{ node?: { id?: string } }> } }
+          errors?: Array<{ message?: string; path?: Array<string | number> }>
         } | null
+        // A 200 carrying errors[] (deprecated selection, bad search term, …)
+        // used to be dropped on the floor here: the caller then reported
+        // "order not found" with nothing in the log to explain why.
+        logGraphQLErrors('findShopifyOrderIdByName', json?.errors ?? [], { orderName: name })
         const gid = json?.data?.orders?.edges?.[0]?.node?.id
         if (gid) return gid
       }
@@ -4581,23 +4908,29 @@ export async function updateShopifyOrder(payload: ShopifyOrderUpdateInput): Prom
     if (Object.keys(input).length <= 1) return { ok: true, errors: [] }
 
     const url = `https://${config.shop}.myshopify.com/admin/api/${config.apiVersion}/graphql.json`
-    const res = await shopifyFetch(url, {
-      method: 'POST',
-      headers: {
-        'X-Shopify-Access-Token': config.accessToken,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
+    // orderUpdate writes the same document every time — idempotent, so a 5xx
+    // or a dropped connection may be retried safely (unlike the creates).
+    const res = await shopifyMutationFetch(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'X-Shopify-Access-Token': config.accessToken,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          query: `mutation orderUpdate($input: OrderInput!) {
+            orderUpdate(input: $input) {
+              order { id }
+              userErrors { field message }
+            }
+          }`,
+          variables: { input },
+        }),
       },
-      body: JSON.stringify({
-        query: `mutation orderUpdate($input: OrderInput!) {
-          orderUpdate(input: $input) {
-            order { id }
-            userErrors { field message }
-          }
-        }`,
-        variables: { input },
-      }),
-    })
+      { retry5xx: true, retryNetwork: true },
+    )
     const json = (await res.json().catch(() => null)) as
       | {
           data?: { orderUpdate?: { userErrors?: Array<{ field?: string[]; message?: string }> } }
@@ -4608,6 +4941,7 @@ export async function updateShopifyOrder(payload: ShopifyOrderUpdateInput): Prom
       json?.data?.orderUpdate?.userErrors
         ?.map((u) => (u.field ? `${u.field.join('.')}: ${u.message}` : u.message))
         .filter((m): m is string => Boolean(m)) ?? []
+    logGraphQLErrors('orderUpdate', json?.errors ?? [], { orderName })
     const gqlErrors = json?.errors?.map((e) => e.message).filter((m): m is string => Boolean(m)) ?? []
     const all = [...errors, ...gqlErrors]
     const ok = res.ok && all.length === 0
@@ -4678,6 +5012,13 @@ function mapImportedFulfillment(status: string | null | undefined): string {
     case 'partial':
     case 'partially_fulfilled':
       return 'partial'
+    // API 2026-10: an order with nothing to ship (services / digital lines)
+    // reports FULFILLMENT_NOT_REQUIRED. It is not "unfulfilled" — landing in
+    // the default left a permanent pending shipment on the Order board for
+    // goods that will never be dispatched.
+    case 'not_required':
+    case 'fulfillment_not_required':
+      return 'fulfilled'
     default:
       return 'unfulfilled'
   }
@@ -4836,7 +5177,8 @@ async function importShopifyOrdersUncoalesced(options?: { updatedAtMin?: string 
     const orderQuery = since
       ? `status=any&updated_at_min=${encodeURIComponent(since)}`
       : 'status=any&fulfillment_status=any'
-    const raw = await paginate<any>('orders', orderQuery)
+    const orderPages = await paginateDetailed<any>('orders', orderQuery)
+    const raw = orderPages.items
     const existing = await db
       .select({
         id: schema.salesOrders.id,
@@ -4901,7 +5243,9 @@ async function importShopifyOrdersUncoalesced(options?: { updatedAtMin?: string 
       const value = Math.round(Number(o.total_price ?? 0) * 100) / 100
       const items = o.line_items?.reduce((sum: number, li: any) => sum + Number(li.quantity ?? 0), 0) ?? 0
       const date = new Date(o.created_at ?? Date.now()).toISOString()
-      const payment = mapImportedPayment(o.financial_status)
+      // COD comes from the gateway list, not the financial status: a
+      // pay-on-delivery order sits at `pending` until the goods are collected.
+      const payment = paymentForGateways(mapImportedPayment(o.financial_status), o.payment_gateway_names)
       const fulfillment = mapImportedFulfillment(o.fulfillment_status)
       const rawLineItems =
         o.line_items
@@ -5382,9 +5726,9 @@ async function importShopifyOrdersUncoalesced(options?: { updatedAtMin?: string 
     // Orders the connected shop no longer returns were left behind by an
     // earlier Shopify connection (or deleted in Shopify). Nothing is deleted:
     // tag them so dashboards stop counting them as the connected shop's sales.
-    // Skip the tag when the fetch may have been truncated at the page cap — an
+    // Skip the tag when the fetch was truncated at the page cap - an
     // order beyond the cap is not evidence of a different shop.
-    const fetchComplete = raw.length < CONSTANTS.SHOPIFY_MAX_PAGES * CONSTANTS.SHOPIFY_API_LIMIT
+    const fetchComplete = !orderPages.truncated
     if (fetchComplete && seenInBatch.size > 0) {
       try {
         await db
@@ -5648,7 +5992,7 @@ export async function refreshShopifyOrder(localOrderId: string): Promise<{ ok: b
   const customerName = `${custFirstName} ${custLastName}`.trim() || (safeStr(o.customer?.email) || safeStr(o.billing_address?.email) || 'Guest')
   const value = Math.round(Number(o.total_price ?? 0) * 100) / 100
   const items = o.line_items?.reduce((sum: number, li: any) => sum + Number(li.quantity ?? 0), 0) ?? 0
-  const payment = mapImportedPayment(o.financial_status)
+  const payment = paymentForGateways(mapImportedPayment(o.financial_status), o.payment_gateway_names)
   const fulfillment = mapImportedFulfillment(o.fulfillment_status)
 
   const addrFrom = (src: any) => parseOrderAddress(src)

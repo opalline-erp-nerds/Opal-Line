@@ -19,6 +19,7 @@ import {
   trialBalanceReport,
 } from '../accounting/reports'
 import { reconcileAccountingJournals } from '../accounting/recovery'
+import { reconcileShopifyOrders } from '../accounting/shopifyReconcile'
 import { receivableSummary } from '../outstanding'
 
 const router = Router()
@@ -491,28 +492,15 @@ router.post('/reconcile/shopify', requireAuth, requirePermission('accounts', 'ed
   if (!db) { res.status(503).json({ error: 'Database unavailable' }); return }
   try {
     const { dateFrom, dateTo } = req.body ?? {}
-    const range = dateConditions(schema.salesOrders.date, dateFrom ? String(dateFrom) : undefined, dateTo ? String(dateTo) : undefined)
-    const orders = await db.select().from(schema.salesOrders).where(and(isNotNull(schema.salesOrders.shopifyId), range))
-    const invoices = await db.select().from(schema.salesInvoices).where(sql`${schema.salesInvoices.shopifyOrder} is not null`)
-    const refunds = await db.select().from(schema.refunds)
-    const journals = await db.select({ referenceId: journalEntries.referenceId }).from(journalEntries).where(eq(journalEntries.referenceType, 'invoice'))
-    const journaledInvoiceIds = new Set(journals.map((entry) => String(entry.referenceId ?? '')))
-    const invoicesByOrder = new Map(invoices.map((invoice) => [String(invoice.shopifyOrder), invoice]))
-    const orderRefs = new Set(orders.map((order) => String(order.shopifyId ?? '')))
-    let matched = 0, missingInvoice = 0, mismatched = 0, refunded = 0, missingJournal = 0
-    const unmatchedRefunds = refunds.filter((refund) => refund.source === 'shopify' && refund.shopifyOrder && !orderRefs.has(String(refund.shopifyOrder))).length
-    for (const order of orders) {
-      const invoice = invoicesByOrder.get(String(order.shopifyId))
-      if (!invoice) { missingInvoice++; continue }
-      const orderRefunds = refunds.filter((refund) => String(refund.shopifyOrder) === String(order.shopifyId) && refund.status === 'completed')
-      if (orderRefunds.some((refund) => Number(refund.refundedAmount ?? refund.amount ?? 0) > 0)) refunded++
-      const diff = Math.abs(round2(Number(invoice.grandTotal ?? 0)) - round2(Number(order.value ?? 0)))
-      const hasJournal = journaledInvoiceIds.has(String(invoice.id))
-      if (!hasJournal) missingJournal++
-      if (diff > 1) mismatched++
-      else if (hasJournal) matched++
-    }
-    res.json({ totalShopifyOrders: orders.length, matched, missingInvoice, mismatched, ordersWithRefunds: refunded, missingJournal, unmatchedRefunds })
+    // The comparison lives in accounting/shopifyReconcile.ts (unit-tested
+    // directly): 0.01 tolerance, shop-currency refunds netted, payments and
+    // split invoices included.
+    res.json(
+      await reconcileShopifyOrders({
+        dateFrom: dateFrom ? String(dateFrom) : undefined,
+        dateTo: dateTo ? String(dateTo) : undefined,
+      }),
+    )
   } catch (err) {
     logger.error({ err }, 'Failed to reconcile shopify')
     res.status(500).json({ error: 'Failed to reconcile shopify' })

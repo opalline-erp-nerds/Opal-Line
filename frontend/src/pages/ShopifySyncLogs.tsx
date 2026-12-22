@@ -6,6 +6,8 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { DataTable } from '@/components/ui/data-table'
+import { TablePagination } from '@/components/ui/table-pagination'
+import { slicePage } from '@/lib/pagination'
 import { EmptyState } from '@/components/ui/empty-state'
 import { StatCard } from '@/components/ui/stat-card'
 import { Input } from '@/components/ui/input'
@@ -38,6 +40,10 @@ export default function ShopifySyncLogsPage() {
   const [query, setQuery] = useState('')
   const [entityFilter, setEntityFilter] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
+  // The log feed is unbounded (a busy store writes rows on every sync), so the
+  // table renders one window at a time — never the whole history.
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState<number>(25)
 
   const load = async () => {
     setLoading(true)
@@ -65,6 +71,8 @@ export default function ShopifySyncLogsPage() {
       return matchQ && matchEntity && matchStatus
     })
   }, [logs, query, entityFilter, statusFilter])
+
+  const paged = useMemo(() => slicePage(filtered, page, pageSize), [filtered, page, pageSize])
 
   const counts = useMemo(
     () => ({
@@ -221,7 +229,21 @@ export default function ShopifySyncLogsPage() {
           {loading ? (
             <DataTable columns={columns} data={[]} loading={loading} />
           ) : filtered.length > 0 ? (
-            <DataTable columns={columns} data={filtered} loading={false} />
+            <>
+              <DataTable columns={columns} data={paged.rows} loading={false} />
+              <TablePagination
+                total={paged.total}
+                page={paged.page}
+                pageSize={pageSize}
+                pageCount={paged.pageCount}
+                onPageChange={setPage}
+                onPageSizeChange={(size) => {
+                  setPageSize(size)
+                  setPage(1)
+                }}
+                label="entries"
+              />
+            </>
           ) : (
             <EmptyState
               icon={RefreshCw}

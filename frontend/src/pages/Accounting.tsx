@@ -103,7 +103,78 @@ export default function AccountingPage() {
   )
 }
 
+/** What `POST /accounts/reconcile/shopify` returns (see accounting/shopifyReconcile.ts). */
+export interface ShopifyReconcileBreakdown {
+  totalShopifyOrders: number
+  matched: number
+  missingInvoice: number
+  mismatched: number
+  ordersWithRefunds: number
+  /** Net completed refunds inside the window, in shop currency. */
+  refundedAmount?: number
+  missingJournal: number
+  unmatchedRefunds: number
+  paymentsChecked?: number
+  missingPaymentJournal?: number
+  /** Mismatch tolerance the run used (0.01). */
+  tolerance?: number
+}
+
+/**
+ * The reconcile result panel. Exported (and fed the result as a prop) so the
+ * breakdown — refunds netted, payments checked, the tolerance — is unit
+ * testable without mounting the page.
+ */
+export function ShopifyReconcilePanel({ result }: { result: ShopifyReconcileBreakdown }) {
+  const tolerance = result.tolerance ?? 0.01
+  return (
+    <div className="rounded-lg border bg-muted/30 p-3 text-xs" data-testid="shopify-reconcile-results">
+      <p className="font-medium text-foreground">
+        Shopify reconciliation — {formatCurrency(tolerance)} tolerance
+      </p>
+      <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground">
+        <span>Orders: <strong className="text-foreground">{result.totalShopifyOrders}</strong></span>
+        <span>Matched: <strong className="text-foreground">{result.matched}</strong></span>
+        <span>Mismatched: <strong className={result.mismatched > 0 ? 'text-red-600 dark:text-red-400' : 'text-foreground'}>{result.mismatched}</strong></span>
+        <span>Missing invoices: <strong className="text-foreground">{result.missingInvoice}</strong></span>
+        <span>Missing journals: <strong className="text-foreground">{result.missingJournal}</strong></span>
+        <span>Orders with refunds: <strong className="text-foreground">{result.ordersWithRefunds}</strong></span>
+        <span>
+          Refunded (net): <strong className="text-foreground">{formatCurrency(result.refundedAmount ?? 0)}</strong>
+        </span>
+        <span>
+          Unmatched refunds: <strong className="text-foreground">{result.unmatchedRefunds}</strong>
+        </span>
+        {result.paymentsChecked != null && (
+          <span>
+            Payments checked: <strong className="text-foreground">{result.paymentsChecked}</strong>
+          </span>
+        )}
+        {(result.missingPaymentJournal ?? 0) > 0 && (
+          <span className="text-red-600 dark:text-red-400">
+            Payments without journal: <strong>{result.missingPaymentJournal}</strong>
+          </span>
+        )}
+      </div>
+      {result.mismatched > 0 && (
+        <p className="mt-1.5 text-amber-700 dark:text-amber-300">
+          {result.mismatched} order(s) differ from their invoice total by more than {formatCurrency(tolerance)}.
+        </p>
+      )}
+      {(result.missingPaymentJournal ?? 0) > 0 && (
+        <p className="mt-1 text-red-600 dark:text-red-400">
+          {result.missingPaymentJournal} payment(s) have no payment journal — run Repair Journals.
+        </p>
+      )}
+    </div>
+  )
+}
+
 function DashboardTab() {
+  const { hasPagePermission } = useAuth()
+  // POST /accounts/reconcile/* requires `accounts:edit` — a read-only role must
+  // not be offered buttons that can only answer 403.
+  const canReconcile = hasPagePermission('/accounts/accounting', 'edit')
   const [data, setData] = useState<AccountingDashboard | null>(null)
   const [receivables, setReceivables] = useState<ReceivablesSummary | null>(null)
   const [dateFrom, setDateFrom] = useState('')
@@ -111,6 +182,7 @@ function DashboardTab() {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
+  const [shopifyResult, setShopifyResult] = useState<Awaited<ReturnType<typeof accountingApi.reconcileShopify>> | null>(null)
 
   const load = useCallback(async () => {
     setBusy(true)
@@ -136,13 +208,15 @@ function DashboardTab() {
     try {
       if (kind === 'shopify') {
         const result = await accountingApi.reconcileShopify({ dateFrom: dateFrom || undefined, dateTo: dateTo || undefined })
-        setMessage(`Shopify: ${result.totalShopifyOrders} orders, ${result.matched} matched, ${result.mismatched} mismatched, ${result.missingInvoice} missing invoices, ${result.missingJournal} missing journals`)
+        setShopifyResult(result)
       } else {
+        setShopifyResult(null)
         const result = await accountingApi.reconcileJournals()
         setMessage(`Journals: ${result.scanned} records scanned, ${result.changed} repaired, ${result.failed} failed`)
         await load()
       }
     } catch (err) {
+      if (kind === 'shopify') setShopifyResult(null)
       setMessage(err instanceof Error ? err.message : 'Reconciliation failed')
     } finally {
       setBusy(false)
@@ -166,8 +240,17 @@ function DashboardTab() {
         <CardContent className="flex flex-wrap items-end gap-3 p-4">
           <RangeFilters dateFrom={dateFrom} dateTo={dateTo} onFrom={setDateFrom} onTo={setDateTo} />
           <Button variant="outline" size="sm" onClick={load} disabled={busy}><RefreshCw className="h-4 w-4" /> Refresh</Button>
-          <Button variant="outline" size="sm" onClick={() => reconcile('shopify')} disabled={busy}>Reconcile Shopify</Button>
-          <Button variant="outline" size="sm" onClick={() => reconcile('journals')} disabled={busy}>Repair Journals</Button>
+          {canReconcile && (
+            <Button variant="outline" size="sm" onClick={() => reconcile('shopify')} disabled={busy}>Reconcile Shopify</Button>
+          )}
+          {canReconcile && (
+            <Button variant="outline" size="sm" onClick={() => reconcile('journals')} disabled={busy}>Repair Journals</Button>
+          )}
+          {!canReconcile && (
+            <span className="text-xs text-muted-foreground">
+              Reconciliation needs the Accounts module&apos;s edit permission on this page.
+            </span>
+          )}
           {message && <span className="text-xs text-muted-foreground">{message}</span>}
           {data && (
             <div className="ml-auto flex gap-2 text-xs text-muted-foreground">
@@ -178,6 +261,7 @@ function DashboardTab() {
           )}
         </CardContent>
       </Card>
+      {shopifyResult && <ShopifyReconcilePanel result={shopifyResult} />}
       {busy && !data ? <Card className="flex items-center justify-center gap-2 p-8 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" /> Loading dashboard...</Card> : null}
       {!data ? null : (
         <>
