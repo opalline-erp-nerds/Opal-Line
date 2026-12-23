@@ -4264,7 +4264,6 @@ export async function applySilverRate(
       const newBase = computeSellingPrice(rate, netWeight, makingCharge)
       await db.update(schema.products).set({ sellingPrice: newBase, silverRate: rate }).where(eq(schema.products.id, row.id))
       const variants = variantsByProduct.get(row.id) ?? []
-      const gstRate = Number(row.gst ?? 3) || 3
       for (const v of variants) {
         // The add-on is durable in priceAdjustment (EX-GST); legacy rows still
         // have it in selling_price. Re-derive the effective GST-inclusive price

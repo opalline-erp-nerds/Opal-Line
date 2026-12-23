@@ -7802,12 +7802,11 @@ dbRouter.put('/products/:id/variants', requireAnyPermission(['products', 'invent
           : previousAddOn != null
             ? Math.max(0, roundMoney(Number(previousAddOn) || 0))
             : Math.max(0, roundMoney(Number(legacyAddOn) || 0))
-      // selling_price is the EFFECTIVE GST-inclusive price on real rows: the
-      // GST-inclusive base plus the ex-GST add-on put back with 3% GST. A
-      // Default-Title mirror keeps its legacy absolute value (the base alone).
-      const effectivePrice = defaultRow
-        ? roundMoney(Number(v.sellingPrice ?? previousPrice ?? basePrice) || 0)
-        : roundMoney(basePrice + addOn * (1 + SALES_GST_RATE / 100))
+        // selling_price is the EFFECTIVE GST-inclusive price on real rows: the
+        // GST-inclusive base plus the ex-GST add-on put back with 3% GST. A
+        // Default-Title mirror keeps its legacy absolute value (the base alone).
+        effectivePrice = roundMoney(basePrice + addOn * (1 + SALES_GST_RATE / 100))
+      }
       return {
         id,
         productId: product.id,

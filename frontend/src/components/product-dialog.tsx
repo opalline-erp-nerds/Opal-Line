@@ -1172,7 +1172,7 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
               sellingPrice: Math.round((sellingPrice + addOn * 1.03) * 100) / 100,
               compareAtPrice: parseFloat(v.compareAtPrice) || undefined,
               stock: Math.max(0, Math.floor(parseInt(v.stock, 10) || 0)),
-              ...(independent
+              ...(v.makingCharge != null
                 ? {
                     makingCharge: Math.max(0, Number(v.makingCharge) || 0),
                     grossWeight: v.grossWeight != null && v.grossWeight !== '' ? Math.max(0, Number(v.grossWeight) || 0) : undefined,
