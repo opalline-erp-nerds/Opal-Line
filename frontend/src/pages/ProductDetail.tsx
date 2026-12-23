@@ -382,6 +382,7 @@ function Field({ label, value }: { label: string; value: string }) {
 
 function OverviewTab({ product, rate }: { product: Product; rate: number }) {
   const gallery = productImageGallery(product)
+  const [activeImage, setActiveImage] = useState(0)
   const setup = product.setup
   const selling = product.sellingPrice ?? 0
   const cost = Number(product.costPrice ?? 0)
@@ -389,13 +390,38 @@ function OverviewTab({ product, rate }: { product: Product; rate: number }) {
   const mrp = setup?.mrp
   const mrpMargin = setup?.mrpMargin
   const shopify = shopifyStatusLabel(product.shopifyStatus)
+  const imageIndex = gallery.length === 0 ? 0 : Math.min(activeImage, gallery.length - 1)
+  const currentImage = gallery[imageIndex]
+
+  useEffect(() => {
+    setActiveImage(0)
+  }, [product.id])
 
   return (
     <div className="grid grid-cols-1 gap-3 lg:grid-cols-[140px_1fr]">
       <div className="space-y-2">
         <div className="flex h-[120px] items-center justify-center overflow-hidden rounded-md border border-dashed bg-muted/30 text-[11px] text-muted-foreground">
-          {gallery[0] ? <img src={gallery[0]} alt="" className="h-full w-full object-cover" /> : 'Product image (JPG / PNG)'}
+          {currentImage ? <img src={currentImage} alt="" className="h-full w-full object-contain" /> : 'Product image (JPG / PNG)'}
         </div>
+        {gallery.length > 1 ? (
+          <div className="flex flex-wrap gap-1">
+            {gallery.map((src, index) => (
+              <button
+                key={src}
+                type="button"
+                aria-label={`Show image ${index + 1} of ${gallery.length}`}
+                aria-pressed={index === imageIndex}
+                onClick={() => setActiveImage(index)}
+                className={cn(
+                  'h-9 w-9 overflow-hidden rounded border bg-muted/30',
+                  index === imageIndex ? 'border-foreground' : 'border-border',
+                )}
+              >
+                <img src={src} alt="" className="h-full w-full object-cover" />
+              </button>
+            ))}
+          </div>
+        ) : null}
         <ul className="space-y-1 text-[11px] text-muted-foreground">
           <li>{product.trackInventory === false ? '○' : '✓'} Track inventory</li>
           <li>{product.chargeOnTax === false ? '○' : '✓'} Charge on tax</li>
