@@ -110,8 +110,6 @@ export default function ProductsPage() {
   const [purity, setPurity] = useState('')
   const [stockStatus, setStockStatus] = useState('')
   const [columnsHost, setColumnsHost] = useState<HTMLDivElement | null>(null)
-  const [addOpen, setAddOpen] = useState(false)
-  const [duplicateOf, setDuplicateOf] = useState<Product | null>(null)
   const [bulkMode, setBulkMode] = useState<'csv' | 'images' | null>(null)
   const [selectedProducts, setSelectedProducts] = useState<Product[]>([])
   const [viewProduct, setViewProduct] = useState<Product | null>(null)
