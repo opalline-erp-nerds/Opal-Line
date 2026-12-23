@@ -123,7 +123,7 @@ interface ProductForm {
  * They are never mixed with the product groupings (Rings, Chains, …): those
  * are Collection options and are filtered by the category chosen here.
  */
-export const TOP_LEVEL_CATEGORIES = ['Silver Jewels', 'Other Product'] as const
+const TOP_LEVEL_CATEGORIES = ['Silver Jewels', 'Other Product'] as const
 
 /** The Section picker lists exactly these two rows — nothing else. */
 const CATEGORY_SELECT_OPTIONS = TOP_LEVEL_CATEGORIES.map((value) => ({

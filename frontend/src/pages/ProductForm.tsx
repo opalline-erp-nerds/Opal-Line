@@ -584,7 +584,7 @@ export default function ProductFormPage() {
     // A loaded selling price stays until net weight, silver rate or making charge changes.
     sellingPriceTyped.current = true
     setError('')
-  }, [])
+  }, [editing])
 
   // Fresh barcode proposal for a new product. Generation is backend-only.
   const refreshBarcode = useCallback(async () => {
