@@ -12,7 +12,7 @@ import type { AppSettings, Product } from '@/types'
  *   {SEQ}      zero-padded running sequence (minimum three digits, e.g. 001)
  *   {SUFFIX}   settings suffix (default empty)
  * The default template `{PREFIX}-{CATEGORY}-{SEQ}` renders the house style
- * OL-RNG-001: category-based, sequences independent per category code.
+ * OL-RNG-001: category-based, with one running sequence across all categories.
  *
  * No barcodes are generated anywhere: printed labels carry a QR code that
  * encodes only the SKU.
@@ -150,8 +150,9 @@ export function maxSequence(
 }
 
 /**
- * Next free SKU for the category under the configured format: that category's
- * max sequence + 1, bumped while the candidate is already taken.
+ * Next free SKU under the configured format: the highest sequence used by any
+ * product + 1, bumped while the candidate is already taken. One running
+ * number is shared across all categories.
  */
 export function generateSku(
   existing: Array<Product | string | null>,

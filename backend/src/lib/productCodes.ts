@@ -12,7 +12,7 @@
  *   {SEQ}      zero-padded running sequence (minimum three digits, e.g. 001)
  *   {SUFFIX}   settings suffix (default empty)
  * The default template `{PREFIX}-{CATEGORY}-{SEQ}` renders the house style
- * OL-RNG-001: category-based, sequences independent per category code.
+ * OL-RNG-001: category-based, with one running sequence across all categories.
  *
  * Barcodes are no longer generated anywhere in the product workflow: product
  * labels encode the SKU in a QR code (see src/barcodeLabels.ts).
@@ -168,10 +168,10 @@ export function maxSequence(
 }
 
 /**
- * Next free SKU for the category under the configured format: that category's
- * max sequence + 1, bumped while the candidate is already taken, so the
- * result never collides with `existing`. Sequences run independently per
- * category: Rng codes never consume the Chain sequence and vice versa.
+ * Next free SKU under the configured format: the highest sequence used by any
+ * product + 1, bumped while the candidate is already taken, so the result
+ * never collides with `existing`. One running number is shared across all
+ * categories: a Ring code advances the next Chain code and vice versa.
  */
 export function generateSku(
   existing: Array<string | null | undefined>,
