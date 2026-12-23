@@ -43,38 +43,47 @@ test('a malicious product name cannot inject a ZPL command', () => {
 
 // 17. Valid, scannable payloads ----------------------------------------------
 
-test('the QR symbol uses the reference ^BQN command and carries the SKU', () => {
-  const zpl = zplLabel(product, { width: 50, height: 40 })
+test('the scannable symbol uses Code 128 (^BCN) and carries the barcode when present', () => {
+  const zpl = zplLabel({ ...product, barcode: 'OL7F3K9M2QXAB' }, { width: 50, height: 40 })
   assert.ok(zpl)
-  assert.match(zpl!, /\^BQN,2,\d+/)
-  assert.ok(zpl!.includes('^FDLA,OL-RNG-001^FS'))
+  assert.match(zpl!, /\^BCN,\d+,Y,N,N/)
+  assert.ok(zpl!.includes('^FH\\^FDOL7F3K9M2QXAB^FS'))
+  assert.ok(!zpl!.includes('^BQN'))
+  // The printed code line still shows the human-readable SKU.
+  assert.ok(zpl!.includes('^FDCode: OL-RNG-001^FS'))
 })
 
-test('the QR payload is ONLY the SKU — never the name, price or weight', () => {
+test('a legacy row without a barcode falls back to its SKU for the Code 128 payload', () => {
+  const zpl = zplLabel(product, { width: 50, height: 40 })
+  assert.ok(zpl)
+  assert.match(zpl!, /\^BCN,\d+,Y,N,N/)
+  assert.ok(zpl!.includes('^FH\\^FDOL-RNG-001^FS'))
+})
+
+test('the barcode payload is ONLY the identifier — never the name, price or weight', () => {
   const zpl = zplLabel(product, { width: 50, height: 40 })
   assert.ok(zpl)
   const lines = zpl!.split('\n')
-  const bqn = lines.findIndex((line) => line.includes('^BQN'))
-  assert.ok(bqn >= 0, 'a QR symbol is emitted')
-  // The line right after ^BQN is the data field: ^FH\ ^FDLA,<SKU>^FS
-  // ("level L, auto data type" + the payload) — nothing else may appear there.
-  const payloadLine = lines[bqn + 1]
-  assert.equal(payloadLine, '^FH\\^FDLA,OL-RNG-001^FS')
+  const bcn = lines.findIndex((line) => line.includes('^BCN'))
+  assert.ok(bcn >= 0, 'a Code 128 symbol is emitted')
+  // The line right after ^BCN is the data field: ^FH\ ^FD<payload>^FS.
+  const payloadLine = lines[bcn + 1]
+  assert.equal(payloadLine, '^FH\\^FDOL-RNG-001^FS')
   assert.ok(!payloadLine.includes('DIAMOND RING'))
   assert.ok(!payloadLine.includes('1234.50'))
   assert.ok(!payloadLine.includes('3.2'))
 })
 
-test('no linear barcode (Code 128) is ever emitted — labels are QR-only', () => {
+test('no QR symbol is emitted — thermal labels are Code 128-only', () => {
   const zpl = zplLabel(product, { width: 50, height: 40 })
   assert.ok(zpl)
-  assert.ok(!zpl!.includes('^BC'), 'Code 128 command must never appear')
+  assert.ok(!zpl!.includes('^BQN'), 'QR command must not appear')
 })
 
-test('a product without a SKU prints no QR symbol instead of a broken one', () => {
-  const zpl = zplLabel({ ...product, sku: '' }, { width: 50, height: 25 })
+test('a product without a SKU or barcode prints no symbol instead of a broken one', () => {
+  const zpl = zplLabel({ ...product, sku: '', barcode: '' }, { width: 50, height: 25 })
   assert.ok(zpl)
-  assert.ok(!zpl!.includes('^BQN'))
+  assert.ok(!zpl!.includes('^BCN'))
 })
 
 // 13/15. Dimensions + printer integration ------------------------------------
@@ -157,7 +166,7 @@ test('all six reference template keys keep their brand and code layout in ZPL', 
     assert.ok(zpl!.includes(`^FD${ref.brand}^FS`), `${ref.key} brand`)
     assert.ok(zpl!.includes('^FDFUSION OF KEMPU & NA^FS'), `${ref.key} product description`)
     assert.ok(zpl!.includes('^FDRate: 39999.00/-^FS'), `${ref.key} rate`)
-    assert.ok(zpl!.includes('^FDLA,0012535^FS'), `${ref.key} QR payload is the SKU`)
+    assert.ok(zpl!.includes('^FH\\^FD0012535^FS'), `${ref.key} Code 128 payload is the SKU fallback`)
     if (ref.key === 'label-50x10-compact') {
       // The slim reference prints the bare, FULL identifier — never a fragment.
       assert.ok(zpl!.includes('^FD0012535^FS'), 'compact full code')
@@ -185,11 +194,12 @@ test('all six post-compact presets keep the reference-style layout in ZPL', () =
       '^FDRate: 1234.50/-^FS',
       '^FDCode: OL-RNG-001^FS',
       '^FDWt: 3.2g^FS',
-      '^FDLA,OL-RNG-001^FS',
+      '^FH\\^FDOL-RNG-001^FS',
     ]) {
       assert.ok(zpl!.includes(text), `${preset.key} emits ${text}`)
     }
-    assert.ok(!zpl!.includes('^BC'), `${preset.key} has no linear barcode`)
+    assert.ok(zpl!.includes('^BCN'), `${preset.key} emits a Code 128 barcode`)
+    assert.ok(!zpl!.includes('^BQN'), `${preset.key} has no QR symbol`)
   }
 })
 
@@ -252,9 +262,9 @@ test('design ZPL hides name, SKU text and category without moving the surviving 
   }
   // The QR must still carry the SKU, and the remaining text/reference blocks
   // must keep their exact saved coordinates — only field text was suppressed.
-  assert.ok(hidden!.includes('^FH\\^FDLA,OL-RNG-001^FS'))
+  assert.ok(hidden!.includes('^FH\\^FDOL-RNG-001^FS'))
   for (const line of base!.split('\n')) {
-    if (!line.startsWith('^FT') || line.includes('^BQN')) continue
+    if (!line.startsWith('^FT') || line.includes('^BCN')) continue
     if (line.includes('DIAMOND RING') || line.includes('Code:') || line.includes('Rings')) continue
     assert.ok(hidden!.includes(line), `surviving field keeps its geometry: ${line}`)
   }
@@ -277,7 +287,7 @@ test('each design visibility flag hides only its own field', () => {
     assert.ok(zpl)
     assert.ok(!zpl!.includes(hidden), `${flag}=false hides ${hidden}`)
     for (const text of kept) assert.ok(zpl!.includes(text), `${flag}=false keeps ${text}`)
-    assert.ok(zpl!.includes('^FH\\^FDLA,OL-RNG-001^FS'), `${flag}=false keeps QR payload`)
+    assert.ok(zpl!.includes('^FH\\^FDOL-RNG-001^FS'), `${flag}=false keeps barcode payload`)
   }
 })
 
@@ -302,12 +312,12 @@ test('fallback ZPL hides name, SKU text and category without moving the QR', () 
   // The y cursor still advances for hidden fields, so later lines (and the
   // independently anchored QR) stay exactly where they were in the baseline.
   for (const line of base!.split('\n')) {
-    if (!line.startsWith('^FT') || line.includes('^BQN')) continue
+    if (!line.startsWith('^FT') || line.includes('^BCN')) continue
     if (line.includes('Diamond Ring') || line.includes('Code:') || line.includes('Rings')) continue
     assert.ok(hidden!.includes(line), `surviving field keeps its geometry: ${line}`)
   }
-  assert.ok(hidden!.includes('^FT225,135^BQN,2,4'))
-  assert.ok(hidden!.includes('^FH\\^FDLA,OL-RNG-001^FS'))
+  assert.match(hidden!, /\^FT225,135\^BCN,\d+,Y,N,N/)
+  assert.ok(hidden!.includes('^FH\\^FDOL-RNG-001^FS'))
   assert.ok(hidden!.includes('^PW360'))
   assert.ok(hidden!.includes('^LL144'))
 })
@@ -324,6 +334,6 @@ test('each fallback visibility flag hides only its own field', () => {
     assert.ok(zpl)
     assert.ok(!zpl!.includes(hidden), `${flag}=false hides ${hidden}`)
     for (const text of kept) assert.ok(zpl!.includes(text), `${flag}=false keeps ${text}`)
-    assert.ok(zpl!.includes('^FH\\^FDLA,OL-RNG-001^FS'), `${flag}=false keeps QR payload`)
+    assert.ok(zpl!.includes('^FH\\^FDOL-RNG-001^FS'), `${flag}=false keeps barcode payload`)
   }
 })

@@ -2272,6 +2272,7 @@ export function variantPushPrice(
     optionValues?: unknown
     sellingPrice?: unknown
     priceAdjustment?: unknown
+    makingCharge?: unknown
   },
 ): number {
   const base = Number(basePrice)
@@ -2283,6 +2284,11 @@ export function variantPushPrice(
   const a = Number.isFinite(additional) ? additional : 0
   if (isDefaultVariantRow(variant.title, variant.optionValues)) {
     if (b > 0) return Math.round(b * 100) / 100
+    return stored > 0 ? Math.round(stored * 100) / 100 : 0
+  }
+  // Independently priced rows (own weight + making charge) store their final
+  // selling price directly — never re-add the parent base to it.
+  if (variant.makingCharge != null && Number.isFinite(legacy) && variant.sellingPrice != null) {
     return stored > 0 ? Math.round(stored * 100) / 100 : 0
   }
   return finalVariantPrice(b, a)
@@ -2582,6 +2588,9 @@ export interface LocalVariantForPush {
   sellingPrice: number | null
   /** Durable "Add to price (₹)" delta; absent on legacy rows. */
   priceAdjustment?: number | null
+  /** Non-null on independently priced rows (own weight/making formula). */
+  makingCharge?: number | null
+  grossWeight?: number | null
   compareAtPrice: number | null
   stock: number | null
 }
@@ -3401,6 +3410,8 @@ export async function pushProductsToShopify(
           barcode: v.barcode,
           sellingPrice: v.sellingPrice,
           priceAdjustment: v.priceAdjustment,
+          makingCharge: v.makingCharge,
+          grossWeight: v.grossWeight,
           compareAtPrice: v.compareAtPrice,
           stock: v.stock,
         })
@@ -4202,7 +4213,7 @@ export async function applySilverRate(
   let recomputed = 0
   try {
     const rows = await db
-      .select({ id: schema.products.id, netWeight: schema.products.netWeight, makingCharge: schema.products.makingCharge, sellingPrice: schema.products.sellingPrice, pieceRateProduct: schema.products.pieceRateProduct })
+      .select({ id: schema.products.id, netWeight: schema.products.netWeight, makingCharge: schema.products.makingCharge, sellingPrice: schema.products.sellingPrice, pieceRateProduct: schema.products.pieceRateProduct, gst: schema.products.gst })
       .from(schema.products)
     // Variants keep their own add-on across a rate change. Fetch them once for
     // the whole batch so their EFFECTIVE prices can be rebuilt from the NEW
@@ -4216,6 +4227,8 @@ export async function applySilverRate(
             optionValues: schema.productVariants.optionValues,
             sellingPrice: schema.productVariants.sellingPrice,
             priceAdjustment: schema.productVariants.priceAdjustment,
+            makingCharge: schema.productVariants.makingCharge,
+            grossWeight: schema.productVariants.grossWeight,
           })
           .from(schema.productVariants)
           .where(inArray(schema.productVariants.productId, rows.map((r) => r.id)))

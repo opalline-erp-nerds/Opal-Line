@@ -964,9 +964,9 @@ export interface Product {
   name: string
   sku: string
   /**
-   * Legacy barcode column, kept only so existing rows and the Shopify sync
-   * keep their stored value. The barcode workflow is removed: no screen shows
-   * or edits it, and product identity is the SKU (labels carry a SKU QR code).
+   * Unique Code 128 barcode generated on the backend at product creation and
+   * printed/scanned on labels. Preserved on edit; legacy rows without one fall
+   * back to their SKU for labels and scanning.
    */
   barcode?: string | null
   huid?: string | null
@@ -1004,7 +1004,7 @@ export interface Product {
   compareAtPrice?: number | null
   stock: number
   reorderLevel: number
-  shopifyStatus: 'synced' | 'pending' | 'not-listed' | 'error' | null
+  shopifyStatus: 'synced' | 'pending' | 'not-listed' | 'error' | 'deleted_on_shopify' | null
   shopifyId?: string
   status: 'active' | 'inactive' | 'draft' | null
   image?: string | null
@@ -1059,6 +1059,7 @@ export interface ProductVariant {
   /** Aligned with Product.options: ['Small', 'Red']. */
   optionValues?: string[] | null
   sku: string
+  /** Unique Code 128 barcode for this stock-tracked variant (backend-generated). */
   barcode?: string | null
   /** Effective price (base + add-on) as persisted by the variant save. */
   sellingPrice?: number | null
@@ -1072,6 +1073,8 @@ export interface ProductVariant {
   compareAtPrice?: number | null
   costPrice?: number | null
   grossWeight?: number | null
+  /** Per-variant making charge (₹/g) for independently priced rows. */
+  makingCharge?: number | null
   stock?: number | null
   reorderLevel?: number | null
   status?: string | null

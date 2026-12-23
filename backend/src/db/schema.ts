@@ -213,6 +213,12 @@ export const productVariants = pgTable('product_variants', {
   compareAtPrice: numericNumber('compare_at_price'),
   costPrice: numericNumber('cost_price'),
   grossWeight: numericNumber('gross_weight'),
+  /**
+   * Per-variant making charge (₹/g). Non-NULL marks a row whose price is
+   * calculated independently from its own weight, making charge, silver rate
+   * and GST (products saved before this column keep the legacy add-on pricing).
+   */
+  makingCharge: numericNumber('making_charge'),
   stock: integer('stock').notNull().default(0),
   reorderLevel: integer('reorder_level'),
   status: text('status'),
@@ -220,6 +226,8 @@ export const productVariants = pgTable('product_variants', {
 }, (table) => ({
   skuIdx: uniqueIndex('product_variants_sku_idx').on(table.sku),
   productIdIdx: index('product_variants_product_id_idx').on(table.productId),
+  barcodeIdx: index('product_variants_barcode_idx').on(table.barcode).where(sql`${table.barcode} is not null and ${table.barcode} <> ''`),
+  barcodeUniqueIdx: uniqueIndex('product_variants_barcode_unique_idx').on(table.barcode).where(sql`${table.barcode} is not null and ${table.barcode} <> ''`),
 }))
 
 export const customers = pgTable('customers', {

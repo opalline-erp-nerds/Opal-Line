@@ -414,9 +414,16 @@ export function enforceRbac(req: Request, res: Response, next: NextFunction) {
         return
       }
       const pagePath = RESOURCE_PAGE[first]
-      const granted = pagePath
-        ? sectionAllows(perms.effective, moduleKey, pagePath, action)
-        : Boolean(perms.effective[moduleKey]?.[action])
+      // The supplier list is also read by the Products form's vendor picker,
+      // so a Products/Inventory viewer may read the list without Purchase access.
+      const supplierListForProducts =
+        first === 'suppliers' && segments.length === 1 && action === 'view'
+      const granted =
+        (pagePath
+          ? sectionAllows(perms.effective, moduleKey, pagePath, action)
+          : Boolean(perms.effective[moduleKey]?.[action])) ||
+        (supplierListForProducts &&
+          Boolean(perms.effective.products?.view || perms.effective.inventory?.view))
       if (!granted) {
         res.status(403).json({ error: 'Access denied' })
         return

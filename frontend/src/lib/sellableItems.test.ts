@@ -231,6 +231,22 @@ test('resolveSellableByCode matches the variant SKU exactly, in any case', () =>
   assert.equal(resolveSellableByCode(items, 'OL-BNG-004')?.variantId, null)
 })
 
+test('resolveSellableByCode and searchSellableItems match generated barcodes', () => {
+  const coded = product({
+    barcode: 'OLPRODUCT001',
+    variants: [
+      { id: 'v-red', productId: 'p-1', name: 'red', sku: 'OL-GIF-001-RED', sellingPrice: 0, stock: 4, barcode: 'OLVARIANTR01' },
+      { id: 'v-whi', productId: 'p-1', name: 'white', sku: 'OL-GIF-001-WHI', sellingPrice: 100, stock: 2, barcode: 'OLVARIANTR02' },
+    ],
+  })
+  const items = flattenSellableItems([coded])
+  assert.equal(resolveSellableByCode(items, 'OLVARIANTR01')?.variantId, 'v-red')
+  assert.equal(resolveSellableByCode(items, '  olvariantr02 ')?.variantId, 'v-whi')
+  assert.deepEqual(searchSellableItems(items, 'OLVARIANTR01').map((i) => i.variantId), ['v-red'])
+  assert.equal(items.length, 2)
+  assert.equal(items[0]!.barcode, 'OLVARIANTR01')
+})
+
 test('resolveSellableByCode matches a variant name or a product name', () => {
   const items = flattenSellableItems([withVariants(), product({ id: 'p-2', name: 'Silver Bangle', sku: 'OL-BNG-004' })])
   assert.equal(resolveSellableByCode(items, 'red')?.variantId, 'v-red', 'the variant name on its own resolves')

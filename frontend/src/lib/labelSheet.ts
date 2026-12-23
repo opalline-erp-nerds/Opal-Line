@@ -4,6 +4,8 @@ export interface LabelProduct {
   id: string
   name: string
   sku: string
+  /** Generated Code 128 barcode; preferred payload for scanning when present. */
+  barcode?: string
   price: number
   weight?: number
   purity?: number
@@ -145,12 +147,12 @@ export function gridDescription(cfg: LabelConfig): string {
 }
 
 /**
- * What the QR symbol encodes: ONLY the product SKU (e.g. `OL-RNG-001`).
- * Product names, prices and weights are never part of the payload — scanning
- * a printed label must resolve the product through an exact SKU match.
+ * What the scannable symbol encodes: the product's generated barcode when it
+ * has one, otherwise its SKU (legacy rows). Product names, prices and weights
+ * are never part of the payload.
  */
 export function qrPayload(p: LabelProduct): string {
-  return (p.sku ?? '').trim()
+  return (p.barcode ?? '').trim() || (p.sku ?? '').trim()
 }
 
 // ─── Reference design geometry (mirrors backend barcodeLabels.ts) ─────

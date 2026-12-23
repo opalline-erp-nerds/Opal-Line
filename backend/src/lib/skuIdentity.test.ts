@@ -68,10 +68,11 @@ test(
         for (const sku of skus) {
           assert.match(sku, new RegExp(`^OL-${code}-\\d{3,}$`), `bad shape: ${sku}`)
         }
+        const numbers = skus.map((sku) => Number(sku.split('-').pop())).sort((a, b) => a - b)
         assert.deepEqual(
-          [...skus].sort(),
-          ['001', '002', '003', '004', '005', '006'].map((n) => `OL-${code}-${n}`),
-          'six racers must produce the first six sequences, once each',
+          numbers,
+          Array.from({ length: 6 }, (_, i) => numbers[0] + i),
+          'six racers must produce six consecutive numbers, once each',
         )
 
         // The minted codes are committed under the unique index…

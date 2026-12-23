@@ -63,16 +63,20 @@ export function CreateRefundDialog({
 
   useEffect(() => {
     if (!open) return
-    reset()
     idempotencyKey.current = crypto.randomUUID()
-    if (initialOrder) setOrderName(initialOrder)
+    queueMicrotask(() => {
+      reset()
+      if (initialOrder) setOrderName(initialOrder)
+    })
   }, [open, initialOrder])
 
   // Order search (only orders that exist on Shopify can be refunded there).
   useEffect(() => {
     if (!open || orderName) return
     let cancelled = false
-    setSearching(true)
+    queueMicrotask(() => {
+      if (!cancelled) setSearching(true)
+    })
     const timer = window.setTimeout(() => {
       returnsApi
         .searchOrders(query, 20)
@@ -96,8 +100,12 @@ export function CreateRefundDialog({
   useEffect(() => {
     if (!open || !orderName) return
     let cancelled = false
-    setLoading(true)
-    setError(null)
+    queueMicrotask(() => {
+      if (!cancelled) {
+        setLoading(true)
+        setError(null)
+      }
+    })
     refundsApi
       .refundable(orderName)
       .then((order) => {
@@ -126,12 +134,18 @@ export function CreateRefundDialog({
 
   // Ask Shopify what this selection is actually worth (discounts + taxes).
   useEffect(() => {
-    if (!open || !orderName || chosen.length === 0) {
-      setPreview(null)
-      return
-    }
     let cancelled = false
-    setPreviewing(true)
+    if (!open || !orderName || chosen.length === 0) {
+      queueMicrotask(() => {
+        if (!cancelled) setPreview(null)
+      })
+      return () => {
+        cancelled = true
+      }
+    }
+    queueMicrotask(() => {
+      if (!cancelled) setPreviewing(true)
+    })
     const timer = window.setTimeout(() => {
       refundsApi
         .preview({

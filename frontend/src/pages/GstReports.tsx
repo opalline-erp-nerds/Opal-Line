@@ -10,8 +10,10 @@ import type { GstReportResult } from '@/types'
 import { formatCurrency } from '@/lib/format'
 
 export default function GstReportsPage() {
-  const now = new Date()
-  const [month, setMonth] = useState(`${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`)
+  const [month, setMonth] = useState(() => {
+    const now = new Date()
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+  })
   const [data, setData] = useState<GstReportResult | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')

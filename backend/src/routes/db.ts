@@ -10,6 +10,17 @@ import {
   scanCodeError,
 } from '../scanCode'
 import { findProductsBySku, generateUniqueSku, productCodeSettings } from '../lib/skuIdentity'
+import {
+  barcodeFormatError,
+  duplicateBarcodeMessage,
+  normalizeBarcode,
+} from '../lib/barcode'
+import {
+  barcodeInUse,
+  findProductsByBarcode,
+  findVariantsByBarcode,
+  generateUniqueBarcode,
+} from '../lib/barcodeIdentity'
 import { isGenericSku, migrationWarnings, planSkuMigration, type SkuReferences } from '../lib/skuMigration'
 import { applyInvoiceReturn, aggregateReturnedBySku, nextInvoiceStatus, summarizeReturnLines } from '../invoiceReturn'
 import { computeUserPermissions, isSuperAdminUser, requireAnyPermission, requirePagePermission, requirePermission, roleGrantsAnyModule } from '../rbac'
@@ -288,6 +299,12 @@ function sanitize(body: Record<string, unknown>, table: any): Record<string, unk
     }
     for (const priceField of ['sellingPrice', 'compareAtPrice', 'costPrice', 'silverRate', 'makingCharge', 'fixedPieceRate'] as const) {
       if (out[priceField] !== undefined) {
+        // Clearing an optional price field (fixed piece rate, making charge,
+        // cost) stores NULL; only an actual value is checked for negativity.
+        if (out[priceField] === null || out[priceField] === '') {
+          out[priceField] = null
+          continue
+        }
         const n = Number(out[priceField])
         if (!Number.isFinite(n) || n < 0) throw new Error(`${priceField} cannot be negative`)
         out[priceField] = n
@@ -543,12 +560,12 @@ dbRouter.get('/products', async (req: Request, res: Response) => {
 })
 
 // ─── SKU identity helpers ─────────────────────────────────────────────
-// SKUs are the only product identifier: generated per category under an
-// advisory lock so two concurrent creates in the same category cannot mint the
-// same OL-{CODE}-{SEQ} code, and never rewritten implicitly on edit. Labels
-// encode the SKU in a QR code (see src/barcodeLabels.ts) — there are no
-// barcodes anywhere in the product workflow. The generation and scan-lookup
-// helpers live in src/lib/skuIdentity.ts so they can be unit-tested.
+// SKUs are generated per category under an advisory lock so two concurrent
+// creates in the same category cannot mint the same OL-{CODE}-{SEQ} code, and
+// never rewritten implicitly on edit. Product/variant barcodes are separate
+// immutable identities (see src/lib/barcode.ts + barcodeIdentity.ts); labels
+// print the barcode as Code 128 when present and fall back to the SKU.
+// The SKU generation and scan-lookup helpers live in src/lib/skuIdentity.ts.
 
 // Next free SKU for a category, read from LIVE product + variant codes inside
 // the same per-category advisory lock the create path uses. The product dialog
@@ -579,6 +596,24 @@ dbRouter.get('/products/next-sku', requireAnyPermission(['products', 'inventory'
   } catch (err) {
     logger.error({ err }, 'next SKU lookup failed')
     res.status(500).json({ error: 'Could not generate a SKU' })
+  }
+})
+
+// Fresh barcode proposal for the Add Product form. Generated on the server
+// (never in the browser) so the previewed value is a real, valid Code 128
+// value; POST /products claims it under an advisory lock, or mints a new one
+// when no barcode is supplied. Registered before /products/:id.
+dbRouter.get('/products/next-barcode', requireAnyPermission(['products', 'inventory'], 'create'), async (_req, res) => {
+  if (!requireDb(res)) return
+  try {
+    const barcode = await db!.transaction(async (tx) => generateUniqueBarcode(tx))
+    // Never cache a proposal: Regenerate must always reach the server for a
+    // fresh value.
+    res.setHeader('Cache-Control', 'no-store')
+    res.json({ barcode })
+  } catch (err) {
+    logger.error({ err }, 'next barcode lookup failed')
+    res.status(500).json({ error: 'Could not generate a barcode' })
   }
 })
 
@@ -935,71 +970,151 @@ dbRouter.post('/products/skus/regenerate', requireAnyPermission(['products', 'in
   }
 })
 
-// Scan-based stock count: look up a product by its EXACT SKU. Printed labels
-// carry a QR code that encodes only the SKU (e.g. OL-RNG-001), so scanning one
-// resolves the product here. Input is normalised first so a keyboard-wedge
-// scan and a typed value resolve identically.
+// Scan lookup for stock count, billing and product search. Resolves, in order:
+//   1. an EXACT barcode on a product,
+//   2. an EXACT barcode on a variant,
+//   3. an EXACT SKU on a product (legacy / typed fallback),
+//   4. an EXACT SKU on a variant.
+// Input is normalised first so a keyboard-wedge scan and a typed value resolve
+// identically. The reply always carries the actual catalogue details (price,
+// weight, variant identity) so a scan names the right product or variant.
 dbRouter.get('/products/scan', requireAnyPermission(['products', 'inventory'], 'view'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const formatError = scanCodeError(req.query.code)
     if (formatError) return res.status(400).json({ error: formatError })
     const code = normalizeScanCode(req.query.code)
-    // Exact SKU match only — no fuzzy/partial matching and no barcode lookup,
-    // so a scan can never resolve to the wrong product.
-    const rows = await findProductsBySku(db!, code)
-    if (rows.length === 0) {
-      // A label printed for a VARIANT carries the variant's SKU. Without this
-      // a multi-variant product could not be counted by label at all — the
-      // scan 404'd and the counter had no way to name the variant it counted.
-      const variants = await db!
-        .select({ id: s.productVariants.id, productId: s.productVariants.productId, title: s.productVariants.title, sku: s.productVariants.sku })
-        .from(s.productVariants)
-        .where(sql`upper(${s.productVariants.sku}) = upper(${code})`)
-        .limit(2)
-      if (variants.length === 0) return res.status(404).json({ error: 'No product matches that SKU' })
-      if (variants.length > 1) return res.status(409).json({ error: duplicateScanMessage() })
+
+    const productFields = {
+      id: s.products.id,
+      name: s.products.name,
+      sku: s.products.sku,
+      barcode: s.products.barcode,
+      stock: s.products.stock,
+      category: s.products.category,
+      status: s.products.status,
+      sellingPrice: s.products.sellingPrice,
+      netWeight: s.products.netWeight,
+      makingCharge: s.products.makingCharge,
+      pieceRateProduct: s.products.pieceRateProduct,
+      fixedPieceRate: s.products.fixedPieceRate,
+    }
+
+    const replyProduct = (row: any) => {
+      if (row.status && row.status !== 'active') {
+        return res.status(409).json({ error: inactiveProductMessage(row.name, row.status) })
+      }
+      return res.json({
+        data: {
+          ...row,
+          // A product barcode/SKU does not name a variant; the caller resolves
+          // the set (and expands a multi-variant product into one row each).
+          variantId: null,
+          variantTitle: null,
+          variantSku: null,
+          variantBarcode: null,
+          variantSellingPrice: null,
+        },
+      })
+    }
+
+    const replyVariant = async (variant: {
+      id: string
+      productId: string
+      title: string
+      sku: string
+      barcode: string | null
+      stock: number | null
+      sellingPrice: number | null
+    }) => {
       const [parent] = await db!
-        .select({ id: s.products.id, name: s.products.name, sku: s.products.sku, stock: s.products.stock, category: s.products.category, status: s.products.status })
+        .select(productFields)
         .from(s.products)
-        .where(eq(s.products.id, variants[0]!.productId))
+        .where(eq(s.products.id, variant.productId))
         .limit(1)
-      if (!parent) return res.status(404).json({ error: 'No product matches that SKU' })
+      if (!parent) return res.status(404).json({ error: 'No product matches that barcode or SKU' })
       if (parent.status && parent.status !== 'active') {
         return res.status(409).json({ error: inactiveProductMessage(parent.name, parent.status) })
       }
       return res.json({
         data: {
-          id: parent.id,
-          name: parent.name,
-          sku: parent.sku,
-          stock: parent.stock,
-          category: parent.category,
-          variantId: variants[0]!.id,
-          variantTitle: variants[0]!.title,
-          variantSku: variants[0]!.sku,
+          ...parent,
+          variantId: variant.id,
+          variantTitle: variant.title,
+          variantSku: variant.sku,
+          variantBarcode: variant.barcode,
+          variantSellingPrice: variant.sellingPrice,
+          variantStock: variant.stock,
         },
       })
     }
-    if (rows.length > 1) return res.status(409).json({ error: duplicateScanMessage() })
-    const row = rows[0]
-    if (row.status && row.status !== 'active') {
-      return res.status(409).json({ error: inactiveProductMessage(row.name, row.status) })
+
+    // 1. Barcode on a product.
+    const byBarcode = await findProductsByBarcode(db!, code)
+    if (byBarcode.length > 1) return res.status(409).json({ error: duplicateScanMessage() })
+    if (byBarcode.length === 1) {
+      const [full] = await db!
+        .select(productFields)
+        .from(s.products)
+        .where(eq(s.products.id, byBarcode[0]!.id))
+        .limit(1)
+      return replyProduct(
+        full ?? {
+          ...byBarcode[0],
+          sellingPrice: null,
+          netWeight: null,
+          makingCharge: null,
+          pieceRateProduct: null,
+          fixedPieceRate: null,
+        },
+      )
     }
-    res.json({
-      data: {
-        id: row.id,
-        name: row.name,
-        sku: row.sku,
-        stock: row.stock,
-        category: row.category,
-        // A product SKU does not name a variant; the caller resolves the set
-        // (and expands a multi-variant product into one row per variant).
-        variantId: null,
-        variantTitle: null,
-        variantSku: null,
-      },
-    })
+
+    // 2. Barcode on a variant.
+    const variantsByBarcode = await findVariantsByBarcode(db!, code)
+    if (variantsByBarcode.length > 1) return res.status(409).json({ error: duplicateScanMessage() })
+    if (variantsByBarcode.length === 1) return replyVariant(variantsByBarcode[0]!)
+
+    // 3. Exact SKU on a product.
+    const rows = await findProductsBySku(db!, code)
+    if (rows.length > 1) return res.status(409).json({ error: duplicateScanMessage() })
+    if (rows.length === 1) {
+      const [full] = await db!
+        .select(productFields)
+        .from(s.products)
+        .where(eq(s.products.id, rows[0]!.id))
+        .limit(1)
+      return replyProduct(
+        full ?? {
+          ...rows[0],
+          barcode: null,
+          sellingPrice: null,
+          netWeight: null,
+          makingCharge: null,
+          pieceRateProduct: null,
+          fixedPieceRate: null,
+        },
+      )
+    }
+
+    // 4. Exact SKU on a variant.
+    const variants = await db!
+      .select({
+        id: s.productVariants.id,
+        productId: s.productVariants.productId,
+        title: s.productVariants.title,
+        sku: s.productVariants.sku,
+        barcode: s.productVariants.barcode,
+        stock: s.productVariants.stock,
+        sellingPrice: s.productVariants.sellingPrice,
+      })
+      .from(s.productVariants)
+      .where(sql`upper(${s.productVariants.sku}) = upper(${code})`)
+      .limit(2)
+    if (variants.length > 1) return res.status(409).json({ error: duplicateScanMessage() })
+    if (variants.length === 1) return replyVariant(variants[0]!)
+
+    return res.status(404).json({ error: 'No product matches that barcode or SKU' })
   } catch (err) {
     logger.error({ err }, 'product scan lookup failed')
     res.status(500).json({ error: 'Scan lookup failed' })
@@ -1521,6 +1636,7 @@ dbRouter.get('/products/search', async (req, res) => {
       .where(or(
         ilike(s.productVariants.sku, pattern),
         ilike(s.productVariants.title, pattern),
+        ilike(s.productVariants.barcode, pattern),
       ))
     const rows = await db!
       .select()
@@ -1528,6 +1644,7 @@ dbRouter.get('/products/search', async (req, res) => {
       .where(or(
         ilike(s.products.name, pattern),
         ilike(s.products.sku, pattern),
+        ilike(s.products.barcode, pattern),
         inArray(s.products.id, variantMatches),
       ))
       .orderBy(s.products.name)
@@ -7171,15 +7288,10 @@ dbRouter.patch('/products/:id', requireAnyPermission(['products', 'inventory'], 
   if (!requireDb(res)) return
   try {
     const body = sanitize(req.body ?? {}, s.products)
-    if (body.setup !== undefined) {
-      const setup = normalizeProductSetup(body.setup)
-      if (!setup.ok) return res.status(400).json({ error: setup.error })
-      body.setup = setup.setup
-    }
     delete body.id
     // Product identifiers are immutable through a general edit: an existing
-    // SKU is never silently overwritten, and the barcode workflow is gone
-    // (legacy column — never written from here either).
+    // SKU and an existing barcode are never overwritten by an edit. A legacy
+    // row with no barcode gets one minted below, never a replacement.
     delete body.sku
     delete body.barcode
     if (body.stock != null) {
@@ -7195,6 +7307,31 @@ dbRouter.patch('/products/:id', requireAnyPermission(['products', 'inventory'], 
       .where(eq(s.products.id, routeParam(req.params.id)))
       .limit(1)
     if (!existing) return res.status(404).json({ error: 'Not found' })
+
+    // Existing barcodes are permanent. Only a legacy row with no barcode is
+    // given one, so editing never changes a code already printed or stored.
+    if (!normalizeBarcode(existing.barcode)) {
+      body.barcode = await db!.transaction(async (tx) => generateUniqueBarcode(tx))
+    }
+
+    if (body.setup !== undefined) {
+      // A partial setup payload (older client, compact dialog) must keep the
+      // setup fields it did not send instead of resetting them to defaults.
+      let rawSetup = body.setup
+      if (
+        rawSetup &&
+        typeof rawSetup === 'object' &&
+        !Array.isArray(rawSetup) &&
+        existing.setup &&
+        typeof existing.setup === 'object' &&
+        !Array.isArray(existing.setup)
+      ) {
+        rawSetup = { ...(existing.setup as Record<string, unknown>), ...(rawSetup as Record<string, unknown>) }
+      }
+      const setup = normalizeProductSetup(rawSetup)
+      if (!setup.ok) return res.status(400).json({ error: setup.error })
+      body.setup = setup.setup
+    }
 
     // Collection/category association. Only touched when the request carries
     // it, so an unrelated edit (status, image, price) never re-links a product.
@@ -7469,8 +7606,15 @@ dbRouter.post('/products', requireAnyPermission(['products', 'inventory'], 'crea
       body.pieceRateProduct = true
       body.silverRate = null
     }
-    // Barcodes are gone: never write the legacy column from a create.
+    // Barcode: a client may send the value the Add Product form previewed;
+    // the server validates it and claims it under a lock. Absent → the server
+    // mints a fresh Code 128 value inside the create transaction.
+    const requestedBarcode = normalizeBarcode(body.barcode)
     delete body.barcode
+    if (requestedBarcode) {
+      const barcodeError = barcodeFormatError(requestedBarcode)
+      if (barcodeError) return res.status(400).json({ error: barcodeError })
+    }
     if (requestedSku) body.sku = requestedSku
     else delete body.sku
 
@@ -7515,7 +7659,20 @@ dbRouter.post('/products', requireAnyPermission(['products', 'inventory'], 'crea
         )
       }
 
-      const [created] = await tx.insert(s.products).values({ ...body, sku } as never).returning()
+      // Concurrency-safe barcode: a stated (previewed/regenerated) barcode is
+      // claimed under a per-code lock and checked against products AND
+      // variants; an absent one is minted under the global barcode lock. The
+      // partial unique indexes are the final backstop.
+      let barcode: string
+      if (requestedBarcode) {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`barcode:claim:${requestedBarcode.toUpperCase()}`}))`)
+        if (await barcodeInUse(tx, requestedBarcode)) throw new Error(duplicateBarcodeMessage(requestedBarcode))
+        barcode = requestedBarcode
+      } else {
+        barcode = await generateUniqueBarcode(tx)
+      }
+
+      const [created] = await tx.insert(s.products).values({ ...body, sku, barcode } as never).returning()
       if (openingQty > 0 && created.sku) {
         await applyStockMovement({
           sku: String(created.sku),
@@ -7536,6 +7693,7 @@ dbRouter.post('/products', requireAnyPermission(['products', 'inventory'], 'crea
     const msg = errorText(err)
     logger.error({ err }, 'product create failed')
     if (msg.includes('SKU already exists')) return res.status(409).json({ error: msg })
+    if (/barcode/i.test(msg)) return res.status(409).json({ error: msg })
     res.status(400).json({ error: msg.includes('duplicate') ? 'A product with that SKU already exists' : 'Failed to create product' })
   }
 })
@@ -7576,7 +7734,7 @@ dbRouter.put('/products/:id/variants', requireAnyPermission(['products', 'invent
   const { options, variants } = parsed.data
   try {
     const [product] = await db!
-      .select({ id: s.products.id, sku: s.products.sku, stock: s.products.stock, shopifyId: s.products.shopifyId, sellingPrice: s.products.sellingPrice })
+      .select({ id: s.products.id, sku: s.products.sku, stock: s.products.stock, shopifyId: s.products.shopifyId, sellingPrice: s.products.sellingPrice, trackInventory: s.products.trackInventory, silverRate: s.products.silverRate, gst: s.products.gst })
       .from(s.products)
       .where(eq(s.products.id, routeParam(req.params.id)))
       .limit(1)
@@ -7601,10 +7759,9 @@ dbRouter.put('/products/:id/variants', requireAnyPermission(['products', 'invent
     if (skuClash) return res.status(400).json({ error: `SKU ${skuClash.sku} is already used by another product`, field: 'sku' })
     const newSum = variants.reduce((a, v) => a + Math.max(0, Math.floor(v.stock)), 0)
 
-    // The barcode workflow is removed from the app, but the legacy column is
-    // still what the Shopify sync reads for existing variants. A replace-all
-    // save must not wipe it: keep each row's stored barcode, keyed by variant
-    // id first (stable across re-ordering) and by SKU as the fallback.
+    // Keep each existing variant's barcode (keyed by variant id first, stable
+    // across re-ordering, and by SKU as the fallback). Only a row that has no
+    // barcode yet is minted a fresh unique one below — never a replacement.
     const prevVariants = await db!
       .select({
         id: s.productVariants.id,
@@ -7655,28 +7812,48 @@ dbRouter.put('/products/:id/variants', requireAnyPermission(['products', 'invent
     // replace is about to write.
     const roundMoney = (value: number) => Math.round(value * 100) / 100
     const basePrice = Number(product.sellingPrice ?? 0) || 0
+    const silverRate = Number(product.silverRate ?? 0) || 0
+    const gstRate = Number(product.gst ?? 0) || 0
     const planned = variants.map((v) => {
       const id = v.id?.trim() || randomUUID()
       const skuKey = v.sku.trim().toUpperCase()
       const defaultRow = isDefaultVariantRow(v.title, v.optionValues)
       const previousAddOn = (v.id?.trim() ? prevAddOnById.get(v.id.trim()) : undefined) ?? prevAddOnBySku.get(skuKey)
       const previousPrice = (v.id?.trim() ? prevPriceById.get(v.id.trim()) : undefined) ?? prevPriceBySku.get(skuKey)
-      // The dialog now sends BOTH fields. The explicit delta always wins;
-      // rows saved before the column existed fall back to the stored add-on.
-      const legacyAddOn = v.sellingPrice ?? previousPrice
-      const addOn = defaultRow
-        ? 0
-        : v.priceAdjustment != null
+      // A row with its own making charge is priced independently from its own
+      // weight, making charge, silver rate and GST: the variant price is never
+      // copied from the parent or clamped to it. Legacy rows keep the add-on.
+      const independent = !defaultRow && v.makingCharge != null
+      const weight = v.grossWeight != null ? Number(v.grossWeight) : null
+      const making = v.makingCharge != null ? Number(v.makingCharge) : null
+      let effectivePrice: number
+      let addOn: number
+      if (defaultRow) {
+        effectivePrice = roundMoney(Number(v.sellingPrice ?? previousPrice ?? basePrice) || 0)
+        addOn = 0
+      } else if (independent) {
+        const computed =
+          weight != null && weight > 0 && silverRate > 0
+            ? roundMoney((silverRate + (making ?? 0)) * weight * (1 + gstRate / 100))
+            : null
+        effectivePrice = roundMoney(Number(computed ?? v.sellingPrice ?? previousPrice ?? basePrice) || 0)
+        // Kept for older readers only; billing and Shopify read the effective
+        // price of an independently priced row.
+        addOn = Math.max(0, roundMoney(effectivePrice - basePrice))
+      } else {
+        // The dialog now sends BOTH fields. The explicit delta always wins;
+        // rows saved before the column existed fall back to the stored add-on.
+        const legacyAddOn = v.sellingPrice ?? previousPrice
+        addOn = v.priceAdjustment != null
           ? Math.max(0, roundMoney(Number(v.priceAdjustment) || 0))
           : previousAddOn != null
             ? Math.max(0, roundMoney(Number(previousAddOn) || 0))
             : Math.max(0, roundMoney(Number(legacyAddOn) || 0))
-      // selling_price is the EFFECTIVE GST-inclusive price on real rows: the
-      // GST-inclusive base plus the ex-GST add-on put back with 3% GST. A
-      // Default-Title mirror keeps its legacy absolute value (the base alone).
-      const effectivePrice = defaultRow
-        ? roundMoney(Number(v.sellingPrice ?? previousPrice ?? basePrice) || 0)
-        : roundMoney(basePrice + addOn * (1 + SALES_GST_RATE / 100))
+        // selling_price is the EFFECTIVE GST-inclusive price on real rows: the
+        // GST-inclusive base plus the ex-GST add-on put back with 3% GST. A
+        // Default-Title mirror keeps its legacy absolute value (the base alone).
+        effectivePrice = roundMoney(basePrice + addOn * (1 + SALES_GST_RATE / 100))
+      }
       return {
         id,
         productId: product.id,
@@ -7688,7 +7865,8 @@ dbRouter.put('/products/:id/variants', requireAnyPermission(['products', 'invent
         priceAdjustment: addOn,
         compareAtPrice: v.compareAtPrice ?? null,
         costPrice: v.costPrice ?? null,
-        grossWeight: v.grossWeight ?? null,
+        grossWeight: weight,
+        makingCharge: independent ? making : null,
         stock: Math.max(0, Math.floor(v.stock)),
         reorderLevel: v.reorderLevel ?? null,
         status: v.status ?? 'active',
@@ -7699,6 +7877,23 @@ dbRouter.put('/products/:id/variants', requireAnyPermission(['products', 'invent
     await db!.transaction(async (tx) => {
       await tx.delete(s.productVariants).where(eq(s.productVariants.productId, product.id))
       if (planned.length > 0) {
+        // Every stock-tracked product's variants get their own unique barcode.
+        // Existing values are kept unchanged; only missing ones are minted.
+        const trackInventory = product.trackInventory !== false
+        const taken = new Set<string>()
+        for (const row of planned) {
+          const preserved = normalizeBarcode(row.barcode)
+          if (preserved && !taken.has(preserved.toUpperCase())) {
+            row.barcode = preserved
+            taken.add(preserved.toUpperCase())
+          } else if (trackInventory) {
+            const minted = await generateUniqueBarcode(tx, taken)
+            row.barcode = minted
+            taken.add(minted.toUpperCase())
+          } else {
+            row.barcode = null
+          }
+        }
         await tx.insert(s.productVariants).values(planned)
       }
       await tx
@@ -8103,6 +8298,16 @@ for (const [name, table] of Object.entries(resources)) {
         if (message) return res.status(400).json({ error: message })
       }
       if (name === 'products') {
+        // Keep the deleted product's SKU number consumed forever.
+        if (existing.sku) {
+          await recordActivity({
+            action: 'SKU retired',
+            module: 'inventory',
+            entity: String(existing.name ?? existing.sku),
+            details: String(existing.sku),
+            ...actorFromRequest(req),
+          })
+        }
         await db!.delete(s.productVariants).where(eq(s.productVariants.productId, routeParam(req.params.id)))
       }
       await db!.delete(table).where(eq(table.id, routeParam(req.params.id)))
@@ -8166,7 +8371,7 @@ dbRouter.get('/search', async (req, res) => {
     const escaped = q.replace(/[%_]/g, (ch) => `\\${ch}`)
     const like = `%${escaped}%`
     const [products, customers, invoices, suppliers, salesOrders, purchaseInvoices, payments] = await Promise.all([
-      db!.select().from(s.products).where(ilike(s.products.name, like)).limit(8),
+      db!.select().from(s.products).where(or(ilike(s.products.name, like), ilike(s.products.sku, like), ilike(s.products.barcode, like))).limit(8),
       db!.select().from(s.customers).where(ilike(s.customers.name, like)).limit(8),
       db!.select().from(s.salesInvoices).where(ilike(s.salesInvoices.number, like)).limit(8),
       db!.select().from(s.suppliers).where(ilike(s.suppliers.name, like)).limit(8),

@@ -301,7 +301,9 @@ export default function PurchaseEntryPage() {
   // bill deleted on Purchase Invoice is gone from the report and its totals.
   useEffect(() => {
     if (panel !== 'report') return
-    void refresh(false)
+    queueMicrotask(() => {
+      void refresh(false)
+    })
   }, [panel, refresh])
 
   useEffect(() => {

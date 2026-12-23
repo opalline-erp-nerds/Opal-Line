@@ -22,7 +22,7 @@ export const appTableFeatures = tableFeatures({
   filteredRowModel: createFilteredRowModel(),
   sortFns,
   filterFns,
-  columnMeta: {} as { align?: 'left' | 'right' | 'center'; headerClassName?: string },
+  columnMeta: {} as { align?: 'left' | 'right' | 'center'; headerClassName?: string; cellClassName?: string },
 })
 
 export type AppTableFeatures = typeof appTableFeatures

@@ -404,7 +404,7 @@
     [class~='hover:bg-emerald-700'],
     [class~='hover:bg-green-600'],
     [class~='hover:bg-green-700']
-  ):hover:not(:disabled):not([aria-disabled='true']):not([data-disabled]) {
+  ):hover:not(.product-view-page *):not(:disabled):not([aria-disabled='true']):not([data-disabled]) {
     background-color: #e6f2ef !important;
     color: #17584a !important;
   }
@@ -420,9 +420,9 @@
     [class~='hover:bg-emerald-100'],
     [class~='hover:bg-green-50'],
     [class~='hover:bg-green-100']
-  ):hover:not(:disabled):not([aria-disabled='true']):not([data-disabled]),
+  ):hover:not(.product-view-page *):not(:disabled):not([aria-disabled='true']):not([data-disabled]),
   aside nav a:hover:not([class~='bg-sidebar-active']):not([aria-disabled='true']):not([data-disabled]),
-  :is([role='tab'], [aria-pressed], [aria-selected]):not([data-state='active']):not([aria-pressed='true']):not([aria-selected='true']):not([role='option']):not([role='menuitem']):not([role='menuitemcheckbox']):not([role='menuitemradio']):hover:not(:disabled):not([aria-disabled='true']):not([data-disabled]) {
+  :is([role='tab'], [aria-pressed], [aria-selected]):not(.product-view-tab):not(.product-view-page *):not([data-state='active']):not([aria-pressed='true']):not([aria-selected='true']):not([role='option']):not([role='menuitem']):not([role='menuitemcheckbox']):not([role='menuitemradio']):hover:not(:disabled):not([aria-disabled='true']):not([data-disabled]) {
     background-color: #e6f2ef !important;
     color: #17584a !important;
   }
@@ -479,7 +479,7 @@
     [tabindex]:not([tabindex='-1']):not(input):not(textarea):not(select),
     [class~='cursor-pointer']:not(input):not(select):not(textarea),
     tbody tr
-  ):not([role='switch']):not(:disabled):not([aria-disabled='true']):not([data-disabled]):active {
+  ):not(.product-view-page *):not([role='switch']):not(:disabled):not([aria-disabled='true']):not([data-disabled]):active {
     background-color: #1f6e5c !important;
     color: #ffffff !important;
   }
@@ -500,9 +500,9 @@
     [class~='hover:bg-green-100'],
     [class~='hover:bg-green-600'],
     [class~='hover:bg-green-700']
-  ):hover:not(:disabled) *,
+  ):hover:not(.product-view-page *):not(:disabled) *,
   aside nav a:hover *,
-  :is([role='tab'], [aria-pressed], [aria-selected]):not([data-state='active']):hover *,
+  :is([role='tab'], [aria-pressed], [aria-selected]):not(.product-view-tab):not(.product-view-page *):not([data-state='active']):hover *,
   :is(
     [role='option'],
     [role='menuitem'],
@@ -542,9 +542,9 @@
     [role='checkbox'][data-state='checked'],
     a[href],
     tr
-  ):not(:disabled):not([aria-disabled='true']):not([data-disabled]),
-  [class~='data-[state=active]:bg-card'][data-state='active'],
-  [class~='data-[state=active]:bg-transparent'][data-state='active'] {
+  ):not(.product-view-tab):not(:disabled):not([aria-disabled='true']):not([data-disabled]),
+  [class~='data-[state=active]:bg-card'][data-state='active']:not(.product-view-tab),
+  [class~='data-[state=active]:bg-transparent'][data-state='active']:not(.product-view-tab) {
     background-color: #1f6e5c !important;
     color: #ffffff !important;
   }
@@ -568,9 +568,9 @@
     [role='checkbox'][data-state='checked'],
     a[href],
     tr
-  ):not(:disabled):not([aria-disabled='true']):not([data-disabled]) *,
-  [class~='data-[state=active]:bg-card'][data-state='active'] *,
-  [class~='data-[state=active]:bg-transparent'][data-state='active'] * {
+  ):not(.product-view-tab):not(:disabled):not([aria-disabled='true']):not([data-disabled]) *,
+  [class~='data-[state=active]:bg-card'][data-state='active']:not(.product-view-tab) *,
+  [class~='data-[state=active]:bg-transparent'][data-state='active']:not(.product-view-tab) * {
     color: inherit !important;
   }
 
@@ -590,7 +590,7 @@
     [class~='hover:bg-green-100'],
     [class~='hover:bg-green-600'],
     [class~='hover:bg-green-700']
-  ):hover :is([class~='group-hover:text-primary-700'], svg, svg *),
+  ):hover:not(.product-view-page *) :is([class~='group-hover:text-primary-700'], svg, svg *),
   html.dark aside nav a.group:hover,
   html.dark aside nav a.group:hover :is([class~='group-hover:text-primary-700'], svg, svg *),
   html.dark .group:hover :is(
@@ -601,12 +601,12 @@
     [class~='hover:bg-primary-200'],
     [class~='hover:bg-primary-600'],
     [class~='hover:bg-primary-700']
-  ) :is([class~='group-hover:text-primary-700'], svg, svg *) {
+  ):not(.product-view-page *) :is([class~='group-hover:text-primary-700'], svg, svg *) {
     color: var(--hover-tint-foreground) !important;
   }
 
   /* Hover borders fade to a quiet emerald ring in both modes. */
-  :is([class~='hover:border-primary-200'], [class~='hover:border-primary-300']):hover {
+  :is([class~='hover:border-primary-200'], [class~='hover:border-primary-300']):hover:not(.product-view-page *) {
     border-color: var(--hover-border) !important;
   }
 
@@ -943,7 +943,7 @@ input[type='radio'] {
     [tabindex]:not([tabindex='-1']):not(input):not(textarea):not(select),
     [class~='cursor-pointer']:not(input):not(select):not(textarea),
     tbody tr
-  ):not([role='switch']):not(:disabled):not([aria-disabled='true']):not([data-disabled]):not([aria-current='page']):not([aria-selected='true']):not([aria-pressed='true']):not([data-state='active']):not([data-state='checked']):not([data-state='selected']):not([class~='bg-sidebar-active']):hover {
+  ):not(.product-view-tab):not(.product-view-page *):not([role='switch']):not(:disabled):not([aria-disabled='true']):not([data-disabled]):not([aria-current='page']):not([aria-selected='true']):not([aria-pressed='true']):not([data-state='active']):not([data-state='checked']):not([data-state='selected']):not([class~='bg-sidebar-active']):hover {
     background-color: #e6f2ef !important;
     color: #17584a !important;
   }
@@ -963,7 +963,7 @@ input[type='radio'] {
     [tabindex]:not([tabindex='-1']):not(input):not(textarea):not(select),
     [class~='cursor-pointer']:not(input):not(select):not(textarea),
     tbody tr
-  ):not([role='switch']):not(:disabled):not([aria-disabled='true']):not([data-disabled]):not([aria-current='page']):not([aria-selected='true']):not([aria-pressed='true']):not([data-state='active']):not([data-state='checked']):not([data-state='selected']):not([class~='bg-sidebar-active']):hover * {
+  ):not(.product-view-tab):not(.product-view-page *):not([role='switch']):not(:disabled):not([aria-disabled='true']):not([data-disabled]):not([aria-current='page']):not([aria-selected='true']):not([aria-pressed='true']):not([data-state='active']):not([data-state='checked']):not([data-state='selected']):not([class~='bg-sidebar-active']):hover * {
     color: inherit !important;
   }
 
@@ -980,7 +980,7 @@ input[type='radio'] {
     [role='checkbox'][aria-checked='true'],
     button[aria-pressed='true'],
     tr[data-state='selected']
-  ):not(:disabled):not([aria-disabled='true']):not([data-disabled]) {
+  ):not(.product-view-tab):not(:disabled):not([aria-disabled='true']):not([data-disabled]) {
     background-color: #1f6e5c !important;
     color: #ffffff !important;
   }
@@ -998,7 +998,7 @@ input[type='radio'] {
     [role='checkbox'][aria-checked='true'],
     button[aria-pressed='true'],
     tr[data-state='selected']
-  ):not(:disabled):not([aria-disabled='true']):not([data-disabled]) * {
+  ):not(.product-view-tab):not(:disabled):not([aria-disabled='true']):not([data-disabled]) * {
     color: inherit !important;
   }
 
@@ -1017,7 +1017,7 @@ input[type='radio'] {
     [tabindex]:not([tabindex='-1']):not(input):not(textarea):not(select),
     [class~='cursor-pointer']:not(input):not(select):not(textarea),
     tbody tr
-  ):not([role='switch']):not(:disabled):not([aria-disabled='true']):not([data-disabled]):active {
+  ):not(.product-view-page *):not([role='switch']):not(:disabled):not([aria-disabled='true']):not([data-disabled]):active {
     background-color: #1f6e5c !important;
     color: #ffffff !important;
   }
@@ -1037,7 +1037,88 @@ input[type='radio'] {
     [tabindex]:not([tabindex='-1']):not(input):not(textarea):not(select),
     [class~='cursor-pointer']:not(input):not(select):not(textarea),
     tbody tr
-  ):not([role='switch']):not(:disabled):not([aria-disabled='true']):not([data-disabled]):active * {
+  ):not(.product-view-page *):not([role='switch']):not(:disabled):not([aria-disabled='true']):not([data-disabled]):active * {
     color: inherit !important;
+  }
+
+  /* Product view: hover changes background only. Text colour stays put. */
+  html body .product-view-page .product-view-tabs button[role='tab'],
+  html body .product-view-page .product-view-tabs button[role='tab']:focus-visible {
+    transition: none !important;
+    background-color: hsl(var(--card)) !important;
+    color: hsl(var(--foreground)) !important;
+    border-color: hsl(var(--border)) !important;
+  }
+  html body .product-view-page .product-view-tabs button[role='tab'] * {
+    color: inherit !important;
+  }
+  html body .product-view-page .product-view-tabs button[role='tab']:hover {
+    transition: none !important;
+    background-color: hsl(var(--muted)) !important;
+    color: hsl(var(--foreground)) !important;
+    border-color: hsl(var(--border)) !important;
+  }
+  html body .product-view-page .product-view-tabs button[role='tab'][data-state='active'],
+  html body .product-view-page .product-view-tabs button[role='tab'][data-state='active']:hover,
+  html body .product-view-page .product-view-tabs button[role='tab'][aria-selected='true'],
+  html body .product-view-page .product-view-tabs button[role='tab'][aria-selected='true']:hover {
+    background-color: hsl(var(--muted)) !important;
+    color: hsl(var(--foreground)) !important;
+    border-color: hsl(var(--foreground) / 0.4) !important;
+  }
+
+  html body .product-view-page :is(button, a, [role='tab'], tbody tr, tbody tr *),
+  html body .product-view-page :is(button, a, [role='tab'], tbody tr, tbody tr *):hover {
+    transition: none !important;
+  }
+  html body .product-view-page button:not(.bg-primary):not([class~='bg-primary']),
+  html body .product-view-page a {
+    color: hsl(var(--foreground)) !important;
+  }
+  html body .product-view-page button:not(.bg-primary):not([class~='bg-primary']):hover,
+  html body .product-view-page a:hover {
+    background-color: hsl(var(--muted)) !important;
+    color: hsl(var(--foreground)) !important;
+    border-color: hsl(var(--border)) !important;
+  }
+  html body .product-view-page button:hover *,
+  html body .product-view-page a:hover * {
+    color: inherit !important;
+  }
+  html body .product-view-page button.bg-primary,
+  html body .product-view-page button[class~='bg-primary'],
+  html body .product-view-page button.bg-primary:hover,
+  html body .product-view-page button[class~='bg-primary']:hover,
+  html body .product-view-page button.bg-primary *,
+  html body .product-view-page button[class~='bg-primary'] * {
+    color: #ffffff !important;
+  }
+  html body .product-view-page button.bg-primary:hover,
+  html body .product-view-page button[class~='bg-primary']:hover {
+    background-color: hsl(var(--primary) / 0.82) !important;
+  }
+  html body .product-view-page tbody tr:hover {
+    background-color: hsl(var(--muted)) !important;
+  }
+  html.dark body .product-view-page,
+  html.dark body .product-view-page *:not(.text-red-600):not(.text-red-400):not(.text-amber-600):not(.text-success-700),
+  html.dark body .product-view-page button:not(.bg-primary):not([class~='bg-primary']),
+  html.dark body .product-view-page button:not(.bg-primary):not([class~='bg-primary']):hover,
+  html.dark body .product-view-page .product-view-tabs button[role='tab'],
+  html.dark body .product-view-page .product-view-tabs button[role='tab']:hover,
+  html.dark body .product-view-page .product-view-tabs button[role='tab'][data-state='active'],
+  html.dark body .product-view-page svg,
+  html.dark body .product-view-page svg * {
+    color: #ffffff !important;
+  }
+  html.dark body .product-view-page .text-red-600,
+  html.dark body .product-view-page .text-red-400 {
+    color: hsl(var(--destructive)) !important;
+  }
+  html.dark body .product-view-page .text-amber-600 {
+    color: #f59e0b !important;
+  }
+  html.dark body .product-view-page .text-success-700 {
+    color: #34d399 !important;
   }
 }

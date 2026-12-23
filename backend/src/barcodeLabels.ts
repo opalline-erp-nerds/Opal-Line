@@ -7,6 +7,8 @@ import { logger } from './logger'
 export interface ProductLabel {
   name: string
   sku: string
+  /** Generated Code 128 barcode value; preferred payload for scanning. */
+  barcode?: string
   price: number
   weight?: number
   category?: string
@@ -535,6 +537,7 @@ function mapRow(p: any): ProductLabel {
   return {
     name: p.name || 'Product',
     sku: p.sku || '',
+    barcode: p.barcode || undefined,
     price: Number(p.selling_price || 0),
     weight: Number(p.net_weight || 0),
     category: p.category || undefined,
@@ -552,7 +555,7 @@ export async function fetchProductLabels(productIds: string[]): Promise<ProductL
       // `id` must come back: the rows are re-keyed by it below to keep the
       // caller's order, and without it every lookup misses and the export
       // reports "Products not found" for products that ARE in the catalogue.
-      `SELECT id, name, sku, selling_price, net_weight, category, collection, hsn, huid FROM products WHERE id = ANY($1)`,
+      `SELECT id, name, sku, barcode, selling_price, net_weight, category, collection, hsn, huid FROM products WHERE id = ANY($1)`,
       [productIds]
     )
     // Preserve the caller's order — the printed sheet should match the order the
@@ -571,7 +574,7 @@ export async function fetchAllProductLabels(): Promise<ProductLabel[]> {
   if (!client) return []
   try {
     const products = await client.unsafe(
-      `SELECT name, sku, selling_price, net_weight, category, collection, hsn, huid FROM products ORDER BY name`
+      `SELECT name, sku, barcode, selling_price, net_weight, category, collection, hsn, huid FROM products ORDER BY name`
     )
     return products.map(mapRow)
   } catch (err) {
@@ -589,13 +592,22 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 /**
- * The identifier a label encodes. QR labels ALWAYS encode the product's SKU
- * (e.g. `OL-RNG-001`) — barcodes were removed from the product workflow, so
- * the SKU is the single scannable identity and scanning one resolves the
- * product through an exact SKU match.
+ * The printed code line: the product SKU (e.g. `OL-RNG-001`). The scannable
+ * payload is chosen separately by labelScanPayload so an existing barcode is
+ * used when present and a legacy product without one still prints a usable
+ * SKU symbol.
  */
 export function labelCode(product: Pick<ProductLabel, 'sku'>): string {
   return (product.sku ?? '').trim()
+}
+
+/**
+ * What a printable symbol (QR in preview/PDF, Code 128 in ZPL) encodes: the
+ * product's generated barcode when it has one, otherwise its SKU. The scan
+ * endpoint resolves both exactly.
+ */
+export function labelScanPayload(product: Pick<ProductLabel, 'sku' | 'barcode'>): string {
+  return (product.barcode ?? '').trim() || (product.sku ?? '').trim()
 }
 
 /**
@@ -1054,7 +1066,7 @@ export async function generateLabelsPDF(
   const qrBuffers: (Buffer | null)[] = []
   if (resolved.showQR && qrSizeMm > 0) {
     for (const product of expanded) {
-      const code = labelCode(product)
+      const code = labelScanPayload(product)
       qrBuffers.push(code ? await generateLabelQrBuffer(code, qrSizeMm) : null)
     }
   }

@@ -1,8 +1,8 @@
 // Safe ZPL (Zebra Programming Language) label renderer.
 //
-// The recorded reference labels use Zebra ZPL at 203 dpi (8 dots/mm) and print
-// a QR symbol with `^BQN` encoding the product code. This module reproduces that
-// command set for the four physical sizes.
+// Thermal labels print a Code 128 linear barcode with `^BCN` carrying the
+// product/variant barcode value (falling back to the SKU for legacy rows), plus
+// the reference text layout at 203 dpi (8 dots/mm).
 //
 // Safety properties:
 //  - one `^XA … ^XZ` block per physical label, so labels can never be clipped or
@@ -16,7 +16,7 @@
 // port — the caller decides how to deliver it (file download for a ZPL-capable
 // printer / print server), so a browser can never be asked to open a socket.
 
-import { labelCode, LABEL_PRESETS, labelDesignFor, designFieldTexts, fitDesignField, fieldMaxWidthMm, type LabelDesign, type ProductLabel } from './barcodeLabels'
+import { labelCode, labelScanPayload, LABEL_PRESETS, labelDesignFor, designFieldTexts, fitDesignField, fieldMaxWidthMm, type LabelDesign, type ProductLabel } from './barcodeLabels'
 
 export const ZPL_DOTS_PER_MM = 8
 export const ZPL_MAX_MM = 200
@@ -171,17 +171,15 @@ function zplDesignLabel(product: ZplLabelInput, options: ZplOptions, design: Lab
     )
   }
 
-  const code = labelCode(product)
-  if (showQR && code) {
-    // `^FT` + `^BQN` are emitted verbatim from the reference stream: the
-    // printer applies its own quiet-zone anchoring, which is exactly what the
-    // supplied samples show, so ZPL output lands where the reference does.
-    // The symbol ALWAYS encodes the SKU — barcodes were removed from the
-    // product workflow.
+  const payload = labelScanPayload(product)
+  if (showQR && payload) {
+    // Code 128 linear barcode in the symbol slot. The payload is the generated
+    // barcode when present, otherwise the SKU (legacy rows).
+    const barHeight = Math.max(20, mmToDots(design.qr.size) - 20)
     lines.push(
-      `^FT${mmToDots(design.qr.x)},${mmToDots(design.qr.bottom)}^BQN,2,${design.qr.magnification}`,
+      `^FT${mmToDots(design.qr.x)},${mmToDots(design.qr.bottom)}^BCN,${barHeight},Y,N,N`,
     )
-    lines.push(`^FH\\^FDLA,${code}^FS`)
+    lines.push(`^FH\\^FD${zplEscape(payload)}^FS`)
   }
 
   lines.push(`^PQ${copies},0,1,Y`)
@@ -200,6 +198,7 @@ export function zplLabel(product: ZplLabelInput, options: ZplOptions): string | 
   const g = computeGeometry(options.width, options.height)
   const copies = Math.min(Math.max(Math.floor(options.copies ?? 1) || 1, 1), 999)
   const code = zplEscape(labelCode(product))
+  const payload = zplEscape(labelScanPayload(product))
   const brand = options.showBrand === false ? '' : zplEscape((options.brand ?? 'Opal Line').trim())
   const name = zplEscape(product.name || 'Product')
 
@@ -238,12 +237,12 @@ export function zplLabel(product: ZplLabelInput, options: ZplOptions): string | 
     lines.push(`^FT${g.pad},${y}^A0N,${g.codeFont},${g.codeFont}^FH\\^FD${zplEscape(product.category)}^FS`)
   }
 
-  // Scannable symbol, bottom-right (reference placement). Always a QR code
-  // carrying the SKU.
-  if (code) {
-    const mag = Math.min(10, Math.max(2, Math.floor(g.qrSize / 30)))
-    lines.push(`^FT${g.qrX},${g.qrY + g.qrSize}^BQN,2,${mag}`)
-    lines.push(`^FH\\^FDLA,${code}^FS`)
+  // Scannable Code 128 barcode, bottom-right (reference placement). Carries
+  // the generated barcode, or the SKU for legacy rows.
+  if (payload) {
+    const barH = Math.max(20, g.qrSize - 12)
+    lines.push(`^FT${g.qrX},${g.qrY + g.qrSize}^BCN,${barH},Y,N,N`)
+    lines.push(`^FH\\^FD${payload}^FS`)
   }
 
   lines.push(`^PQ${copies},0,1,Y`)

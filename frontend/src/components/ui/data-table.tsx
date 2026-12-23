@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { createPortal } from 'react-dom'
 import {
   flexRender,
   useTable,
@@ -30,6 +31,14 @@ interface DataTableProps<TData extends RowData> {
   className?: string
   /** Extra classes for the table's scroll container (used when the table fills its parent). */
   tableContainerClassName?: string
+  /** Extra classes for the `<table>` itself, e.g. `table-fixed` to fit columns without horizontal scroll. */
+  tableClassName?: string
+  /** Extra classes applied to every header cell. */
+  headClassName?: string
+  /** Extra classes applied to every body cell. */
+  cellClassName?: string
+  /** When set, the Columns button is rendered into this element instead of above the table. */
+  columnsPortal?: HTMLElement | null
   initialVisibility?: ColumnVisibilityState
   /** Controlled visibility (persisted per page). Overrides internal state when provided. */
   columnVisibility?: ColumnVisibilityState
@@ -59,6 +68,10 @@ function DataTableInner<TData extends RowData>({
   emptyMessage = 'No records found',
   className,
   tableContainerClassName,
+  tableClassName,
+  headClassName,
+  cellClassName,
+  columnsPortal,
   initialVisibility,
   columnVisibility: controlledVisibility,
   onColumnVisibilityChange,
@@ -99,58 +112,65 @@ function DataTableInner<TData extends RowData>({
   })
 
   const hasHidableColumns = table.getAllLeafColumns().filter((c) => c.getCanHide()).length > 2
+  const columnsMenu = hasHidableColumns ? (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button variant="outline" size="sm" className="gap-1.5">
+          <Settings2 className="h-3.5 w-3.5" /> Columns
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="max-h-72 w-52 overflow-y-auto">
+        <DropdownMenuLabel className="text-xs">Show columns</DropdownMenuLabel>
+        <DropdownMenuSeparator />
+        {table
+          .getAllLeafColumns()
+          .filter((c) => c.getCanHide())
+          .map((column) => {
+            const visible = column.getIsVisible()
+            return (
+              <DropdownMenuItem
+                key={column.id}
+                role="menuitemcheckbox"
+                aria-checked={visible}
+                onSelect={(e) => {
+                  e.preventDefault()
+                  column.toggleVisibility(!visible)
+                }}
+                className="gap-2 text-xs"
+              >
+                <span
+                  className={cn(
+                    'h-2 w-2 shrink-0 rounded-full border',
+                    visible ? 'border-[#1f6e5c] bg-[#1f6e5c]' : 'border-muted-foreground/40 bg-transparent',
+                  )}
+                />
+                <span className="truncate">
+                  {typeof column.columnDef.header === 'string' ? column.columnDef.header : column.id}
+                </span>
+              </DropdownMenuItem>
+            )
+          })}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  ) : null
 
   return (
     <div className={cn('w-full min-w-0', className)}>
-      {hasHidableColumns && (
+      {columnsMenu && columnsPortal ? createPortal(columnsMenu, columnsPortal) : null}
+      {columnsMenu && columnsPortal === undefined ? (
         <div className="mb-2 flex shrink-0 justify-end">
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button variant="outline" size="sm" className="gap-1.5">
-                <Settings2 className="h-3.5 w-3.5" /> Columns
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="max-h-72 w-52 overflow-y-auto">
-              <DropdownMenuLabel className="text-xs">Show columns</DropdownMenuLabel>
-              <DropdownMenuSeparator />
-              {table
-                .getAllLeafColumns()
-                .filter((c) => c.getCanHide())
-                .map((column) => {
-                  const visible = column.getIsVisible()
-                  return (
-                    <DropdownMenuItem
-                      key={column.id}
-                      role="menuitemcheckbox"
-                      aria-checked={visible}
-                      onSelect={(e) => {
-                        e.preventDefault()
-                        column.toggleVisibility(!visible)
-                      }}
-                      className="gap-2 text-xs"
-                    >
-                      <span
-                        className={cn(
-                          'h-2 w-2 shrink-0 rounded-full border',
-                          visible ? 'border-[#1f6e5c] bg-[#1f6e5c]' : 'border-muted-foreground/40 bg-transparent',
-                        )}
-                      />
-                      <span className="truncate">
-                        {typeof column.columnDef.header === 'string' ? column.columnDef.header : column.id}
-                      </span>
-                    </DropdownMenuItem>
-                  )
-                })}
-            </DropdownMenuContent>
-          </DropdownMenu>
+          {columnsMenu}
         </div>
-      )}
-      <Table containerClassName={tableContainerClassName ?? (stickyHeader ? 'max-h-[420px]' : undefined)}>
+      ) : null}
+      <Table
+        className={tableClassName}
+        containerClassName={tableContainerClassName ?? (stickyHeader ? 'max-h-[420px]' : undefined)}
+      >
         <TableHeader className={stickyHeader ? 'sticky top-0 z-10 [&_th]:sticky [&_th]:top-0 [&_th]:z-10 [&_th]:bg-muted' : undefined}>
           {table.getHeaderGroups().map((headerGroup) => (
             <TableRow key={headerGroup.id} className={cn('hover:bg-muted/30', stickyHeader ? 'bg-muted' : 'bg-muted/30')}>
               {onSelectionChange && (
-                <TableHead className="w-10">
+                <TableHead className={cn('w-10', headClassName)}>
                   <input
                     type="checkbox"
                     className="cursor-pointer"
@@ -165,7 +185,7 @@ function DataTableInner<TData extends RowData>({
                 const canSort = header.column.getCanSort()
                 const sorted = header.column.getIsSorted()
                 return (
-                  <TableHead key={header.id} className={cn(header.column.columnDef.meta?.headerClassName)}>
+                  <TableHead key={header.id} className={cn(headClassName, header.column.columnDef.meta?.headerClassName)}>
                     {header.isPlaceholder ? null : (
                       <button
                         className={cn(
@@ -220,7 +240,7 @@ function DataTableInner<TData extends RowData>({
                 } : undefined}
               >
                 {onSelectionChange && (
-                  <TableCell>
+                  <TableCell className={cellClassName}>
                     <input
                       type="checkbox"
                       className="cursor-pointer"
@@ -233,7 +253,7 @@ function DataTableInner<TData extends RowData>({
                 {row.getVisibleCells().map((cell) => (
                   <TableCell
                     key={cell.id}
-                    className={cn(cell.column.columnDef.meta?.align === 'right' && 'text-right', cell.column.columnDef.meta?.align === 'center' && 'text-center')}
+                    className={cn(cellClassName, cell.column.columnDef.meta?.cellClassName, cell.column.columnDef.meta?.align === 'right' && 'text-right', cell.column.columnDef.meta?.align === 'center' && 'text-center')}
                   >
                     {flexRender(cell.column.columnDef.cell, cell.getContext())}
                   </TableCell>

@@ -18,8 +18,10 @@ import { accountingApi } from '@/lib/api'
 import { formatCurrency } from '@/lib/format'
 
 export default function HsnSummaryPage() {
-  const now = new Date()
-  const [month, setMonth] = useState(`${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`)
+  const [month, setMonth] = useState(() => {
+    const now = new Date()
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`
+  })
   const [hsnData, setHsnData] = useState<Array<{ hsn: string; description: string; qty: number; taxableValue: number; cgst: number; sgst: number; igst: number; totalTax: number }>>([])
   const [recon, setRecon] = useState<{ outputGst: number; inputGst: number; netPayable: number; b2bTaxable: number; b2cTaxable: number; mismatches: Array<{ invoiceNumber: string; expected: number; actual: number; diff: number }> } | null>(null)
   const [loading, setLoading] = useState(true)
