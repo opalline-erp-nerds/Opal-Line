@@ -57,6 +57,7 @@ const shopifyVariant: Record<NonNullable<Product['shopifyStatus']>, { label: str
   pending: { label: 'Pending', variant: 'warning' },
   'not-listed': { label: 'Not Listed', variant: 'muted' },
   error: { label: 'Error', variant: 'danger' },
+  deleted_on_shopify: { label: 'Deleted on Shopify', variant: 'danger' },
 }
 
 const statusVariant: Record<NonNullable<Product['status']>, 'success' | 'muted' | 'warning'> = {
@@ -108,6 +109,9 @@ export default function ProductsPage() {
   const [category, setCategory] = useState('')
   const [purity, setPurity] = useState('')
   const [stockStatus, setStockStatus] = useState('')
+  const [columnsHost, setColumnsHost] = useState<HTMLDivElement | null>(null)
+  const [addOpen, setAddOpen] = useState(false)
+  const [duplicateOf, setDuplicateOf] = useState<Product | null>(null)
   const [bulkMode, setBulkMode] = useState<'csv' | 'images' | null>(null)
   const [selectedProducts, setSelectedProducts] = useState<Product[]>([])
   const [viewProduct, setViewProduct] = useState<Product | null>(null)
@@ -288,7 +292,7 @@ export default function ProductsPage() {
       {
         accessorKey: 'name',
         header: 'Product',
-        meta: { headerClassName: 'min-w-[220px]' },
+        meta: { headerClassName: 'w-[16%]', cellClassName: 'overflow-hidden' },
         cell: ({ row }) => {
           const tint = productTints[row.original.name] ?? { bg: 'bg-muted', text: 'text-muted-foreground' }
           const hasVariantRows = (row.original.variants ?? []).length > 0
@@ -313,7 +317,7 @@ export default function ProductsPage() {
               )}
             <Link
               to={`/products/${row.original.id}`}
-              className="group flex items-center gap-2.5"
+              className="group flex min-w-0 items-center gap-2"
             >
               {productImageSrc(row.original) ? (
                 <img
@@ -327,8 +331,8 @@ export default function ProductsPage() {
                 </div>
               )}
               <div className="min-w-0">
-                <p className="truncate font-medium text-foreground group-hover:text-primary-700">{row.original.name}</p>
-                <p className="text-[11px] text-muted-foreground">
+                <p className="truncate font-medium text-foreground group-hover:text-primary-700" title={row.original.name}>{row.original.name}</p>
+                <p className="truncate text-[11px] text-muted-foreground">
                   {row.original.sku}
                   {(() => {
                     // Shopify-style options: show the combination count (what
@@ -347,17 +351,17 @@ export default function ProductsPage() {
         },
       },
       {
-        accessorKey: 'purity', header: 'Purity', cell: ({ row }) => <span className="tabular-nums">{row.original.purity != null ? `${row.original.purity}%` : '—'}</span>, meta: { align: 'right' as const } },
-      { accessorKey: 'collection', header: 'Collection', cell: ({ row }) => <Badge variant="outline" className="max-w-[170px] truncate whitespace-nowrap" title={row.original.collection ?? undefined}>{row.original.collection ?? '—'}</Badge> },
-      { accessorKey: 'netWeight', header: 'Net Wt', cell: ({ row }) => <span className="tabular-nums text-muted-foreground">{formatWeight(row.original.netWeight)}</span>, meta: { align: 'right' as const } },
-      { accessorKey: 'makingCharge', header: 'Making', cell: ({ row }) => <span className="tabular-nums text-muted-foreground">{row.original.makingCharge != null ? `${row.original.makingCharge} ₹/g` : '—'}</span>, meta: { align: 'right' as const } },
-      { accessorKey: 'silverRate', header: 'Silver Rate', cell: ({ row }) => <span className="tabular-nums text-muted-foreground">₹{row.original.silverRate?.toFixed(2) ?? '—'}/g</span>, meta: { align: 'right' as const } },
-      { id: 'previousSilverRate', header: 'Previous Silver Rate', cell: () => <PreviousSilverRate previousRate={silverRate?.previousRate} />, meta: { align: 'right' as const } },
-      { accessorKey: 'sellingPrice', header: 'Selling Price', cell: ({ row }) => <span className="font-semibold tabular-nums text-foreground">{formatCurrency(row.original.sellingPrice)}</span>, meta: { align: 'right' as const } },
+        accessorKey: 'purity', header: 'Purity', cell: ({ row }) => <span className="tabular-nums">{row.original.purity != null ? `${row.original.purity}%` : '—'}</span>, meta: { align: 'right' as const, headerClassName: 'w-[4.5%]' } },
+      { accessorKey: 'collection', header: 'Collection', cell: ({ row }) => <Badge variant="outline" className="max-w-full truncate whitespace-nowrap" title={row.original.collection ?? undefined}>{row.original.collection ?? '—'}</Badge>, meta: { headerClassName: 'w-[7.5%]', cellClassName: 'overflow-hidden' } },
+      { accessorKey: 'netWeight', header: 'Net Wt', cell: ({ row }) => <span className="tabular-nums text-muted-foreground">{formatWeight(row.original.netWeight)}</span>, meta: { align: 'right' as const, headerClassName: 'w-[5%]' } },
+      { accessorKey: 'makingCharge', header: 'Making', cell: ({ row }) => <span className="tabular-nums text-muted-foreground">{row.original.makingCharge != null ? `${row.original.makingCharge} ₹/g` : '—'}</span>, meta: { align: 'right' as const, headerClassName: 'w-[5%]' } },
+      { accessorKey: 'silverRate', header: 'Silver Rate', cell: ({ row }) => <span className="tabular-nums text-muted-foreground">₹{row.original.silverRate?.toFixed(2) ?? '—'}/g</span>, meta: { align: 'right' as const, headerClassName: 'w-[6%]' } },
+      { id: 'previousSilverRate', header: 'Previous Silver Rate', cell: () => <PreviousSilverRate previousRate={silverRate?.previousRate} />, meta: { align: 'right' as const, headerClassName: 'w-[7%]' } },
+      { accessorKey: 'sellingPrice', header: 'Selling Price', cell: ({ row }) => <span className="font-semibold tabular-nums text-foreground">{formatCurrency(row.original.sellingPrice)}</span>, meta: { align: 'right' as const, headerClassName: 'w-[6.5%]' } },
       {
         id: 'lastDayPrice',
         header: 'Last Day Price',
-        meta: { align: 'right' as const },
+        meta: { align: 'right' as const, headerClassName: 'w-[8.5%]' },
         cell: ({ row }) => {
           const last = lastDayById[row.original.id]
           const today = row.original.sellingPrice
@@ -370,7 +374,7 @@ export default function ProductsPage() {
           }
           const down = today < last
           return (
-            <span className="inline-flex items-baseline justify-end gap-1.5 tabular-nums">
+            <span className="inline-flex flex-col items-end leading-tight tabular-nums">
               <span className="font-medium text-foreground">{lastLabel}</span>
               <span className={down ? 'text-red-600 dark:text-red-400' : 'text-success-700 dark:text-emerald-400'}>
                 {down ? '▼' : '▲'} {formatCurrency(Math.abs(today - last), { decimals: true })}
@@ -382,7 +386,7 @@ export default function ProductsPage() {
       {
         id: 'cost',
         header: 'Cost',
-        meta: { align: 'right' as const },
+        meta: { align: 'right' as const, headerClassName: 'w-[5%]' },
         cell: ({ row }) => {
           const cost = row.original.costPrice
           if (cost == null || !Number.isFinite(cost) || cost <= 0) {
@@ -395,12 +399,12 @@ export default function ProductsPage() {
         const stock = row.original.stock ?? 0
         const low = stock <= (row.original.reorderLevel ?? 0)
         return (
-          <span className="flex items-center justify-end gap-1.5">
+          <span className="flex flex-wrap items-center justify-end gap-1">
             {low ? <Badge variant="danger" dot>Reorder</Badge> : null}
             <span className={cn('font-medium tabular-nums', low ? 'text-red-600 dark:text-red-400' : 'text-foreground')}>{stock} pcs</span>
           </span>
         )
-      }, meta: { align: 'right' as const } },
+      }, meta: { align: 'right' as const, headerClassName: 'w-[7%]' } },
       {
         id: 'shopify',
         header: 'Shopify',
@@ -408,20 +412,20 @@ export default function ProductsPage() {
           const s = shopifyVariant[row.original.shopifyStatus ?? 'not-listed'] ?? { label: 'Not Listed', variant: 'muted' as const }
           return <Badge variant={s.variant} dot>{s.label}</Badge>
         },
-        meta: { align: 'center' as const },
+        meta: { align: 'center' as const, headerClassName: 'w-[6.5%]' },
       },
       {
         id: 'status',
         header: 'Status',
         cell: ({ row }) => <Badge variant={statusVariant[row.original.status ?? 'active'] ?? 'muted'}>{row.original.status ?? '—'}</Badge>,
-        meta: { align: 'center' as const },
+        meta: { align: 'center' as const, headerClassName: 'w-[5.5%]' },
       },
       {
         id: 'actions',
         header: 'Actions',
-        meta: { align: 'right' as const, headerClassName: 'w-10' },
+        meta: { align: 'right' as const, headerClassName: 'w-[10%]' },
         cell: ({ row }) => (
-          <div className="flex items-center justify-end gap-0.5">
+          <div className="flex items-center justify-end gap-0">
             <TooltipProvider delayDuration={200}>
             <Tooltip>
               <TooltipTrigger asChild>
@@ -499,9 +503,9 @@ export default function ProductsPage() {
   )
 
   return (
-    <div className="mx-auto flex h-full min-h-0 w-full max-w-[1600px] min-w-0 flex-col gap-5 overflow-x-hidden px-5 py-5 sm:py-6 lg:px-7">
+    <div className="flex h-full min-h-0 w-full min-w-0 flex-col gap-4 overflow-x-hidden py-4">
       <PageHeader
-        className="shrink-0"
+        className="shrink-0 px-3"
         title="Products"
         subtitle="Manage jewellery products, pricing, inventory and Shopify synchronization."
         actions={
@@ -628,7 +632,7 @@ export default function ProductsPage() {
             {viewProduct.collection ? <DetailRow label="Collection" value={viewProduct.collection} /> : null}
             {viewProduct.vendor ? <DetailRow label="Vendor" value={viewProduct.vendor} /> : null}
             {viewProduct.tags ? <DetailRow label="Tags" value={viewProduct.tags.split(',').join(', ')} /> : null}
-            <DetailRow label="Shopify" value={viewProduct.shopifyStatus === 'synced' ? 'Synced' : viewProduct.shopifyStatus === 'pending' ? 'Pending' : viewProduct.shopifyStatus === 'error' ? 'Error' : 'Not Listed'} />
+            <DetailRow label="Shopify" value={viewProduct.shopifyStatus === 'synced' ? 'Synced' : viewProduct.shopifyStatus === 'pending' ? 'Pending' : viewProduct.shopifyStatus === 'error' ? 'Error' : viewProduct.shopifyStatus === 'deleted_on_shopify' ? 'Deleted on Shopify' : 'Not Listed'} />
             <DetailRow label="Status" value={viewProduct.status ?? '—'} />
           </div>
         ) : null}
@@ -694,14 +698,14 @@ export default function ProductsPage() {
 
       <Card className="flex min-h-0 flex-1 flex-col rounded-none border-x-0 shadow-none">
         <CardContent className="flex min-h-0 flex-1 flex-col gap-4 p-0">
-          <div className="flex shrink-0 flex-col gap-2 px-4 pt-3 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
-            <div className="relative min-w-0 flex-1 sm:min-w-[240px]">
-              <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+          <div className="flex shrink-0 flex-col gap-2 px-2 pt-3 sm:flex-row sm:flex-nowrap sm:items-center sm:gap-2">
+            <div className="relative w-full sm:w-[200px] sm:shrink-0">
+              <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
-                placeholder="Search product name or SKU..."
+                placeholder="Search product or SKU..."
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                className="pl-9"
+                className="h-8 pl-8 text-xs"
               />
             </div>
             <div className="flex flex-wrap gap-2">
@@ -742,16 +746,20 @@ export default function ProductsPage() {
                 className="w-[calc(50%-4px)] sm:w-[130px]"
               />
             </div>
-            <div className="ml-auto text-xs text-muted-foreground">
+            <div className="ml-auto flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
               <span>
                 <span className="font-semibold text-foreground">{filtered.length}</span> of {products.length} products
               </span>
+              <div ref={setColumnsHost} className="flex items-center" />
             </div>
           </div>
 
           <DataTable
             className="flex min-h-0 min-w-0 flex-1 flex-col"
-            tableContainerClassName="min-h-0 flex-1 overflow-auto"
+            tableClassName="w-full table-fixed"
+            tableContainerClassName="min-h-0 flex-1 overflow-x-hidden overflow-y-auto"
+            headClassName="h-auto min-h-10 whitespace-normal px-1 py-1.5 text-[10px] leading-tight tracking-normal"
+            cellClassName="px-1 py-2 text-[12px]"
             stickyHeader
             onRowDoubleClick={openProduct}
             onRowClick={setViewProduct}
@@ -761,6 +769,7 @@ export default function ProductsPage() {
             loading={loading}
             columnVisibility={colVis}
             onColumnVisibilityChange={handleColVis}
+            columnsPortal={columnsHost}
             emptyMessage="No products match your filters"
           />
           {(() => {
@@ -818,7 +827,7 @@ export default function ProductsPage() {
         </CardContent>
       </Card>
 
-      <div className="flex shrink-0 flex-wrap items-center gap-3 rounded-lg border bg-card px-4 py-3 text-xs text-muted-foreground sm:gap-4">
+      <div className="mx-2 flex shrink-0 flex-wrap items-center gap-3 rounded-lg border bg-card px-3 py-3 text-xs text-muted-foreground sm:gap-4">
         <LegendSwatch color={GREEN} label="Shopify synced" />
         <LegendSwatch color={ORANGE} label="Pending approval" />
         <LegendSwatch color={RED} label="Sync error" />

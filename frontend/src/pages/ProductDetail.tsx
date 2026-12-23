@@ -1,127 +1,173 @@
 import { toast } from '@/components/ui/confirm'
-import { useEffect, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
-  ArrowLeftRight,
-  ChevronRight,
-  Download,
+  Copy,
   Edit,
   Gem,
-  History,
-  Package,
-  PackageSearch,
-  Receipt,
   RefreshCw,
-  ShoppingBag,
-  Tags,
+  ScanBarcode,
 } from 'lucide-react'
-import { PageHeader } from '@/components/ui/page-header'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { formatDateTime } from '@/lib/format'
-import { exportTable } from '@/lib/export'
-import { Progress } from '@/components/ui/progress'
-import { Separator } from '@/components/ui/separator'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ProductDialog } from '@/components/product-dialog'
 import { productImageGallery } from '@/lib/product-image'
-import { sanitizeProductDescription } from '@/lib/sanitizeHtml'
-import { independentVariantPrice, variantEffectivePrice, variantHasOwnPricing } from '@/lib/productVariants'
+import { hasRealOptions, variantEffectivePrice } from '@/lib/productVariants'
 import { rowLocationLabel } from '@/lib/locations'
+import {
+  priceRange,
+  productPriceBreakdown,
+  shopifyListingLabel,
+  shopifyStatusLabel,
+  stockStatus,
+  variantNetWeight,
+  variantReorderLevel,
+} from '@/lib/productView'
 import { dbApi, shopifyApi } from '@/lib/api'
-import { describeSyncResult } from '@/lib/syncResult'
 import type { Product, ProductVariant, SilverRate } from '@/types'
-import { formatCurrency, formatDate, formatWeight } from '@/lib/format'
+import { formatCurrency, formatDate, formatDateTime, formatWeight } from '@/lib/format'
 import { cn } from '@/lib/utils'
+
+const TABS = [
+  { v: 'overview', label: 'Overview' },
+  { v: 'pricing', label: 'Pricing' },
+  { v: 'inventory', label: 'Inventory' },
+  { v: 'movements', label: 'Stock History' },
+  { v: 'shopify', label: 'Shopify' },
+  { v: 'sales', label: 'Sales History' },
+  { v: 'purchase', label: 'Purchase History' },
+  { v: 'audit', label: 'Audit History' },
+] as const
+
+type TabId = (typeof TABS)[number]['v']
 
 export default function ProductDetailPage() {
   const { id } = useParams()
+  const navigate = useNavigate()
   const [product, setProduct] = useState<Product | null>(null)
   const [loading, setLoading] = useState(true)
   const [silverRate, setSilverRate] = useState<SilverRate | null>(null)
   const [error, setError] = useState('')
   const [editOpen, setEditOpen] = useState(false)
+  const [copyOpen, setCopyOpen] = useState(false)
   const [notice, setNotice] = useState('')
   const [syncing, setSyncing] = useState(false)
-  const [galleryIdx, setGalleryIdx] = useState(0)
-  const [variantsOpen, setVariantsOpen] = useState(true)
-  // Shopify-style variant rows (loaded only when the product has options).
   const [variants, setVariants] = useState<ProductVariant[]>([])
+  const [variantError, setVariantError] = useState('')
+  const [selectedVariantId, setSelectedVariantId] = useState<string | null>(null)
+  const [tab, setTab] = useState<TabId>('overview')
 
-  const loadVariants = (p: Product | null) => {
-    if (!p?.id || !Array.isArray(p.options) || p.options.length === 0) {
-      queueMicrotask(() => setVariants([]))
+  const loadVariants = useCallback((p: Product | null) => {
+    if (!p?.id || !hasRealOptions(p.options)) {
+      setVariants([])
+      setVariantError('')
+      setSelectedVariantId(null)
       return
     }
     dbApi.getProductVariants(p.id)
-      .then(({ variants: rows }) => setVariants(rows ?? []))
-      .catch(() => setVariants([]))
-  }
+      .then(({ variants: rows }) => {
+        const next = rows ?? []
+        setVariants(next)
+        setVariantError('')
+        setSelectedVariantId((current) => current && next.some((row) => row.id === current) ? current : next[0]?.id ?? null)
+      })
+      .catch((e) => {
+        setVariants([])
+        setVariantError(e instanceof Error ? e.message : 'Could not load variants')
+      })
+  }, [])
+
+  const reload = useCallback(() => {
+    setLoading(true)
+    setError('')
+    dbApi.getProductById(id ?? '')
+      .then((p) => {
+        setProduct(p ?? null)
+        loadVariants(p ?? null)
+        setLoading(false)
+      })
+      .catch((e) => {
+        setError(e instanceof Error ? e.message : 'Could not load product')
+        setLoading(false)
+      })
+    dbApi.getSilverRate().then(setSilverRate).catch(() => {})
+  }, [id, loadVariants])
 
   useEffect(() => {
-    // Defer out of the effect body: setLoading fires synchronously
-    // (react/set-state-in-effect).
-    queueMicrotask(() => {
-      setLoading(true)
-      setError('')
-      dbApi.getProductById(id ?? '')
-        .then((p) => {
-          setProduct(p ?? null)
-          loadVariants(p ?? null)
-          setLoading(false)
-        })
-        .catch((e) => {
-          setError(e instanceof Error ? e.message : 'Could not load product')
-          setLoading(false)
-        })
-      dbApi.getSilverRate().then(setSilverRate).catch(() => {})
+    queueMicrotask(() => reload())
+  }, [reload])
+
+  const selectedVariant = variants.find((row) => row.id === selectedVariantId) ?? variants[0] ?? null
+  const rate = silverRate?.rate ?? product?.silverRate ?? 0
+
+  const variantRows = useMemo(() => {
+    if (!product) return []
+    return variants.map((variant) => {
+      const stock = Math.floor(Number(variant.stock) || 0)
+      const reorder = variantReorderLevel(product, variant)
+      return {
+        variant,
+        stock,
+        reorder,
+        status: stockStatus(stock, reorder),
+        weight: variantNetWeight(product, variant),
+        price: variantEffectivePrice(product.sellingPrice, variant),
+      }
     })
-  }, [id])
+  }, [product, variants])
 
   if (loading) {
     return (
-      <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
-        <Skeleton className="h-10 w-72" />
-        <Skeleton className="h-10 w-96" />
-        <Skeleton className="h-96 rounded-lg" />
+      <div className="product-view-page flex h-full min-h-0 flex-col gap-3 overflow-hidden px-3 py-3">
+        <Skeleton className="h-8 w-72" />
+        <Skeleton className="h-16 w-full" />
+        <Skeleton className="min-h-0 flex-1 rounded-lg" />
       </div>
     )
   }
 
   if (error) {
     return (
-      <div className="mx-auto w-full max-w-[1600px] px-4 py-6">
+      <div className="product-view-page flex h-full min-h-0 flex-col items-start gap-3 overflow-hidden px-3 py-4">
         <p className="text-sm text-red-600 dark:text-red-400">{error}</p>
+        <Button variant="outline" size="sm" onClick={reload}>Try again</Button>
       </div>
     )
   }
 
   if (!product) {
     return (
-      <div className="mx-auto w-full max-w-[1600px] px-4 py-6">
+      <div className="product-view-page flex h-full min-h-0 flex-col gap-2 overflow-hidden px-3 py-4">
         <p className="text-sm text-muted-foreground">Product not found.</p>
+        <Link to="/products" className="text-sm text-primary-700">Back to products</Link>
       </div>
     )
   }
 
+  const prices = variantRows.length > 0 ? variantRows.map((row) => row.price) : [product.sellingPrice]
+  const weights = variantRows.length > 0 ? variantRows.map((row) => row.weight) : [product.netWeight]
+  const priceSpan = priceRange(prices)
+  const weightSpan = priceRange(weights)
+  const stock = product.stock ?? 0
+  const retailValue = variantRows.length > 0
+    ? variantRows.reduce((sum, row) => sum + row.price * Math.max(0, row.stock), 0)
+    : (product.sellingPrice ?? 0) * Math.max(0, stock)
+  const brand = product.setup?.brandName || product.vendor || product.collection || '—'
+
   const syncShopify = async () => {
-    if (!product) return
     setSyncing(true)
     try {
-      const res = await shopifyApi.sync(['products'])
-      // The queue push is asynchronous: the backend confirms the pull here and
-      // reports the outbound tally in db.push when it sent one. A refusal
-      // (lock held by the scheduled auto-sync) arrives as { ok: false,
-      // message } with no `results` — never read into it unguarded.
-      const outcome = describeSyncResult(res, 'products')
+      const result = await shopifyApi.pushProducts([product.id])
       const fresh = await dbApi.getProductById(product.id)
-      if (fresh) setProduct(fresh)
-      if (outcome.ok) setNotice(outcome.message)
-      else toast.error(outcome.message)
+      if (fresh) {
+        setProduct(fresh)
+        loadVariants(fresh)
+      }
+      if (result.errors.length > 0) toast.error(result.errors[0] ?? 'Sync failed')
+      else if (result.created > 0 || (result.updated ?? 0) > 0) setNotice(`Synced "${product.name}" to Shopify.`)
+      else setNotice(result.message || 'Shopify already has the latest listing for this product.')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Sync failed')
     } finally {
@@ -129,60 +175,42 @@ export default function ProductDetailPage() {
     }
   }
 
-  const rate = silverRate?.rate ?? product.silverRate ?? 0
-  const isPieceRate = product.pieceRateProduct === true
-  const pieceRate = Number(product.fixedPieceRate ?? 0) || product.sellingPrice
-  const gallerySrcs = productImageGallery(product)
-  const mainIdx = Math.min(galleryIdx, Math.max(gallerySrcs.length - 1, 0))
-  const netWeight = product.netWeight ?? 0
-  const makingCharge = product.makingCharge ?? 0
-  const stock = product.stock ?? 0
-  const reorderLevel = product.reorderLevel ?? 0
-  const costPrice = Number(product.costPrice ?? 0)
-  const silverValue = netWeight * rate
-  const makingTotal = netWeight * makingCharge
-  const subtotal = silverValue + makingTotal
-  const gstAmount = (subtotal * (product.gst ?? 3)) / 100
+  const selectVariant = (variantId: string) => {
+    setSelectedVariantId(variantId)
+    setTab('pricing')
+  }
 
   return (
-    <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
-      <div className="flex items-center gap-2 text-xs text-muted-foreground">
-        <Link to="/products" className="hover:text-primary-700">Products</Link>
-        <ChevronRight className="h-3 w-3" />
-        <span className="font-medium text-foreground">{product.name}</span>
+    <div className="product-view-page flex h-full min-h-0 flex-col gap-2 overflow-hidden px-3 py-2">
+      <div className="flex shrink-0 flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="truncate text-lg font-semibold text-foreground">{product.name}</h1>
+            <Badge variant={product.status === 'active' ? 'success' : 'muted'}>{product.status ?? '—'}</Badge>
+            <span className="text-xs text-muted-foreground">
+              {product.sku} · {product.category || '—'} · {brand}
+            </span>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          <Button variant="outline" size="sm" onClick={() => navigate(`/products/labels?ids=${product.id}`)}>
+            <ScanBarcode className="h-3.5 w-3.5" /> Print labels
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => void syncShopify()} disabled={syncing}>
+            <RefreshCw className={cn('h-3.5 w-3.5', syncing && 'animate-spin')} /> Sync Shopify
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => setCopyOpen(true)}>
+            <Copy className="h-3.5 w-3.5" /> Copy
+          </Button>
+          <Button size="sm" onClick={() => setEditOpen(true)}>
+            <Edit className="h-3.5 w-3.5" /> Edit
+          </Button>
+        </div>
       </div>
 
-      <PageHeader
-        title={
-          <span className="flex items-center gap-3">
-            {gallerySrcs[0] ? (
-              <img src={gallerySrcs[0]} alt="" className="h-11 w-11 rounded-lg object-cover ring-1 ring-border" />
-            ) : (
-              <div className="flex h-11 w-11 items-center justify-center rounded-lg bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300 ring-1 ring-primary-100">
-                <Gem className="h-5 w-5" />
-              </div>
-            )}
-            {product.name}
-            <Badge variant="success" className="align-middle">{product.status}</Badge>
-          </span>
-        }
-        subtitle={`${product.sku} · ${product.category} · ${product.collection ?? '—'}`}
-        actions={
-          <>
-            <Button variant="outline" size="sm" onClick={syncShopify} disabled={syncing}>
-              <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} /> Sync Shopify
-            </Button>
-            <Button size="sm" onClick={() => setEditOpen(true)}>
-              <Edit className="h-3.5 w-3.5" /> Edit Product
-            </Button>
-          </>
-        }
-      />
-
       {notice ? (
-        <div className="flex items-start gap-2.5 rounded-lg border border-success-100 bg-success-50/60 px-4 py-3 text-sm text-success-700">
-          <span className="mt-0.5 block h-2 w-2 shrink-0 rounded-full bg-success-600" />
-          <p>{notice}</p>
+        <div className="shrink-0 rounded-md border border-success-100 bg-success-50/60 px-3 py-1.5 text-xs text-success-700">
+          {notice}
         </div>
       ) : null}
 
@@ -194,350 +222,492 @@ export default function ProductDetailPage() {
         onSaved={(saved, pushed) => {
           setProduct(saved)
           loadVariants(saved)
-          setNotice(pushed
-            ? `Updated "${saved.name}" and pushed it to Shopify (content, images and price where changed).`
-            : `Updated "${saved.name}".`)
+          setNotice(pushed ? `Updated "${saved.name}" and pushed it to Shopify.` : `Updated "${saved.name}".`)
+        }}
+      />
+      <ProductDialog
+        open={copyOpen}
+        onOpenChange={setCopyOpen}
+        mode="add"
+        duplicateOf={product}
+        onSaved={(saved) => {
+          setCopyOpen(false)
+          navigate(`/products/${saved.id}`)
         }}
       />
 
-      {gallerySrcs.length > 0 ? (
-        <Card className="overflow-hidden">
-          <CardContent className="flex gap-4 p-4">
-            <div className="relative h-52 w-52 shrink-0 overflow-hidden rounded-lg bg-muted">
-              <img src={gallerySrcs[mainIdx]} alt={product.name} className="h-full w-full object-cover" />
-            </div>
-            {gallerySrcs.length > 1 ? (
-              <div className="flex max-h-52 flex-col gap-2 overflow-y-auto pr-1">
-                {gallerySrcs.map((src, i) => (
-                  <button
-                    key={src}
-                    type="button"
-                    onClick={() => setGalleryIdx(i)}
-                    className={cn(
-                      'h-16 w-16 shrink-0 overflow-hidden rounded-md ring-2 transition',
-                      i === mainIdx ? 'ring-primary-500' : 'ring-transparent hover:ring-primary-200',
-                    )}
-                  >
-                    <img src={src} alt="" className="h-full w-full object-cover" />
-                  </button>
-                ))}
-              </div>
-            ) : null}
-          </CardContent>
-        </Card>
-      ) : null}
-
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-        <QuickFact label="Selling Price" value={formatCurrency(product.sellingPrice)} sub={`Silver rate ₹${product.silverRate ?? '—'}/g · Making ₹${product.makingCharge ?? '—'}/g`} tint="teal" />
-        <QuickFact label="Net Silver Weight" value={formatWeight(product.netWeight)} sub={`Gross ${formatWeight(product.grossWeight)} · Stone ${formatWeight(product.stoneWeight)}`} tint="green" />
-        <QuickFact label="Available Stock" value={`${stock} pcs`} sub={`Reorder level ${reorderLevel} pcs`} tint={stock <= reorderLevel ? 'red' : 'blue'} />
+      <div className="grid shrink-0 grid-cols-2 gap-2 md:grid-cols-5">
+        <Kpi label="Selling Price" value={rangeLabel(priceSpan, (n) => formatCurrency(n))} />
+        <Kpi label="Net Weight" value={rangeLabel(weightSpan, (n) => formatWeight(n).replace(' gm', ' g'))} />
+        <Kpi label="Silver Rate · Making" value={`₹${rate}/g · ₹${product.makingCharge ?? 0}/g`} />
+        <Kpi label="Total Stock" value={`${stock} pcs`} />
+        <Kpi label="Stock Value (Retail)" value={formatCurrency(retailValue)} />
       </div>
 
-      {variants.length > 0 ? (
-        <Card>
-          <CardHeader className="flex-row items-start justify-between gap-3">
-            <div className="space-y-1">
-              <CardTitle className="text-sm">Variants</CardTitle>
-              <CardDescription>
-                {product.options?.map((o) => o.name).join(' × ') ?? 'Options'} — {variants.length} combination
-                {variants.length === 1 ? '' : 's'}, each with its own size, weight, making charge, SKU, barcode, stock
-                and selling price.
-              </CardDescription>
-            </div>
-            <Button
-              variant="outline"
-              size="sm"
-              aria-expanded={variantsOpen}
-              onClick={() => setVariantsOpen((open) => !open)}
-            >
-              <ChevronRight className={cn('h-3.5 w-3.5 transition-transform', variantsOpen && 'rotate-90')} />
-              {variantsOpen ? 'Hide variants' : 'Show variants'}
-            </Button>
-          </CardHeader>
-          {variantsOpen ? (
-            <CardContent>
-              <div className="overflow-x-auto rounded-lg border">
-                <Table>
-                  <TableHeader>
-                    <TableRow>
-                      <TableHead>Variant</TableHead>
-                      <TableHead>SKU</TableHead>
-                      <TableHead className="text-right">Price</TableHead>
-                      <TableHead className="text-right">Stock</TableHead>
-                      <TableHead className="text-right">Weight</TableHead>
-                      <TableHead className="text-right">Making charge</TableHead>
-                      <TableHead>Barcode</TableHead>
-                    </TableRow>
-                  </TableHeader>
-                  <TableBody>
-                    {variants.map((v) => {
-                      const own = variantHasOwnPricing(v)
-                      const computed = own
-                        ? independentVariantPrice(v.grossWeight, v.makingCharge, rate, product.gst ?? 3)
-                        : null
-                      const price = own ? (v.sellingPrice ?? computed ?? 0) : variantEffectivePrice(product.sellingPrice, v)
-                      return (
-                        <TableRow key={v.id}>
-                          <TableCell className="font-medium text-foreground">{v.title}</TableCell>
-                          <TableCell className="font-mono text-xs">{v.sku}</TableCell>
-                          <TableCell className="text-right tabular-nums">
-                            {/* Independently priced rows show their own final
-                                price; legacy rows show base + add-on. */}
-                            {formatCurrency(price)}
-                          </TableCell>
-                          <TableCell className="text-right tabular-nums">{Math.floor(Number(v.stock) || 0)} pcs</TableCell>
-                          <TableCell className="text-right tabular-nums">
-                            {v.grossWeight != null ? formatWeight(v.grossWeight) : '—'}
-                          </TableCell>
-                          <TableCell className="text-right tabular-nums">
-                            {v.makingCharge != null ? `₹${Number(v.makingCharge)}/g` : '—'}
-                          </TableCell>
-                          <TableCell className="font-mono text-xs">{v.barcode ?? '—'}</TableCell>
-                        </TableRow>
-                      )
-                    })}
-                  </TableBody>
-                </Table>
-              </div>
-            </CardContent>
-          ) : null}
-        </Card>
+      {variantError ? (
+        <p className="shrink-0 text-xs text-red-600 dark:text-red-400">{variantError}</p>
       ) : null}
 
-      <Tabs defaultValue="overview">
-        <TabsList className="w-full justify-start overflow-x-auto bg-transparent p-0 shadow-none sm:w-auto sm:bg-muted/70 sm:p-1">
-          {[
-            { v: 'overview', label: 'Overview', icon: Gem },
-            { v: 'pricing', label: 'Pricing', icon: Tags },
-            { v: 'inventory', label: 'Inventory', icon: Package },
-            { v: 'movements', label: 'Stock History', icon: ArrowLeftRight },
-            { v: 'shopify', label: 'Shopify', icon: ShoppingBag },
-            { v: 'sales', label: 'Sales History', icon: Receipt },
-            { v: 'purchase', label: 'Purchase History', icon: PackageSearch },
-            { v: 'audit', label: 'Audit History', icon: History },
-          ].map((t) => (
-            <TabsTrigger key={t.v} value={t.v} className="border-b-2 border-transparent data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:text-primary-700 data-[state=active]:shadow-none rounded-none px-4 py-2">
-              <t.icon className="h-3.5 w-3.5" /> {t.label}
+      {variantRows.length > 0 ? (
+        <div className="shrink-0 overflow-hidden rounded-lg border">
+          <div className="flex items-center justify-between px-3 py-1.5">
+            <p className="text-xs font-semibold text-foreground">
+              Variants · {product.options?.map((o) => o.name).join(' × ') ?? 'Options'} · {variantRows.length} combination{variantRows.length === 1 ? '' : 's'}
+            </p>
+            <p className="text-[11px] text-muted-foreground">Click a row to see its price breakdown</p>
+          </div>
+          <div className="max-h-[168px] overflow-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="sticky top-0 bg-muted/50 text-[10px] uppercase tracking-wide text-muted-foreground">
+                <tr>
+                  <th className="px-3 py-1.5 font-medium">Variant</th>
+                  <th className="px-3 py-1.5 font-medium">SKU</th>
+                  <th className="px-3 py-1.5 font-medium">Barcode</th>
+                  <th className="px-3 py-1.5 text-right font-medium">Net Wt</th>
+                  <th className="px-3 py-1.5 text-right font-medium">Price</th>
+                  <th className="px-3 py-1.5 text-right font-medium">Available</th>
+                </tr>
+              </thead>
+              <tbody>
+                {variantRows.map((row) => (
+                  <tr
+                    key={row.variant.id}
+                    className={cn('cursor-pointer border-t', selectedVariant?.id === row.variant.id && 'bg-primary-50/50')}
+                    onClick={() => selectVariant(row.variant.id)}
+                  >
+                    <td className="px-3 py-1.5 font-medium">{row.variant.title || row.variant.name || row.variant.sku}</td>
+                    <td className="px-3 py-1.5 font-mono">{row.variant.sku}</td>
+                    <td className="px-3 py-1.5 font-mono">{row.variant.barcode || '—'}</td>
+                    <td className="px-3 py-1.5 text-right tabular-nums">{formatWeight(row.weight).replace(' gm', ' g')}</td>
+                    <td className="px-3 py-1.5 text-right tabular-nums">{formatCurrency(row.price, { decimals: true })}</td>
+                    <td className="px-3 py-1.5">
+                      <div className="flex items-center justify-end gap-1.5">
+                        <span className={cn(
+                          'tabular-nums',
+                          row.status.kind === 'out' && 'text-muted-foreground',
+                          row.status.kind === 'low' && 'text-amber-600',
+                          row.status.kind === 'in-stock' && 'text-success-700',
+                        )}>
+                          {row.stock} pcs{row.status.kind === 'low' ? ' · low' : row.status.kind === 'out' ? ' · out' : ''}
+                        </span>
+                        <button
+                          type="button"
+                          className="rounded p-0.5 text-muted-foreground"
+                          title="Print labels"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            navigate(`/products/labels?ids=${product.id}`)
+                          }}
+                        >
+                          <ScanBarcode className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ) : null}
+
+      <Tabs value={tab} onValueChange={(value) => setTab(value as TabId)} className="flex min-h-0 flex-1 flex-col">
+        <TabsList className="product-view-tabs h-auto w-full shrink-0 justify-start gap-1 overflow-x-auto rounded-none bg-transparent p-0 shadow-none">
+          {TABS.map((item) => (
+            <TabsTrigger
+              key={item.v}
+              value={item.v}
+              className="product-view-tab rounded-md border border-border bg-card px-3 py-1.5 text-xs text-foreground data-[state=active]:border-transparent"
+            >
+              {item.v === 'overview' ? <Gem className="h-3.5 w-3.5" /> : null}
+              {item.label}
             </TabsTrigger>
           ))}
         </TabsList>
 
-        <TabsContent value="overview">
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-            <Card className="lg:col-span-2">
-              <CardHeader>
-                <CardTitle className="text-sm">Product Information</CardTitle>
-              </CardHeader>
-              <CardContent className="grid grid-cols-2 gap-x-6 gap-y-4 md:grid-cols-3">
-                <InfoRow label="Product Name" value={product.name} />
-                <InfoRow label="SKU" value={product.sku} />
-                <InfoRow label="HUID / Batch" value={product.huid ?? '—'} mono />
-                <InfoRow label="Category" value={product.category} />
-                <InfoRow label="Collection" value={product.collection} />
-                <InfoRow label="Purity" value={product.purity != null ? `${product.purity}% Sterling Silver` : '—'} />
-                <InfoRow label="Gross Weight" value={formatWeight(product.grossWeight)} />
-                <InfoRow label="Stone Weight" value={formatWeight(product.stoneWeight)} />
-                <InfoRow label="Net Silver Weight" value={formatWeight(product.netWeight)} />
-                <InfoRow label="GST Rate" value={product.gst != null ? `${product.gst}%` : '—'} />
-                <InfoRow label="HSN Code" value={product.hsn} mono />
-                <InfoRow label="Supplier" value={product.supplier} />
-                <InfoRow label="Created On" value={formatDate(product.createdAt)} />
-                <InfoRow label="Status" value={product.status ?? '—'} />
-                <InfoRow label="Shopify ID" value={product.shopifyId ?? 'Not listed'} mono />
-                {product.description ? (
-                  <div className="col-span-2 md:col-span-3">
-                    <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Description</p>
-                    <div
-                      className="mt-1 text-sm text-foreground [&_b]:font-semibold [&_em]:italic [&_li]:ml-4 [&_li]:list-disc [&_p]:mb-1 [&_strong]:font-semibold [&_ul]:list-inside"
-                      dangerouslySetInnerHTML={{ __html: sanitizeProductDescription(product.description) }}
-                    />
-                  </div>
-                ) : null}
-              </CardContent>
-            </Card>
-
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-sm">Price Breakdown</CardTitle>
-                <CardDescription>
-                  {isPieceRate ? 'Piece Rate Product — fixed price per piece' : `At current silver rate ₹${rate}/gm`}
-                </CardDescription>
-              </CardHeader>
-              <CardContent className="space-y-2.5">
-                {isPieceRate ? (
-                  <>
-                    <PriceRow
-                      label="Fixed Piece Rate"
-                      value={`₹${pieceRate.toLocaleString('en-IN', { maximumFractionDigits: 2 })} / pc`}
-                    />
-                    <Separator />
-                    <div className="flex items-center justify-between">
-                      <span className="text-sm font-semibold text-foreground">Final Price</span>
-                      <span className="text-lg font-bold text-primary-700">{formatCurrency(product.sellingPrice)}</span>
-                    </div>
-                    <p className="text-[11px] text-muted-foreground">
-                      Silver rate changes and Shopify sync never recompute this price.
-                    </p>
-                  </>
-                ) : (
-                  <>
-                    <PriceRow label="Silver Value" value={formatCurrency(silverValue)} />
-                    <PriceRow label="Making Charge" value={formatCurrency(makingTotal)} />
-                    <Separator />
-                    <PriceRow label="Subtotal" value={formatCurrency(subtotal)} />
-                    <PriceRow label={`GST @ 3%`} value={formatCurrency(gstAmount)} />
-                    <Separator />
-                    <div className="flex items-center justify-between">
-                      <span className="text-sm font-semibold text-foreground">Final Price</span>
-                      <span className="text-lg font-bold text-primary-700">{formatCurrency(subtotal + gstAmount)}</span>
-                    </div>
-                    <p className="text-[11px] text-muted-foreground">
-                      Listed on Shopify: {formatCurrency(product.sellingPrice)}
-                    </p>
-                  </>
-                )}
-              </CardContent>
-            </Card>
-          </div>
-        </TabsContent>
-
-        <TabsContent value="pricing">
-          <Card>
-            <CardContent className="p-5">
-              <PricingEngine
-                netWeight={product.netWeight}
-                rate={rate}
-                makingCharge={product.makingCharge}
-                sellingPrice={product.sellingPrice}
-                pieceRateProduct={isPieceRate}
-                fixedPieceRate={pieceRate}
-              />
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        <TabsContent value="inventory">
-          <Card>
-            <CardContent className="space-y-5 p-5">
-              <div className="flex items-center justify-between gap-4">
-                <div className="space-y-1">
-                  <p className="text-sm font-semibold">Stock: {stock} pcs</p>
-                  <p className="text-xs text-muted-foreground">
-                    Reorder level {reorderLevel} pcs · {formatWeight(netWeight * stock)} net weight on hand
-                  </p>
-                </div>
-                <Badge variant={stock <= reorderLevel ? 'danger' : 'success'} dot>
-                  {stock <= reorderLevel ? 'Low Stock' : 'Healthy'}
-                </Badge>
-              </div>
-              <div>
-                <div className="mb-1.5 flex justify-between text-xs text-muted-foreground">
-                  <span>Stock level</span>
-                  <span>{stock} / {reorderLevel}</span>
-                </div>
-                <Progress
-                  value={reorderLevel > 0 ? Math.min(100, (stock / reorderLevel) * 100) : 0}
-                  indicatorClassName={stock <= reorderLevel ? 'bg-destructive' : 'bg-success'}
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
-                <MiniStat label="Available" value={`${stock} pcs`} />
-                <MiniStat label="Weight on hand" value={formatWeight(netWeight * stock)} />
-                <MiniStat
-                  label="Value at cost"
-                  value={costPrice > 0 ? formatCurrency(costPrice * stock) : '—'}
-                  sub={costPrice > 0 ? `₹${costPrice.toFixed(0)}/pc` : 'no purchase cost yet'}
-                />
-                <MiniStat
-                  label="Value at retail"
-                  value={formatCurrency(silverValue * stock)}
-                  sub={costPrice > 0 && silverValue > 0 ? `margin ${(((silverValue - costPrice) / silverValue) * 100).toFixed(1)}%` : undefined}
-                />
-              </div>
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        <TabsContent value="movements">
-          <StockHistory sku={product.sku} productName={product.name} />
-        </TabsContent>
-
-        <TabsContent value="shopify">
-          <Card>
-            <CardContent className="p-5">
-              <ShopifySyncState id={product.shopifyId} status={product.shopifyStatus} />
-            </CardContent>
-          </Card>
-        </TabsContent>
-
-        <TabsContent value="sales">
-          <HistoryTable kind="sales" sku={product.sku} productName={product.name} />
-        </TabsContent>
-
-        <TabsContent value="purchase">
-          <HistoryTable kind="purchase" sku={product.sku} productName={product.name} />
-        </TabsContent>
-
-        <TabsContent value="audit">
-          <Card>
-            <CardContent className="p-5">
-              <HistoryTable kind="audit" sku={product.sku} productName={product.name} />
-            </CardContent>
-          </Card>
-        </TabsContent>
+        <div className="mt-2 min-h-0 flex-1 overflow-auto rounded-lg border bg-card p-3">
+          <TabsContent value="overview" className="mt-0">
+            <OverviewTab product={product} rate={rate} />
+          </TabsContent>
+          <TabsContent value="pricing" className="mt-0">
+            <PricingTab product={product} variant={selectedVariant} rate={rate} />
+          </TabsContent>
+          <TabsContent value="inventory" className="mt-0">
+            <InventoryTab product={product} rows={variantRows} />
+          </TabsContent>
+          <TabsContent value="movements" className="mt-0">
+            <StockHistoryTab product={product} variants={variants} />
+          </TabsContent>
+          <TabsContent value="shopify" className="mt-0">
+            <ShopifyTab product={product} variant={selectedVariant} syncing={syncing} onSync={() => void syncShopify()} />
+          </TabsContent>
+          <TabsContent value="sales" className="mt-0">
+            <SalesHistoryTab product={product} variants={variants} />
+          </TabsContent>
+          <TabsContent value="purchase" className="mt-0">
+            <PurchaseHistoryTab product={product} variants={variants} />
+          </TabsContent>
+          <TabsContent value="audit" className="mt-0">
+            <AuditHistoryTab product={product} />
+          </TabsContent>
+        </div>
       </Tabs>
     </div>
   )
 }
 
-function QuickFact({ label, value, sub, tint }: { label: string; value: string; sub?: string; tint: 'teal' | 'green' | 'blue' | 'red' }) {
-  const tints = {
-    teal: 'border-primary-100 bg-primary-50/60',
-    green: 'border-success-100 bg-success-50/60',
-    blue: 'border-info-100 bg-info-50/60',
-    red: 'border-red-100 bg-red-50/60 dark:border-red-500/30',
+function rangeLabel(span: { min: number; max: number } | null, format: (n: number) => string) {
+  if (!span) return '—'
+  if (span.min === span.max) return format(span.min)
+  return `${format(span.min)} – ${format(span.max)}`
+}
+
+function Kpi({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rounded-lg border bg-card px-3 py-2">
+      <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">{label}</p>
+      <p className="mt-0.5 text-sm font-semibold tabular-nums text-foreground">{value}</p>
+    </div>
+  )
+}
+
+function Field({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="min-w-0">
+      <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">{label}</p>
+      <p className="truncate text-[13px] font-medium text-foreground">{value || '—'}</p>
+    </div>
+  )
+}
+
+function OverviewTab({ product, rate }: { product: Product; rate: number }) {
+  const gallery = productImageGallery(product)
+  const setup = product.setup
+  const selling = product.sellingPrice ?? 0
+  const cost = Number(product.costPrice ?? 0)
+  const salesMargin = setup?.salesMargin ?? (cost > 0 && selling > 0 ? Math.round(((selling - cost) / selling) * 10000) / 100 : null)
+  const mrp = setup?.mrp
+  const mrpMargin = setup?.mrpMargin
+  const shopify = shopifyStatusLabel(product.shopifyStatus)
+
+  return (
+    <div className="grid grid-cols-1 gap-3 lg:grid-cols-[140px_1fr]">
+      <div className="space-y-2">
+        <div className="flex h-[120px] items-center justify-center overflow-hidden rounded-md border border-dashed bg-muted/30 text-[11px] text-muted-foreground">
+          {gallery[0] ? <img src={gallery[0]} alt="" className="h-full w-full object-cover" /> : 'Product image (JPG / PNG)'}
+        </div>
+        <ul className="space-y-1 text-[11px] text-muted-foreground">
+          <li>{product.trackInventory === false ? '○' : '✓'} Track inventory</li>
+          <li>{product.chargeOnTax === false ? '○' : '✓'} Charge on tax</li>
+          <li>{product.shopifyStatus === 'synced' ? '✓' : '○'} Push to Shopify · {shopify}</li>
+        </ul>
+      </div>
+      <div className="space-y-3">
+        <section>
+          <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Basic</p>
+          <div className="grid grid-cols-2 gap-2 md:grid-cols-5">
+            <Field label="Product Name" value={product.name} />
+            <Field label="Category" value={product.category} />
+            <Field label="Sub Category" value={setup?.subCategory || 'Same as category'} />
+            <Field label="Brand" value={setup?.brandName || product.vendor || '—'} />
+            <Field label="Vendor" value={product.supplier || '—'} />
+            <Field label="Barcode No" value={product.sku} />
+            <Field label="HSN / SAC" value={product.hsn || '—'} />
+            <Field label="HUID" value={product.huid || '—'} />
+            <Field label="Unit" value={setup?.smallUnit || 'PCS'} />
+            <Field label="Piece Rate" value={product.pieceRateProduct ? formatCurrency(product.fixedPieceRate ?? selling) : 'Off'} />
+          </div>
+        </section>
+        <section>
+          <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Weight and pricing</p>
+          <div className="grid grid-cols-2 gap-2 md:grid-cols-5">
+            <Field label="Net Weight" value={formatWeight(product.netWeight).replace(' gm', ' g')} />
+            <Field label="Silver Rate" value={`₹${rate}/g`} />
+            <Field label="Making Charge" value={`₹${product.makingCharge ?? 0}/g`} />
+            <Field label="GST" value={`${product.gst ?? 3} %`} />
+            <Field label="Purity" value={product.purity != null ? `${product.purity} %` : '—'} />
+          </div>
+        </section>
+        <section>
+          <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Cost and margin</p>
+          <div className="grid grid-cols-2 gap-2 md:grid-cols-5">
+            <Field label="Pur Base Cost" value={cost > 0 ? formatCurrency(cost, { decimals: true }) : '—'} />
+            <Field label="Avg Pur Cost" value={cost > 0 ? formatCurrency(cost, { decimals: true }) : '—'} />
+            <Field label="Selling Price" value={formatCurrency(selling, { decimals: true })} />
+            <Field label="Sales Margin" value={salesMargin != null ? `${salesMargin} %` : '—'} />
+            <Field
+              label="M.R.P. Margin"
+              value={mrp != null && mrp > 0 ? `${formatCurrency(mrp)} · ${mrpMargin ?? '—'} %` : (mrpMargin != null ? `${mrpMargin} %` : '—')}
+            />
+          </div>
+        </section>
+      </div>
+    </div>
+  )
+}
+
+function PricingTab({ product, variant, rate }: { product: Product; variant: ProductVariant | null; rate: number }) {
+  const breakdown = productPriceBreakdown({ product, variant, silverRate: rate })
+  const title = variant
+    ? `${variant.title || variant.name || variant.sku} · ${formatWeight(breakdown.netWeight).replace(' gm', ' g')}`
+    : `${product.name} · ${formatWeight(breakdown.netWeight).replace(' gm', ' g')}`
+
+  if (product.pieceRateProduct) {
+    return (
+      <div className="grid gap-3 md:grid-cols-2">
+        <div className="rounded-lg border p-3">
+          <p className="text-sm font-semibold">{title}</p>
+          <PriceLine label="Fixed piece rate" value={formatCurrency(breakdown.computedPrice, { decimals: true })} />
+        </div>
+        <CompareCard breakdown={breakdown} />
+      </div>
+    )
   }
+
   return (
-    <div className={cn('rounded-lg border p-4', tints[tint])}>
-      <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{label}</p>
-      <p className="mt-1 text-lg font-bold text-foreground">{value}</p>
-      {sub ? <p className="mt-0.5 text-[11px] text-muted-foreground">{sub}</p> : null}
+    <div className="grid gap-3 md:grid-cols-2">
+      <div className="rounded-lg border p-3">
+        <p className="mb-2 text-sm font-semibold">{title}</p>
+        <PriceLine label={`Silver value @ ₹${breakdown.silverRate}/g`} value={formatCurrency(breakdown.silverValue, { decimals: true })} />
+        <PriceLine label={`Making @ ₹${breakdown.makingCharge}/g`} value={formatCurrency(breakdown.makingValue, { decimals: true })} />
+        {breakdown.addOn ? <PriceLine label="Variant add-on" value={formatCurrency(breakdown.addOn, { decimals: true })} /> : null}
+        <PriceLine label="Subtotal" value={formatCurrency(breakdown.subtotal, { decimals: true })} />
+        <PriceLine label={`GST ${breakdown.gstRate}%`} value={formatCurrency(breakdown.gst, { decimals: true })} />
+        <div className="mt-2 flex items-center justify-between text-sm font-semibold text-success-700">
+          <span>Computed price</span>
+          <span className="tabular-nums">{formatCurrency(breakdown.computedPrice, { decimals: true })}</span>
+        </div>
+      </div>
+      <CompareCard breakdown={breakdown} />
     </div>
   )
 }
 
-function InfoRow({ label, value, mono }: { label: string; value: string; mono?: boolean }) {
+function CompareCard({ breakdown }: { breakdown: ReturnType<typeof productPriceBreakdown> }) {
   return (
-    <div className="space-y-0.5">
-      <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{label}</p>
-      <p className={cn('text-[13px] font-medium text-foreground', mono && 'font-mono')}>{value}</p>
+    <div className="rounded-lg border p-3">
+      <p className="mb-2 text-sm font-semibold">Compare</p>
+      <PriceLine label="Current Shopify price" value={formatCurrency(breakdown.listedPrice, { decimals: true })} />
+      <PriceLine label="Difference" value={formatCurrency(breakdown.difference, { decimals: true })} />
+      <PriceLine label="Avg purchase cost" value={breakdown.costPrice != null ? formatCurrency(breakdown.costPrice, { decimals: true }) : '—'} />
+      <PriceLine label="Margin" value={breakdown.marginPct != null ? `${breakdown.marginPct} %` : '—'} />
+      <p className="mt-2 text-[11px] text-muted-foreground">Shopify price updates only after silver rate approval.</p>
     </div>
   )
 }
 
-function PriceRow({ label, value }: { label: string; value: string }) {
+function PriceLine({ label, value }: { label: string; value: string }) {
   return (
-    <div className="flex items-center justify-between text-sm">
+    <div className="flex items-center justify-between py-0.5 text-xs">
       <span className="text-muted-foreground">{label}</span>
       <span className="font-medium tabular-nums text-foreground">{value}</span>
     </div>
   )
 }
 
-function MiniStat({ label, value, sub }: { label: string; value: string; sub?: string }) {
+function InventoryTab({
+  product,
+  rows,
+}: {
+  product: Product
+  rows: Array<{ variant: ProductVariant; stock: number; reorder: number; status: ReturnType<typeof stockStatus>; weight: number; price: number }>
+}) {
+  const stock = product.stock ?? 0
+  const weightOnHand = rows.length > 0
+    ? rows.reduce((sum, row) => sum + row.weight * Math.max(0, row.stock), 0)
+    : (product.netWeight ?? 0) * Math.max(0, stock)
+  const cost = Number(product.costPrice ?? 0)
+  const retail = rows.length > 0
+    ? rows.reduce((sum, row) => sum + row.price * Math.max(0, row.stock), 0)
+    : (product.sellingPrice ?? 0) * Math.max(0, stock)
+  const inventoryRows = rows.length > 0
+    ? rows
+    : [{
+        variant: { id: product.id, sku: product.sku, title: product.name } as ProductVariant,
+        stock,
+        reorder: product.reorderLevel ?? 0,
+        status: stockStatus(stock, product.reorderLevel),
+        weight: product.netWeight,
+        price: product.sellingPrice,
+      }]
+
   return (
-    <div className="rounded-md border bg-card p-3">
-      <p className="text-[11px] uppercase tracking-wide text-muted-foreground">{label}</p>
-      <p className="mt-0.5 text-sm font-semibold text-foreground">{value}</p>
-      {sub ? <p className="mt-0.5 text-[11px] text-muted-foreground">{sub}</p> : null}
+    <div className="space-y-3">
+      <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
+        <Kpi label="Available" value={`${stock} pcs`} />
+        <Kpi label="Weight on hand" value={formatWeight(weightOnHand).replace(' gm', ' g')} />
+        <Kpi label="Value at cost" value={cost > 0 ? formatCurrency(cost * Math.max(0, stock), { decimals: true }) : '—'} />
+        <Kpi label="Value at retail" value={formatCurrency(retail, { decimals: true })} />
+      </div>
+      <table className="w-full text-left text-xs">
+        <thead className="text-[10px] uppercase tracking-wide text-muted-foreground">
+          <tr>
+            <th className="py-1.5 font-medium">Variant</th>
+            <th className="py-1.5 text-right font-medium">Available</th>
+            <th className="py-1.5 text-right font-medium">Reorder level</th>
+            <th className="py-1.5 font-medium">Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          {inventoryRows.map((row) => (
+            <tr key={row.variant.id} className="border-t">
+              <td className="py-1.5 font-medium">{row.variant.title || row.variant.sku}</td>
+              <td className="py-1.5 text-right tabular-nums">{row.stock}</td>
+              <td className="py-1.5 text-right tabular-nums">{row.reorder}</td>
+              <td className={cn(
+                'py-1.5',
+                row.status.kind === 'in-stock' && 'text-success-700',
+                row.status.kind === 'low' && 'text-amber-600',
+                row.status.kind === 'out' && 'text-red-600',
+              )}>
+                {row.status.label}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+function ShopifyTab({
+  product,
+  variant,
+  syncing,
+  onSync,
+}: {
+  product: Product
+  variant: ProductVariant | null
+  syncing: boolean
+  onSync: () => void
+}) {
+  const status = shopifyStatusLabel(product.shopifyStatus)
+  const listing = shopifyListingLabel(product.shopifyStatus, product.status)
+  const price = variant ? variantEffectivePrice(product.sellingPrice, variant) : product.sellingPrice
+  return (
+    <div className="flex flex-wrap items-start gap-3">
+      <div className="min-w-[240px] rounded-lg border p-3 text-xs">
+        <PriceLine label="Listing" value={listing} />
+        <PriceLine label="Shopify ID" value={product.shopifyId || '—'} />
+        <PriceLine label="Sync status" value={status} />
+        <PriceLine label="Last sync" value="—" />
+        <PriceLine
+          label={variant ? `Shopify price (${variant.title || variant.sku})` : 'Shopify price'}
+          value={formatCurrency(price, { decimals: true })}
+        />
+      </div>
+      <div className="flex flex-col gap-2">
+        <Button variant="outline" size="sm" onClick={onSync} disabled={syncing}>
+          <RefreshCw className={cn('h-3.5 w-3.5', syncing && 'animate-spin')} /> Sync now
+        </Button>
+        {product.shopifyId && product.shopifyStatus !== 'deleted_on_shopify' ? (
+          <Button variant="outline" size="sm" asChild>
+            <a href={`https://admin.shopify.com/products/${product.shopifyId}`} target="_blank" rel="noreferrer">Open in Shopify</a>
+          </Button>
+        ) : null}
+      </div>
+    </div>
+  )
+}
+
+function useAsyncRows<T>(loader: () => Promise<T[]>, deps: unknown[]) {
+  const [rows, setRows] = useState<T[]>([])
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    let cancelled = false
+    queueMicrotask(() => {
+      setLoading(true)
+      setError('')
+      loader()
+        .then((data) => { if (!cancelled) setRows(data) })
+        .catch((e) => { if (!cancelled) { setRows([]); setError(e instanceof Error ? e.message : 'Could not load data') } })
+        .finally(() => { if (!cancelled) setLoading(false) })
+    })
+    return () => { cancelled = true }
+    // The caller owns the dependency list for this loader.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, deps)
+  return { rows, loading, error }
+}
+
+function HistoryState({ loading, error, empty, emptyText }: { loading: boolean; error: string; empty: boolean; emptyText: string }) {
+  if (loading) return <p className="text-xs text-muted-foreground">Loading…</p>
+  if (error) return <p className="text-xs text-red-600 dark:text-red-400">{error}</p>
+  if (empty) return <p className="text-xs text-muted-foreground">{emptyText}</p>
+  return null
+}
+
+function StockHistoryTab({ product, variants }: { product: Product; variants: ProductVariant[] }) {
+  const skuKey = [product.sku, ...variants.map((v) => v.sku)].join('|')
+  const { rows, loading, error } = useAsyncRows(async () => {
+    const skus = [...new Set([product.sku, ...variants.map((v) => v.sku)].filter(Boolean))]
+    const [levels, ...movementSets] = await Promise.all([
+      dbApi.getStockLevels(product.sku),
+      ...skus.map((sku) => dbApi.getStockMovements(sku)),
+    ])
+    const movements = movementSets.flat()
+    const seen = new Set<string>()
+    const unique = movements.filter((row) => {
+      if (seen.has(row.id)) return false
+      seen.add(row.id)
+      return true
+    })
+    unique.sort((a, b) => String(b.date ?? '').localeCompare(String(a.date ?? '')))
+    return [{ levels, movements: unique }]
+  }, [skuKey, product.sku])
+
+  const payload = rows[0]
+  const locationText = payload?.levels.length
+    ? payload.levels.map((level) => `${rowLocationLabel(level)} ${level.qty} pcs`).join(' · ')
+    : 'No location balances yet'
+
+  return (
+    <div className="space-y-2">
+      <HistoryState loading={loading} error={error} empty={false} emptyText="" />
+      {!loading && !error ? (
+        <>
+          <p className="text-xs text-muted-foreground">Stock by location: {locationText}</p>
+          {!payload || payload.movements.length === 0 ? (
+            <p className="text-xs text-muted-foreground">No stock movements recorded for this product.</p>
+          ) : (
+            <table className="w-full text-left text-xs">
+              <thead className="text-[10px] uppercase tracking-wide text-muted-foreground">
+                <tr>
+                  <th className="py-1.5 font-medium">Date</th>
+                  <th className="py-1.5 font-medium">Type</th>
+                  <th className="py-1.5 font-medium">Variant</th>
+                  <th className="py-1.5 text-right font-medium">Change</th>
+                  <th className="py-1.5 text-right font-medium">Balance</th>
+                  <th className="py-1.5 font-medium">Ref</th>
+                </tr>
+              </thead>
+              <tbody>
+                {payload.movements.map((row) => (
+                  <tr key={row.id} className="border-t">
+                    <td className="py-1.5">{row.date ? formatDate(row.date) : '—'}</td>
+                    <td className="py-1.5">{movementType(row.type)}</td>
+                    <td className="py-1.5">{row.variantTitle || row.variantSku || '—'}</td>
+                    <td className={cn('py-1.5 text-right tabular-nums', Number(row.qty) < 0 ? 'text-red-600' : 'text-success-700')}>
+                      {Number(row.qty) > 0 ? '+' : ''}{row.qty}
+                    </td>
+                    <td className="py-1.5 text-right tabular-nums">{row.stockAfter ?? '—'}</td>
+                    <td className="py-1.5 font-mono">{row.refId || row.note || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </>
+      ) : null}
     </div>
   )
 }
 
 const MOVEMENT_LABEL: Record<string, string> = {
-  purchase_in: 'Purchase received',
-  purchase_return_out: 'Purchase returned',
-  sale_out: 'Sold',
+  purchase_in: 'Purchase',
+  purchase_return_out: 'Purchase return',
+  sale_out: 'Sale',
   sale_return_in: 'Sales return',
   transfer_in: 'Transfer in',
   transfer_out: 'Transfer out',
@@ -547,460 +717,157 @@ const MOVEMENT_LABEL: Record<string, string> = {
   manual: 'Manual adjustment',
 }
 
-/** Column layout for the CSV export — plain accessors, no cells. */
-const EXPORT_COLUMNS: Array<{ accessorKey: string; header: string }> = [
-  { accessorKey: 'date', header: 'Date' },
-  { accessorKey: 'type', header: 'Movement' },
-  { accessorKey: 'variant', header: 'Variant' },
-  { accessorKey: 'location', header: 'Location' },
-  { accessorKey: 'qty', header: 'Qty' },
-  { accessorKey: 'stockAfter', header: 'Balance After' },
-  { accessorKey: 'reference', header: 'Reference' },
-  { accessorKey: 'note', header: 'Note' },
-]
-
-/** `Red · OL-GIF-001-RED`, `Unattributed (legacy)`, or '' for product-level. */
-function movementVariantLabel(m: { variantTitle?: string | null; variantSku?: string | null; unattributed?: boolean }): string {
-  if (m.variantTitle || m.variantSku) return [m.variantTitle, m.variantSku].filter(Boolean).join(' · ')
-  if (m.unattributed) return 'Unattributed (legacy)'
-  return ''
+function movementType(type: string) {
+  return MOVEMENT_LABEL[type] ?? type
 }
 
-/**
- * The stock ledger for one product: every movement with the balance it left
- * behind, plus where the stock sits right now. Stock used to be a bare number
- * with no way to ask why.
- */
-function StockHistory({ sku, productName }: { sku: string; productName: string }) {
-  const [movements, setMovements] = useState<Awaited<ReturnType<typeof dbApi.getStockMovements>>>([])
-  const [levels, setLevels] = useState<Awaited<ReturnType<typeof dbApi.getStockLevels>>>([])
-  const [loading, setLoading] = useState(true)
-  const [from, setFrom] = useState('')
-  const [to, setTo] = useState('')
-
-  useEffect(() => {
-    let cancelled = false
-    queueMicrotask(() => {
-      setLoading(true)
-      Promise.all([dbApi.getStockMovements(sku, { from, to }), dbApi.getStockLevels(sku)])
-        .then(([m, l]) => {
-          if (cancelled) return
-          setMovements(m)
-          setLevels(l)
-        })
-        .catch(() => undefined)
-        .finally(() => { if (!cancelled) setLoading(false) })
-    })
-    return () => { cancelled = true }
-  }, [sku, from, to])
-
-  // Ranges are for reading and reporting ("what left the shop in March"), so the
-  // filtered set is what gets exported — not the whole ledger.
-  const filtered = Boolean(from || to)
-
-  const handleExport = () => {
-    const rows = movements.map((m) => ({
-      date: m.date ? new Date(m.date).toISOString() : '',
-      type: MOVEMENT_LABEL[m.type] ?? m.type,
-      variant: movementVariantLabel(m),
-      // The exported file is user-facing too: the readable label, never the id.
-      location: rowLocationLabel(m),
-      qty: Number(m.qty ?? 0),
-      stockAfter: Number(m.stockAfter ?? 0),
-      reference: m.refType ? `${m.refType}${m.refId ? `:${m.refId}` : ''}` : '',
-      note: m.note ?? '',
-    }))
-    exportTable(`stock-history-${productName.replace(/[^\w-]+/g, '-').toLowerCase()}-${new Date().toISOString().slice(0, 10)}`, EXPORT_COLUMNS, rows)
-    toast.success(`Exported ${rows.length} movement${rows.length === 1 ? '' : 's'}`)
-  }
-
-  const clearRange = () => {
-    setFrom('')
-    setTo('')
-  }
-
-  return (
-    <div className="space-y-4">
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-sm">Stock by location</CardTitle>
-          <CardDescription>Where this product is physically held right now.</CardDescription>
-        </CardHeader>
-        <CardContent>
-          {levels.length === 0 ? (
-            <p className="text-sm text-muted-foreground">
-              No per-location balances yet. Stock is recorded against a location as soon as it first moves.
-            </p>
-          ) : (
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-              {/* One card per (location, variant): a multi-variant product has
-                  several rows at the same location and they all matter. */}
-              {levels.map((l) => (
-                <div
-                  key={l.variantId ? `${l.locationId}::${l.variantId}` : l.locationId}
-                  className="rounded-md border bg-card p-3"
-                >
-                  <p className="text-[11px] uppercase tracking-wide text-muted-foreground" title={l.locationName ?? undefined}>
-                    {rowLocationLabel(l)}
-                  </p>
-                  {l.variantSku || l.variantTitle ? (
-                    <p className="mt-0.5 truncate text-[11px] text-foreground/80" title={l.variantSku ?? undefined}>
-                      {[l.variantTitle, l.variantSku].filter(Boolean).join(' · ')}
-                    </p>
-                  ) : null}
-                  <p className="mt-0.5 text-sm font-semibold tabular-nums text-foreground">{l.qty} pcs</p>
-                </div>
-              ))}
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <CardTitle className="text-sm">Movement history</CardTitle>
-              <CardDescription>
-                Every change to this product&apos;s stock, with the balance it left behind.
-              </CardDescription>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Input
-                type="date"
-                aria-label="From date"
-                value={from}
-                onChange={(e) => setFrom(e.target.value)}
-                className="h-8 w-[140px] text-xs"
-              />
-              <span className="text-xs text-muted-foreground">to</span>
-              <Input
-                type="date"
-                aria-label="To date"
-                value={to}
-                onChange={(e) => setTo(e.target.value)}
-                className="h-8 w-[140px] text-xs"
-              />
-              {filtered ? (
-                <Button variant="ghost" size="sm" onClick={clearRange} className="h-8 text-xs">
-                  Clear
-                </Button>
-              ) : null}
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={handleExport}
-                disabled={loading || movements.length === 0}
-                className="h-8 text-xs"
-              >
-                <Download className="h-3.5 w-3.5" /> Export CSV
-              </Button>
-            </div>
-          </div>
-        </CardHeader>
-        <CardContent>
-          {loading ? (
-            <p className="text-sm text-muted-foreground">Loading history…</p>
-          ) : movements.length === 0 ? (
-            <p className="text-sm text-muted-foreground">
-              {filtered
-                ? 'No movements recorded in this date range.'
-                : 'No movements recorded yet. Stock changes appear here from the moment the ledger starts tracking this product.'}
-            </p>
-          ) : (
-            <ul className="divide-y">
-              {movements.slice(0, 100).map((m) => {
-                const qty = Number(m.qty ?? 0)
-                const incoming = qty > 0
-                const where = rowLocationLabel(m)
-                return (
-                  <li key={m.id} className="flex items-center justify-between gap-4 py-2.5">
-                    <div className="min-w-0">
-                      <p className="truncate text-sm font-medium text-foreground">
-                        {MOVEMENT_LABEL[m.type] ?? m.type}
-                        {m.variantTitle || m.variantSku ? (
-                          <Badge variant="muted" className="ml-2 align-middle font-normal">
-                            {[m.variantTitle, m.variantSku].filter(Boolean).join(' · ')}
-                          </Badge>
-                        ) : m.unattributed ? (
-                          // Legacy movement on a product that HAS variants:
-                          // no variant can be named for it without guessing, so
-                          // it is labelled for what it is and left alone.
-                          <Badge
-                            variant="warning"
-                            className="ml-2 align-middle font-normal"
-                            title="Written before variant tracking — this product's variants cannot be guessed for it"
-                          >
-                            Unattributed
-                          </Badge>
-                        ) : null}
-                      </p>
-                      <p className="text-[11px] text-muted-foreground">
-                        {m.date ? formatDateTime(m.date) : '—'}
-                        {where !== '—' ? ` · ${where}` : ''}
-                        {m.note ? ` · ${m.note}` : ''}
-                      </p>
-                    </div>
-                    <div className="shrink-0 text-right">
-                      <p className={`text-sm font-semibold tabular-nums ${incoming ? 'text-success-600' : 'text-destructive'}`}>
-                        {incoming ? '+' : ''}{qty}
-                      </p>
-                      <p className="text-[11px] text-muted-foreground">
-                        → {Number(m.stockAfter ?? 0)} on hand
-                      </p>
-                    </div>
-                  </li>
-                )
-              })}
-            </ul>
-          )}
-          {!loading && movements.length > 100 ? (
-            <p className="mt-3 text-[11px] text-muted-foreground">
-              Showing the 100 most recent of {movements.length} movements in range. Narrow the dates or export to
-              CSV to see them all.
-            </p>
-          ) : null}
-        </CardContent>
-      </Card>
-    </div>
-  )
-}
-
-function PricingEngine({ netWeight, rate, makingCharge, sellingPrice, pieceRateProduct, fixedPieceRate }: { netWeight: number; rate: number; makingCharge: number; sellingPrice: number; pieceRateProduct?: boolean; fixedPieceRate?: number }) {
-  // Piece Rate Product: the price is fixed per piece, so the silver-rate
-  // breakdown below does not describe it — show the fixed rate instead.
-  if (pieceRateProduct) {
-    return (
-      <div className="space-y-2.5">
-        <p className="text-sm font-semibold">Pricing Engine</p>
-        <PriceRow label="Pricing mode" value="Piece rate (fixed per piece)" />
-        <PriceRow
-          label="Fixed Piece Rate"
-          value={`₹${(Number(fixedPieceRate) || sellingPrice).toLocaleString('en-IN', { maximumFractionDigits: 2 })} / pc`}
-        />
-        <Separator />
-        <PriceRow label="Selling price" value={formatCurrency(sellingPrice)} />
-        <p className="text-[11px] text-muted-foreground">
-          Fixed price per piece — silver rate changes and Shopify sync never recompute it.
-        </p>
-      </div>
+function SalesHistoryTab({ product, variants }: { product: Product; variants: ProductVariant[] }) {
+  const skus = useMemo(() => new Set([product.sku, ...variants.map((v) => v.sku)].filter(Boolean)), [product.sku, variants])
+  const { rows, loading, error } = useAsyncRows(async () => {
+    const invoices = await dbApi.getInvoicesWithItems()
+    return invoices.flatMap((inv) =>
+      (inv.items ?? [])
+        .filter((item) => skus.has(item.sku))
+        .map((item) => ({
+          id: `${inv.id}-${item.sku}-${item.qty}`,
+          date: inv.date,
+          invoice: inv.number,
+          customer: inv.customer,
+          variant: variants.find((v) => v.sku === item.sku)?.title || item.sku,
+          qty: item.qty,
+          amount: Number(item.amount),
+        })),
     )
-  }
-  const sv = netWeight * rate
-  const mc = netWeight * makingCharge
-  const sub = sv + mc
-  const g = (sub * 3) / 100
-  const total = sub + g
-  const diff = total - sellingPrice
+  }, [product.id, [...skus].join('|')])
+
   return (
-    <div className="grid grid-cols-1 gap-6 md:gap-8 md:grid-cols-2">
-      <div className="space-y-2.5">
-        <p className="text-sm font-semibold">Pricing Engine</p>
-        <PriceRow label="Net Silver Weight" value={formatWeight(netWeight)} />
-        <PriceRow label="Current Silver Rate" value={`₹${rate.toFixed(2)} / gm`} />
-        <PriceRow label="Silver Value" value={formatCurrency(sv)} />
-        <PriceRow label={`Making Charge @ ₹${makingCharge}/g`} value={formatCurrency(mc)} />
-        <Separator />
-        <PriceRow label="Subtotal" value={formatCurrency(sub)} />
-        <PriceRow label={`GST @ 3%`} value={formatCurrency(g)} />
-        <Separator />
-        <PriceRow label="Computed Final Price" value={formatCurrency(total)} />
-      </div>
-      <div className="rounded-lg border bg-muted/40 p-4">
-        <p className="text-sm font-semibold">Compare</p>
-        <div className="mt-3 space-y-2">
-          <PriceRow label="Computed price" value={formatCurrency(total)} />
-          <PriceRow label="Current Shopify price" value={formatCurrency(sellingPrice)} />
-          <div className={cn('mt-2 flex items-center justify-between rounded-md px-3 py-2', Math.abs(diff) < 0.5 ? 'bg-success-50 text-success-700' : 'bg-warning-50 text-warning-700')}>
-            <span className="text-sm font-medium">Difference</span>
-            <span className="text-sm font-bold tabular-nums">
-              {diff >= 0 ? '+' : ''}{formatCurrency(diff)}
-            </span>
-          </div>
-          <p className="text-[11px] text-muted-foreground">
-            Price sync to Shopify is triggered only after admin approval in Silver Rate management.
-          </p>
-        </div>
-      </div>
+    <div>
+      <HistoryState loading={loading} error={error} empty={!loading && !error && rows.length === 0} emptyText="No sales recorded for this product." />
+      {!loading && !error && rows.length > 0 ? (
+        <table className="w-full text-left text-xs">
+          <thead className="text-[10px] uppercase tracking-wide text-muted-foreground">
+            <tr>
+              <th className="py-1.5 font-medium">Date</th>
+              <th className="py-1.5 font-medium">Invoice</th>
+              <th className="py-1.5 font-medium">Customer</th>
+              <th className="py-1.5 font-medium">Variant</th>
+              <th className="py-1.5 text-right font-medium">Qty</th>
+              <th className="py-1.5 text-right font-medium">Amount</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.id} className="border-t">
+                <td className="py-1.5">{formatDate(row.date)}</td>
+                <td className="py-1.5 font-medium">{row.invoice}</td>
+                <td className="py-1.5">{row.customer}</td>
+                <td className="py-1.5">{row.variant}</td>
+                <td className="py-1.5 text-right tabular-nums">{row.qty}</td>
+                <td className="py-1.5 text-right tabular-nums">{formatCurrency(row.amount, { decimals: true })}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : null}
     </div>
   )
 }
 
-function ShopifySyncState({ id, status }: { id?: string; status: Product['shopifyStatus'] }) {
-  const states: Record<NonNullable<Product['shopifyStatus']>, { label: string; cls: string }> = {
-    synced: { label: 'Product is synced with Shopify', cls: 'bg-success-50 text-success-700' },
-    pending: { label: 'Price update pending admin approval', cls: 'bg-warning-50 text-warning-700' },
-    'not-listed': { label: 'Not listed on Shopify yet', cls: 'bg-muted text-muted-foreground' },
-    error: { label: 'Sync failed — retry required', cls: 'bg-red-50 text-red-600 dark:text-red-400' },
-  }
-  const s = states[status ?? 'not-listed'] ?? { label: 'Not listed on Shopify yet', cls: 'bg-muted text-muted-foreground' }
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between rounded-lg border p-4">
-        <div className="flex items-center gap-3">
-          <div className={cn('flex h-10 w-10 items-center justify-center rounded-md', s.cls)}>
-            <ShoppingBag className="h-5 w-5" />
-          </div>
-          <div>
-            <p className="text-sm font-semibold text-foreground">Shopify listing</p>
-            <p className="text-xs text-muted-foreground">{s.label}</p>
-          </div>
-        </div>
-        <Badge variant={status === 'synced' ? 'success' : status === 'pending' ? 'warning' : status === 'error' ? 'danger' : 'muted'} dot>
-          {s.label.split(' ')[0]}
-        </Badge>
-      </div>
-      <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
-        <MiniStat label="Shopify ID" value={id ?? '—'} />
-        <MiniStat label="Sync status" value={status ?? '—'} />
-      </div>
-    </div>
-  )
-}
-
-interface HistoryRow {
-  cells: string[]
-  first?: boolean
-}
-
-function HistoryTable({ kind, sku, productName }: { kind: 'sales' | 'purchase' | 'audit'; sku: string; productName: string }) {
-  const [rows, setRows] = useState<HistoryRow[]>([])
-  const [loading, setLoading] = useState(true)
-  const [available, setAvailable] = useState(true)
-
-  useEffect(() => {
-    let cancelled = false
-    queueMicrotask(() => {
-      setLoading(true)
-      setAvailable(true)
-
-    const load =
-      kind === 'sales'
-        ? dbApi.getInvoicesWithItems().then((invoices) =>
-            invoices.flatMap((inv) =>
-              (inv.items ?? [])
-                .filter((it) => it.sku === sku)
-                .map((it) => ({
-                  cells: [
-                    inv.number,
-                    formatDate(inv.date),
-                    inv.customer,
-                    `${it.qty} pcs`,
-                    `${Number(it.weight).toFixed(2)} gm`,
-                    formatCurrency(Number(it.amount)),
-                  ],
-                })),
-            ),
-          )
-        : kind === 'purchase'
-          ? Promise.resolve([])
-          : dbApi
-              .getAuditLogs()
-              .then((logs) =>
-                logs
-                  .filter((l) => (l.entity ?? '').toLowerCase().includes(sku.toLowerCase()) || (l.entity ?? '').toLowerCase().includes(productName.toLowerCase()))
-                  .slice(0, 20)
-                  .map((l) => ({
-                    first: true,
-                    cells: [formatDate(l.timestamp), l.user, l.action, l.changes],
-                  })),
-              )
-              .then((rows) => {
-                setAvailable(rows.length > 0)
-                return rows
-              })
-
-    load
-      .then((data) => {
-        if (!cancelled) {
-          if (kind === 'purchase') {
-            setAvailable(false)
-          } else if (kind === 'sales' && data.length === 0) {
-            setAvailable(false)
-          }
-          setRows(data)
-          setLoading(false)
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setAvailable(false)
-          setLoading(false)
-        }
-      })
+function PurchaseHistoryTab({ product, variants }: { product: Product; variants: ProductVariant[] }) {
+  const skuKey = [product.sku, ...variants.map((v) => v.sku)].join('|')
+  const { rows, loading, error } = useAsyncRows(async () => {
+    const invoices = await dbApi.getPurchaseInvoices()
+    const details = await Promise.all(invoices.slice(0, 80).map((inv) => dbApi.getPurchaseInvoiceWithItems(inv.id).catch(() => null)))
+    const skus = new Set([product.sku, ...variants.map((v) => v.sku)])
+    return details.flatMap((inv) => {
+      if (!inv) return []
+      return (inv.lines ?? [])
+        .filter((line) => line.productId === product.id || skus.has(line.sku))
+        .map((line) => ({
+          id: `${inv.id}-${line.id ?? line.sku}`,
+          date: inv.date,
+          invoice: inv.number,
+          supplier: inv.supplier,
+          variant: variants.find((v) => v.id === line.variantId || v.sku === line.sku)?.title || line.sku,
+          qty: line.qty,
+          amount: Number(line.amount),
+        }))
     })
-
-    return () => {
-      cancelled = true
-    }
-  }, [kind, sku, productName])
-
-  const columns: { label: string; align?: 'right' }[] =
-    kind === 'sales'
-      ? [
-          { label: 'Invoice' },
-          { label: 'Date' },
-          { label: 'Customer' },
-          { label: 'Qty' },
-          { label: 'Weight' },
-          { label: 'Amount', align: 'right' },
-        ]
-      : kind === 'purchase'
-        ? [
-            { label: 'Purchase Invoice' },
-            { label: 'Date' },
-            { label: 'Supplier' },
-            { label: 'Rate' },
-            { label: 'Qty' },
-            { label: 'Cost', align: 'right' },
-          ]
-        : [
-            { label: 'Timestamp' },
-            { label: 'User' },
-            { label: 'Action' },
-            { label: 'Changes' },
-          ]
+  }, [product.id, skuKey])
 
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="text-sm">{kind === 'sales' ? 'Sales History' : kind === 'purchase' ? 'Purchase History' : 'Audit History'}</CardTitle>
-        <CardDescription>Recent activity for {sku}</CardDescription>
-      </CardHeader>
-      <CardContent className="p-0">
-        {loading ? (
-          <div className="flex h-24 items-center justify-center text-xs text-muted-foreground">Loading...</div>
-        ) : !available ? (
-          <div className="flex h-24 items-center justify-center px-4 text-center text-xs text-muted-foreground">
-            {kind === 'purchase'
-              ? 'Purchase line items are not tracked per product yet.'
-              : kind === 'sales'
-                ? 'No sales recorded for this product.'
-                : 'No audit events reference this product.'}
-          </div>
-        ) : (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                {columns.map((c) => (
-                  <TableHead key={c.label} className={cn(c.align === 'right' && 'text-right')}>{c.label}</TableHead>
-                ))}
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {rows.map((r, i) => (
-                <TableRow key={i}>
-                  {r.cells.map((cell, ci) => (
-                    <TableCell key={ci} className={cn(columns[ci]?.align === 'right' && 'text-right tabular-nums')}>
-                      <span className={cn(r.first || ci === 0 ? 'font-medium text-foreground' : 'text-muted-foreground')}>{cell}</span>
-                    </TableCell>
-                  ))}
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        )}
-      </CardContent>
-    </Card>
+    <div>
+      <HistoryState loading={loading} error={error} empty={!loading && !error && rows.length === 0} emptyText="No purchases recorded for this product." />
+      {!loading && !error && rows.length > 0 ? (
+        <table className="w-full text-left text-xs">
+          <thead className="text-[10px] uppercase tracking-wide text-muted-foreground">
+            <tr>
+              <th className="py-1.5 font-medium">Date</th>
+              <th className="py-1.5 font-medium">Invoice</th>
+              <th className="py-1.5 font-medium">Supplier</th>
+              <th className="py-1.5 font-medium">Variant</th>
+              <th className="py-1.5 text-right font-medium">Qty</th>
+              <th className="py-1.5 text-right font-medium">Amount</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.id} className="border-t">
+                <td className="py-1.5">{formatDate(row.date)}</td>
+                <td className="py-1.5 font-medium">{row.invoice}</td>
+                <td className="py-1.5">{row.supplier}</td>
+                <td className="py-1.5">{row.variant}</td>
+                <td className="py-1.5 text-right tabular-nums">{row.qty}</td>
+                <td className="py-1.5 text-right tabular-nums">{formatCurrency(row.amount, { decimals: true })}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : null}
+    </div>
+  )
+}
+
+function AuditHistoryTab({ product }: { product: Product }) {
+  const { rows, loading, error } = useAsyncRows(async () => {
+    const [audit, activity] = await Promise.all([
+      dbApi.getAuditLogs().catch(() => []),
+      dbApi.getActivityLogs().catch(() => []),
+    ])
+    const needle = [product.sku, product.name, product.id].map((v) => v.toLowerCase())
+    const matches = (text: string) => needle.some((n) => n && text.toLowerCase().includes(n))
+    const fromAudit = audit
+      .filter((row) => matches(`${row.entity} ${row.changes} ${row.action}`))
+      .map((row) => ({ id: `a-${row.id}`, date: row.timestamp, user: row.user, event: row.changes || row.action }))
+    const fromActivity = activity
+      .filter((row) => matches(`${row.entity} ${row.details ?? ''} ${row.action}`))
+      .map((row) => ({ id: `c-${row.id}`, date: row.timestamp, user: row.user, event: row.details || row.action }))
+    return [...fromAudit, ...fromActivity].sort((a, b) => String(b.date).localeCompare(String(a.date))).slice(0, 50)
+  }, [product.id, product.sku, product.name])
+
+  return (
+    <div>
+      <HistoryState loading={loading} error={error} empty={!loading && !error && rows.length === 0} emptyText="No audit events reference this product." />
+      {!loading && !error && rows.length > 0 ? (
+        <table className="w-full text-left text-xs">
+          <thead className="text-[10px] uppercase tracking-wide text-muted-foreground">
+            <tr>
+              <th className="py-1.5 font-medium">Date</th>
+              <th className="py-1.5 font-medium">User</th>
+              <th className="py-1.5 font-medium">Event</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr key={row.id} className="border-t">
+                <td className="py-1.5 whitespace-nowrap">{formatDateTime(row.date)}</td>
+                <td className="py-1.5">{row.user}</td>
+                <td className="py-1.5">{row.event}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : null}
+    </div>
   )
 }
