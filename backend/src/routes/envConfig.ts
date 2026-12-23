@@ -93,6 +93,33 @@ function maskValue(v: string): string {
   return v.length <= 4 ? '••••' : '••••' + v.slice(-4)
 }
 
+/**
+ * Resolve one stored value for display: decrypt whatever arrives as
+ * ciphertext — whatever the `secret` flag says — then mask secrets.
+ *
+ * `/settings/connections` used to write SHOPIFY_STORE_URL encrypted while this
+ * route read non-secret keys verbatim, so the "Store domain" input rendered
+ * raw `encV1:…`. `decryptSecret()` leaves a plain value unchanged, so this is
+ * safe for every key and never double-decrypts.
+ */
+export function displayEnvValue(def: { secret?: boolean }, rawVal: string): string {
+  const plain = rawVal ? decryptSecret(rawVal) : ''
+  return def.secret ? (plain ? maskValue(plain) : '') : plain
+}
+
+/**
+ * Normalise one incoming value for storage.
+ *
+ * Ciphertext arriving for a PLAIN field (the old SHOPIFY_STORE_URL write) is
+ * decrypted first — a plaintext input must never be persisted, or re-encrypted
+ * on top of itself. Ciphertext for a secret is kept as-is (never double
+ * encrypted) and a fresh secret is encrypted here.
+ */
+export function valueForStorage(def: { secret?: boolean }, value: string): string {
+  if (value && isEncryptedSecret(value)) return def.secret ? value : decryptSecret(value) || value
+  return def.secret && value ? encryptSecret(value) : value
+}
+
 export function registerEnvConfigRoutes(app: Express) {
   const envConfigRouter = Router()
 
@@ -102,9 +129,7 @@ export function registerEnvConfigRoutes(app: Express) {
     const configured: Record<string, boolean> = {}
     for (const def of ENV_CONFIG_DEFS) {
       const rawVal = raw.get(def.key) ?? process.env[def.key] ?? ''
-      // Secrets are decrypted then re-masked for display
-      const plain = def.secret && rawVal ? decryptSecret(rawVal) : rawVal
-      values[def.key] = def.secret ? (plain ? maskValue(plain) : '') : plain
+      values[def.key] = displayEnvValue(def, rawVal)
       configured[def.key] = rawVal.trim().length > 0
     }
     res.json({ defs: ENV_CONFIG_DEFS, values, configured })
@@ -122,8 +147,7 @@ export function registerEnvConfigRoutes(app: Express) {
         // U+FFFD appears when a mask char was corrupted in transit — a real
         // credential never contains it, so treat both as “unchanged”.
         if (value.startsWith('•') || value.includes('\uFFFD')) { skipped.push(def.key); continue }
-        // Already ciphertext (encV1:…) → store as-is, never double-encrypt
-        if (def.secret && value && !isEncryptedSecret(value)) value = encryptSecret(value)
+        value = valueForStorage(def, value)
         if (def.key === 'PUBLIC_BASE_URL' && value) {
           value = value.replace(/\/+$/, '')
           if (!/^https:\/\/.+/.test(value)) {

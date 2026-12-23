@@ -6,7 +6,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Badge } from '@/components/ui/badge'
 import { RequireModule } from '@/components/RequirePermission'
-import { backupApi, dbApi, shopifyApi } from '@/lib/api'
+import { backupApi, dbApi, envConfigApi, shopifyApi } from '@/lib/api'
 import type { ConnectionSettings, DbStatus } from '@/types'
 import { PageHeader } from '@/components/ui/page-header'
 import { EnvConfigSection } from '@/components/EnvConfigSection'
@@ -35,7 +35,14 @@ export default function ConnectionsPage() {
           subtitle="Shopify, database, email, WhatsApp, payments and off-site backup — configure everything from here, no backend access needed."
         />
         <ConnectionsTab />
-        <EnvConfigSection />
+        {/* Everything not owned by a dedicated card above: Shopify, Order
+            Email Ingest, WhatsApp and Off-Site Backup each have their own
+            card now, so this panel only holds the remaining groups — no
+            duplicate inputs, no second way to save them. */}
+        <EnvConfigSection
+          groups={['notifications', 'payments', 'server']}
+          description="Email notifications, Razorpay payments and server settings — values are saved to the server .env (secrets encrypted). No backend access needed."
+        />
       </div>
     </RequireModule>
   )
@@ -74,6 +81,10 @@ function ConnectionsTab() {
   const [testingOffsite, setTestingOffsite] = useState(false)
   const [syncingOffsite, setSyncingOffsite] = useState(false)
   const [offsiteMsg, setOffsiteMsg] = useState<{ ok: boolean; text: string } | null>(null)
+  // PUBLIC_BASE_URL lives in .env (there is no settings column for it), so it
+  // is read from the env-config API and saved with the rest of the Shopify
+  // credentials — the webhook card next door needs it.
+  const [publicBaseUrl, setPublicBaseUrl] = useState('')
 
   useEffect(() => {
     let cancelled = false
@@ -84,7 +95,8 @@ function ConnectionsTab() {
       shopifyApi.whatsappStatus(),
       shopifyApi.webhookHealth(),
       shopifyApi.offsiteBackupStatus(),
-    ]).then(([connResult, dbResult, ingestResult, waResult, hooksResult, offsiteResult]) => {
+      envConfigApi.get(),
+    ]).then(([connResult, dbResult, ingestResult, waResult, hooksResult, offsiteResult, envResult]) => {
       if (cancelled) return
       if (connResult.status === 'fulfilled') {
         setConn((c) => ({ ...c, ...connResult.value }))
@@ -98,6 +110,7 @@ function ConnectionsTab() {
       if (waResult.status === 'fulfilled') setWa(waResult.value)
       if (hooksResult.status === 'fulfilled') setHooks(hooksResult.value)
       if (offsiteResult.status === 'fulfilled') setOffsite(offsiteResult.value)
+      if (envResult.status === 'fulfilled') setPublicBaseUrl(envResult.value.values.PUBLIC_BASE_URL ?? '')
       setLoaded(true)
     })
     return () => { cancelled = true }
@@ -124,7 +137,14 @@ function ConnectionsTab() {
     }
   }, [conn.shopifyStoreUrl, conn.shopifyAccessToken])
 
-  const saveConnections = async () => {
+  /**
+   * Shopify credentials are written to BOTH the settings row and .env: the
+   * boot-time secret loader reads the row, so saving only one side would let
+   * the other override it on the next restart. PUBLIC_BASE_URL has no settings
+   * column at all — it lives in .env only, so it travels through the
+   * env-config route with the same https / no-trailing-slash validation.
+   */
+  const saveShopify = async () => {
     setSaving(true)
     setStatus('idle')
     setError('')
@@ -135,18 +155,10 @@ function ConnectionsTab() {
       if (conn.shopifyAccessToken && !isMasked(conn.shopifyAccessToken)) patch.shopifyAccessToken = conn.shopifyAccessToken
       if (conn.shopifyApiVersion) patch.shopifyApiVersion = conn.shopifyApiVersion
       if (conn.webhookSecret && !isMasked(conn.webhookSecret)) patch.webhookSecret = conn.webhookSecret
-      if (conn.dbHost && !isMasked(conn.dbHost)) patch.dbHost = conn.dbHost
-      if (conn.dbPort && !isMasked(conn.dbPort)) patch.dbPort = conn.dbPort
-      if (conn.dbDatabase && !isMasked(conn.dbDatabase)) patch.dbDatabase = conn.dbDatabase
-      if (conn.dbUser && !isMasked(conn.dbUser)) patch.dbUser = conn.dbUser
-      if (conn.dbPassword && !isMasked(conn.dbPassword)) patch.dbPassword = conn.dbPassword
       const res = await dbApi.updateConnectionSettings(patch)
+      await envConfigApi.update({ PUBLIC_BASE_URL: publicBaseUrl.trim() })
       setStatus('saved')
-      setConn((c) => ({
-        ...c,
-        shopifyConfigured: Boolean(conn.shopifyStoreUrl && conn.shopifyAccessToken),
-        dbConfigured: Boolean(conn.dbHost && conn.dbUser && conn.dbPassword),
-      }))
+      setConn((c) => ({ ...c, shopifyConfigured: Boolean(conn.shopifyStoreUrl && conn.shopifyAccessToken) }))
       if (res.shopify) {
         if (res.shopify.ok) {
           setShopifyTestResult('ok')
@@ -157,19 +169,40 @@ function ConnectionsTab() {
           setStatus('error')
         }
       }
-      // Refresh DB status after save (may have reconnected)
-      if (patch.dbHost || patch.dbPassword || patch.dbUser) {
-        setTimeout(async () => {
-          try {
-            const newStatus = await dbApi.getDbStatus()
-            setDbStatus(newStatus)
-          } catch { /* ignore */ }
-        }, 1500)
-      }
-      if ((res as any).reconnectError) {
-        setError(`DB saved but reconnect failed: ${(res as any).reconnectError}`)
+      if ((res as { reconnectError?: string }).reconnectError) {
+        setError(`Saved, but reconnect failed: ${(res as { reconnectError?: string }).reconnectError}`)
         setStatus('error')
       }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to save')
+      setStatus('error')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  /** Database credentials only — the Shopify card owns its own save now. */
+  const saveDatabase = async () => {
+    setSaving(true)
+    setStatus('idle')
+    setError('')
+    try {
+      const patch: Record<string, string> = {}
+      const isMasked = (v: string) => /^[•*]+$/.test(v)
+      if (conn.dbHost && !isMasked(conn.dbHost)) patch.dbHost = conn.dbHost
+      if (conn.dbPort && !isMasked(conn.dbPort)) patch.dbPort = conn.dbPort
+      if (conn.dbDatabase && !isMasked(conn.dbDatabase)) patch.dbDatabase = conn.dbDatabase
+      if (conn.dbUser && !isMasked(conn.dbUser)) patch.dbUser = conn.dbUser
+      if (conn.dbPassword && !isMasked(conn.dbPassword)) patch.dbPassword = conn.dbPassword
+      await dbApi.updateConnectionSettings(patch)
+      setStatus('saved')
+      setConn((c) => ({ ...c, dbConfigured: Boolean(conn.dbHost && conn.dbUser && conn.dbPassword) }))
+      // Refresh DB status after save (may have reconnected)
+      setTimeout(async () => {
+        try {
+          setDbStatus(await dbApi.getDbStatus())
+        } catch { /* ignore */ }
+      }, 1500)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to save')
       setStatus('error')
@@ -337,10 +370,25 @@ function ConnectionsTab() {
             </div>
           </Field>
 
-          <div className="flex items-center gap-2 pt-2">
+          <Field label="Public Base URL (webhooks)">
+            <Input
+              placeholder="https://your-tunnel.loca.lt"
+              value={publicBaseUrl}
+              onChange={(e) => setPublicBaseUrl(e.target.value)}
+            />
+          </Field>
+
+          <div className="flex flex-wrap items-center gap-2 pt-2">
             <Button size="sm" variant="outline" onClick={testShopify} disabled={testingShopify || !loaded}>
               {testingShopify ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plug className="h-4 w-4" />}
               {testingShopify ? 'Testing...' : 'Test Connection'}
+            </Button>
+            {/* This card owns the Shopify save: one set of credentials, one
+                button — the env-backed "Shopify & Webhooks" group no longer
+                repeats these fields. */}
+            <Button size="sm" onClick={() => void saveShopify()} disabled={saving || !loaded}>
+              {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+              {saving ? 'Saving...' : 'Save'}
             </Button>
             {shopifyTestResult === 'ok' && <span className="text-xs font-medium text-green-600 dark:text-green-400">{shopifyTestMsg || 'Connected successfully'}</span>}
             {shopifyTestResult === 'fail' && <span className="text-xs font-medium text-red-600 dark:text-red-400 max-w-[28rem]">{shopifyTestMsg || 'Connection failed'}</span>}
@@ -455,6 +503,10 @@ function ConnectionsTab() {
               <Database className="h-4 w-4" />
               Test Connection
             </Button>
+            <Button size="sm" onClick={() => void saveDatabase()} disabled={saving || !loaded}>
+              {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+              {saving ? 'Saving...' : 'Save'}
+            </Button>
           </div>
 
           <p className="text-xs text-muted-foreground">
@@ -463,123 +515,119 @@ function ConnectionsTab() {
         </CardContent>
       </Card>
 
-      <Card>
-        <CardContent className="space-y-4 p-5">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Mail className="h-4 w-4 text-muted-foreground" />
-              <h3 className="font-semibold text-foreground">Email / Order Ingest</h3>
-            </div>
-            {ingest ? (
-              ingest.configured ? (
-                <span className="flex items-center gap-1 text-xs font-medium text-green-600 dark:text-green-400"><Wifi className="h-3 w-3" /> Mailbox ready</span>
-              ) : (
-                <span className="flex items-center gap-1 text-xs font-medium text-muted-foreground"><WifiOff className="h-3 w-3" /> Not configured</span>
-              )
+      {/* ONE card per integration: badge, fields, Test and Save together —
+          these inputs used to live in the bottom Configuration panel while the
+          status and tests lived here. */}
+      <EnvConfigSection
+        groups={['email']}
+        title="Email / Order Ingest"
+        icon={<Mail className="h-4 w-4 text-muted-foreground" />}
+        description={
+          'Shopify "New order" notification emails are read from the mailbox via IMAP and converted into orders. ' +
+          'Outgoing alerts use RESEND_API_KEY or Gmail SMTP (NOTIFICATION_SMTP_* vars). ' +
+          'Use Send Test Email to check outgoing mail and Test Mailbox to check the order-ingest inbox.'
+        }
+        showTestAll={false}
+        showGroupTests={false}
+        badge={
+          ingest ? (
+            ingest.configured ? (
+              <span className="flex items-center gap-1 text-xs font-medium text-green-600 dark:text-green-400"><Wifi className="h-3 w-3" /> Mailbox ready</span>
             ) : (
-              <span className="flex items-center gap-1 text-xs font-medium text-muted-foreground"><Loader2 className="h-3 w-3 animate-spin" /> Checking...</span>
+              <span className="flex items-center gap-1 text-xs font-medium text-muted-foreground"><WifiOff className="h-3 w-3" /> Not configured</span>
+            )
+          ) : (
+            <span className="flex items-center gap-1 text-xs font-medium text-muted-foreground"><Loader2 className="h-3 w-3 animate-spin" /> Checking...</span>
+          )
+        }
+      >
+        {ingest?.configured && (
+          <div className="grid grid-cols-2 gap-3 text-sm">
+            <div>
+              <Label className="text-xs text-muted-foreground">Mailbox</Label>
+              <p className="font-mono text-foreground">{ingest.mailbox ?? '—'}</p>
+            </div>
+            <div>
+              <Label className="text-xs text-muted-foreground">IMAP Host</Label>
+              <p className="font-mono text-foreground">{ingest.host}</p>
+            </div>
+          </div>
+        )}
+
+        <div className="space-y-2 pt-1">
+          <Field label="Send test email to">
+            <Input
+              type="email"
+              placeholder="owner@example.com (blank = NOTIFICATION_EMAIL)"
+              value={testEmailTo}
+              onChange={(e) => setTestEmailTo(e.target.value)}
+            />
+          </Field>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="outline" onClick={runEmailTest} disabled={testingEmail}>
+              {testingEmail ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mail className="h-4 w-4" />}
+              {testingEmail ? 'Sending...' : 'Send Test Email'}
+            </Button>
+            <Button size="sm" variant="outline" onClick={runMailboxTest} disabled={testingMailbox}>
+              {testingMailbox ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mail className="h-4 w-4" />}
+              {testingMailbox ? 'Checking...' : 'Test Mailbox (IMAP)'}
+            </Button>
+            {emailTest && (
+              emailTest.ok
+                ? <span className="text-xs font-medium text-green-600 dark:text-green-400">Sent to {emailTest.to}</span>
+                : <span className="text-xs font-medium text-red-600 dark:text-red-400 max-w-[22rem]">{emailTest.error}</span>
+            )}
+            {mailboxTest && (
+              <span className={`text-xs font-medium ${mailboxTest.ok ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400 max-w-[22rem]'}`}>{mailboxTest.text}</span>
             )}
           </div>
+        </div>
+      </EnvConfigSection>
 
-          {ingest?.configured && (
-            <div className="grid grid-cols-2 gap-3 text-sm">
-              <div>
-                <Label className="text-xs text-muted-foreground">Mailbox</Label>
-                <p className="font-mono text-foreground">{ingest.mailbox ?? '—'}</p>
-              </div>
-              <div>
-                <Label className="text-xs text-muted-foreground">IMAP Host</Label>
-                <p className="font-mono text-foreground">{ingest.host}</p>
-              </div>
-            </div>
-          )}
-
-          <p className="text-xs text-muted-foreground">
-            Shopify "New order" notification emails are read from the mailbox via IMAP and converted into orders.
-            Outgoing alerts use RESEND_API_KEY or Gmail SMTP (NOTIFICATION_SMTP_* vars).
-            Use <span className="font-medium">Send Test Email</span> to check outgoing mail and <span className="font-medium">Test Mailbox</span> to check the order-ingest inbox.
-          </p>
-
-          <div className="space-y-2 pt-1">
-            <Field label="Send test email to">
-              <Input
-                type="email"
-                placeholder="owner@example.com (blank = NOTIFICATION_EMAIL)"
-                value={testEmailTo}
-                onChange={(e) => setTestEmailTo(e.target.value)}
-              />
-            </Field>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button size="sm" variant="outline" onClick={runEmailTest} disabled={testingEmail}>
-                {testingEmail ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mail className="h-4 w-4" />}
-                {testingEmail ? 'Sending...' : 'Send Test Email'}
-              </Button>
-              <Button size="sm" variant="outline" onClick={runMailboxTest} disabled={testingMailbox}>
-                {testingMailbox ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mail className="h-4 w-4" />}
-                {testingMailbox ? 'Checking...' : 'Test Mailbox (IMAP)'}
-              </Button>
-              {emailTest && (
-                emailTest.ok
-                  ? <span className="text-xs font-medium text-green-600 dark:text-green-400">Sent to {emailTest.to}</span>
-                  : <span className="text-xs font-medium text-red-600 dark:text-red-400 max-w-[22rem]">{emailTest.error}</span>
-              )}
-              {mailboxTest && (
-                <span className={`text-xs font-medium ${mailboxTest.ok ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400 max-w-[22rem]'}`}>{mailboxTest.text}</span>
-              )}
-            </div>
+      <EnvConfigSection
+        groups={['whatsapp']}
+        title="WhatsApp"
+        icon={<MessageCircle className="h-4 w-4 text-muted-foreground" />}
+        description="WhatsApp notifications use the Meta Cloud API. Set WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID in backend/.env to enable."
+        showTestAll={false}
+        badge={
+          wa ? (
+            wa.configured
+              ? <span className="flex items-center gap-1 text-xs font-medium text-green-600 dark:text-green-400"><Wifi className="h-3 w-3" /> Connected</span>
+              : <span className="flex items-center gap-1 text-xs font-medium text-muted-foreground"><WifiOff className="h-3 w-3" /> Not configured</span>
+          ) : (
+            <span className="flex items-center gap-1 text-xs font-medium text-muted-foreground"><Loader2 className="h-3 w-3 animate-spin" /> Checking...</span>
+          )
+        }
+      >
+        {wa?.configured && wa.phoneNumberId && (
+          <div className="text-sm">
+            <Label className="text-xs text-muted-foreground">Phone Number ID</Label>
+            <p className="font-mono text-foreground">{wa.phoneNumberId}</p>
           </div>
-        </CardContent>
-      </Card>
+        )}
 
-      <Card>
-        <CardContent className="space-y-4 p-5">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <MessageCircle className="h-4 w-4 text-muted-foreground" />
-              <h3 className="font-semibold text-foreground">WhatsApp</h3>
-            </div>
-            {wa ? (
-              wa.configured
-                ? <span className="flex items-center gap-1 text-xs font-medium text-green-600 dark:text-green-400"><Wifi className="h-3 w-3" /> Connected</span>
-                : <span className="flex items-center gap-1 text-xs font-medium text-muted-foreground"><WifiOff className="h-3 w-3" /> Not configured</span>
-            ) : (
-              <span className="flex items-center gap-1 text-xs font-medium text-muted-foreground"><Loader2 className="h-3 w-3 animate-spin" /> Checking...</span>
+        <div className="space-y-2 pt-1">
+          <Field label="Send test message to">
+            <Input
+              placeholder="10-digit mobile number"
+              value={waTestTo}
+              onChange={(e) => setWaTestTo(e.target.value)}
+            />
+          </Field>
+          <div className="flex items-center gap-2">
+            <Button size="sm" variant="outline" onClick={runWhatsAppTest} disabled={testingWa || waTestTo.trim().length < 10}>
+              {testingWa ? <Loader2 className="h-4 w-4 animate-spin" /> : <MessageCircle className="h-4 w-4" />}
+              {testingWa ? 'Sending...' : 'Send Test WhatsApp'}
+            </Button>
+            {waTest && (
+              waTest.ok
+                ? <span className="text-xs font-medium text-green-600 dark:text-green-400">Message sent</span>
+                : <span className="text-xs font-medium text-red-600 dark:text-red-400 max-w-[20rem]">{waTest.error}</span>
             )}
           </div>
-
-          {wa?.configured && wa.phoneNumberId && (
-            <div className="text-sm">
-              <Label className="text-xs text-muted-foreground">Phone Number ID</Label>
-              <p className="font-mono text-foreground">{wa.phoneNumberId}</p>
-            </div>
-          )}
-
-          <p className="text-xs text-muted-foreground">
-            WhatsApp notifications use the Meta Cloud API. Set WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID in backend/.env to enable.
-          </p>
-
-          <div className="space-y-2 pt-1">
-            <Field label="Send test message to">
-              <Input
-                placeholder="10-digit mobile number"
-                value={waTestTo}
-                onChange={(e) => setWaTestTo(e.target.value)}
-              />
-            </Field>
-            <div className="flex items-center gap-2">
-              <Button size="sm" variant="outline" onClick={runWhatsAppTest} disabled={testingWa || waTestTo.trim().length < 10}>
-                {testingWa ? <Loader2 className="h-4 w-4 animate-spin" /> : <MessageCircle className="h-4 w-4" />}
-                {testingWa ? 'Sending...' : 'Send Test WhatsApp'}
-              </Button>
-              {waTest && (
-                waTest.ok
-                  ? <span className="text-xs font-medium text-green-600 dark:text-green-400">Message sent</span>
-                  : <span className="text-xs font-medium text-red-600 dark:text-red-400 max-w-[20rem]">{waTest.error}</span>
-              )}
-            </div>
-          </div>
-        </CardContent>
-      </Card>
+        </div>
+      </EnvConfigSection>
 
       <Card>
         <CardContent className="space-y-4 p-5">
@@ -629,49 +677,48 @@ function ConnectionsTab() {
         </CardContent>
       </Card>
 
-      <Card>
-        <CardContent className="space-y-4 p-5">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <CloudUpload className="h-4 w-4 text-muted-foreground" />
-              <h3 className="font-semibold text-foreground">Off-Site Backup</h3>
-            </div>
-            {offsite ? (
-              offsite.configured
-                ? <span className="flex items-center gap-1 text-xs font-medium text-green-600 dark:text-green-400"><Wifi className="h-3 w-3" /> {offsite.bucket}</span>
-                : <span className="flex items-center gap-1 text-xs font-medium text-muted-foreground"><WifiOff className="h-3 w-3" /> Not configured</span>
-            ) : (
-              <span className="flex items-center gap-1 text-xs font-medium text-muted-foreground"><Loader2 className="h-3 w-3 animate-spin" /> Checking...</span>
-            )}
+      <EnvConfigSection
+        groups={['backup']}
+        title="Off-Site Backup"
+        icon={<CloudUpload className="h-4 w-4 text-muted-foreground" />}
+        description="Every auto backup is pushed to any S3-compatible bucket (AWS S3, Cloudflare R2, Backblaze B2). Set BACKUP_OFFSITE_ENDPOINT / BUCKET / KEY_ID / SECRET in backend/.env."
+        showTestAll={false}
+        showGroupTests={false}
+        badge={
+          offsite ? (
+            offsite.configured
+              ? <span className="flex items-center gap-1 text-xs font-medium text-green-600 dark:text-green-400"><Wifi className="h-3 w-3" /> {offsite.bucket}</span>
+              : <span className="flex items-center gap-1 text-xs font-medium text-muted-foreground"><WifiOff className="h-3 w-3" /> Not configured</span>
+          ) : (
+            <span className="flex items-center gap-1 text-xs font-medium text-muted-foreground"><Loader2 className="h-3 w-3 animate-spin" /> Checking...</span>
+          )
+        }
+      >
+        {offsite?.configured && offsite.endpoint && (
+          <div className="text-sm">
+            <Label className="text-xs text-muted-foreground">Endpoint</Label>
+            <p className="truncate font-mono text-xs text-foreground">{offsite.endpoint}</p>
           </div>
+        )}
 
-          {offsite?.configured && offsite.endpoint && (
-            <div className="text-sm">
-              <Label className="text-xs text-muted-foreground">Endpoint</Label>
-              <p className="truncate font-mono text-xs text-foreground">{offsite.endpoint}</p>
-            </div>
-          )}
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="outline" onClick={runOffsiteTest} disabled={testingOffsite}>
+            {testingOffsite ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plug className="h-4 w-4" />}
+            Test Bucket
+          </Button>
+          <Button size="sm" variant="outline" onClick={runOffsiteSync} disabled={syncingOffsite || !offsite?.configured}>
+            {syncingOffsite ? <Loader2 className="h-4 w-4 animate-spin" /> : <CloudUpload className="h-4 w-4" />}
+            {syncingOffsite ? 'Uploading...' : 'Sync Now'}
+          </Button>
+        </div>
+        {offsiteMsg && (
+          <p className={`text-xs font-medium ${offsiteMsg.ok ? 'text-success-700' : 'text-destructive'}`}>{offsiteMsg.text}</p>
+        )}
+      </EnvConfigSection>
 
-          <p className="text-xs text-muted-foreground">
-            Every auto backup is pushed to any S3-compatible bucket (AWS S3, Cloudflare R2, Backblaze B2). Set BACKUP_OFFSITE_ENDPOINT / BUCKET / KEY_ID / SECRET in backend/.env.
-          </p>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <Button size="sm" variant="outline" onClick={runOffsiteTest} disabled={testingOffsite}>
-              {testingOffsite ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plug className="h-4 w-4" />}
-              Test Bucket
-            </Button>
-            <Button size="sm" variant="outline" onClick={runOffsiteSync} disabled={syncingOffsite || !offsite?.configured}>
-              {syncingOffsite ? <Loader2 className="h-4 w-4 animate-spin" /> : <CloudUpload className="h-4 w-4" />}
-              {syncingOffsite ? 'Uploading...' : 'Sync Now'}
-            </Button>
-          </div>
-          {offsiteMsg && (
-            <p className={`text-xs font-medium ${offsiteMsg.ok ? 'text-success-700' : 'text-destructive'}`}>{offsiteMsg.text}</p>
-          )}
-        </CardContent>
-      </Card>
-
+      {/* Status strip only: every card now owns its own Save, so a single
+          global save button would be a second, conflicting way to write the
+          same fields. */}
       <div className="lg:col-span-2 flex items-center justify-end gap-3">
         {status === 'saved' && (
           <span className="flex items-center gap-1.5 text-sm font-medium text-success-600">
@@ -679,10 +726,6 @@ function ConnectionsTab() {
           </span>
         )}
         {status === 'error' && <span className="text-sm font-medium text-red-600 dark:text-red-400">{error}</span>}
-        <Button size="sm" onClick={saveConnections} disabled={saving || !loaded}>
-          {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-          {saving ? 'Saving...' : 'Save Connections'}
-        </Button>
       </div>
     </div>
   )

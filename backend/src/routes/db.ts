@@ -25,7 +25,7 @@ import { clearRecoveryPassword, getRecoveryPasswordSource, isRecoveryRole, RECOV
 import { actorFromRequest,  recordActivity } from '../activity'
 import { recordProductPrice } from '../lib/productPriceHistory'
 import { normalizeProductSetup } from '../lib/productSetup'
-import { encrypt, decrypt,  encryptSecret } from '../lib/crypto'
+import { encrypt, decrypt, encryptSecret, decryptSecret, isEncryptedSecret } from '../lib/crypto'
 import { isConfigured as isShopifyConfigured, config as shopifyConfig, normalizeShopDomain } from '../config'
 import { DEFAULT_SHOPIFY_API_VERSION, isValidShopifyApiVersion } from '../shopifyApiVersion'
 import { upsertEnvVar } from '../lib/envfile'
@@ -6885,8 +6885,31 @@ dbRouter.put('/settings/recovery-password', requirePermission('system', 'edit'),
   }
 })
 
+/**
+ * The connection actually in use when no override is stored.
+ *
+ * The settings row is empty on a fresh install, so the form used to fall back
+ * to its `localhost:5432` defaults while the live summary beneath it showed
+ * the real `127.0.0.1:47194` parsed from `DATABASE_URL` — two different
+ * answers on one card. Falling back to the active URL keeps them identical.
+ */
+function activeDbConnection(): { host: string; port: string; database: string; user: string } {
+  try {
+    const u = new URL(process.env.DATABASE_URL ?? '')
+    return {
+      host: u.hostname,
+      port: u.port || '5432',
+      database: u.pathname.replace(/^\//, ''),
+      user: u.username,
+    }
+  } catch {
+    return { host: '', port: '', database: '', user: '' }
+  }
+}
+
 dbRouter.get('/settings/connections', requirePermission('system', 'view'), async (_req, res) => {
   if (!requireDb(res)) return
+  const active = activeDbConnection()
   try {
     const rows = await db!.select().from(s.settings).where(eq(s.settings.id, SETTINGS_ID)).limit(1)
     const row = rows[0]
@@ -6897,10 +6920,11 @@ dbRouter.get('/settings/connections', requirePermission('system', 'view'), async
         shopifyApiVersion: shopifyConfig.apiVersion || DEFAULT_SHOPIFY_API_VERSION,
         webhookSecret: '',
         shopifyConfigured: isShopifyConfigured(),
-        dbHost: '',
-        dbPort: '5432',
-        dbDatabase: 'opal_line',
-        dbUser: '',
+        publicBaseUrl: process.env.PUBLIC_BASE_URL ?? '',
+        dbHost: active.host,
+        dbPort: active.port,
+        dbDatabase: active.database,
+        dbUser: active.user,
         dbPassword: '',
         dbConfigured: false,
       })
@@ -6931,10 +6955,13 @@ dbRouter.get('/settings/connections', requirePermission('system', 'view'), async
       shopifyApiVersion: row.shopifyApiVersion ?? DEFAULT_SHOPIFY_API_VERSION,
       webhookSecret: maskSecret(webhookSecret),
       shopifyConfigured: isShopifyConfigured() || Boolean(shopifyStoreUrl && shopifyAccessToken),
-      dbHost: dbHost || '',
-      dbPort: dbPort || '',
-      dbDatabase: dbDatabase || '',
-      dbUser: dbUser || '',
+      publicBaseUrl: process.env.PUBLIC_BASE_URL ?? '',
+      // A stored override wins; otherwise show the connection actually in use
+      // instead of an empty field sitting above the live summary.
+      dbHost: dbHost || active.host,
+      dbPort: dbPort || active.port,
+      dbDatabase: dbDatabase || active.database,
+      dbUser: dbUser || active.user,
       dbPassword: maskSecret(dbPassword),
       dbConfigured: Boolean(dbHost && dbUser && dbPassword),
     })
@@ -6950,12 +6977,24 @@ const MASKED_VALUE_PATTERN = /^•/
 dbRouter.put('/settings/connections', requirePermission('system', 'edit'), async (req, res) => {
   if (!requireDb(res)) return
   try {
-    const { shopifyStoreUrl, shopifyAccessToken, shopifyApiVersion, webhookSecret, dbHost, dbPort, dbDatabase, dbUser, dbPassword } = req.body ?? {}
+    const { shopifyStoreUrl, shopifyAccessToken, shopifyApiVersion, webhookSecret, publicBaseUrl, dbHost, dbPort, dbDatabase, dbUser, dbPassword } = req.body ?? {}
     // A malformed version would be written to .env and then silently answered
     // by whatever API version the shop still serves — reject it up front.
     if (shopifyApiVersion !== undefined && shopifyApiVersion !== '' && !isValidShopifyApiVersion(shopifyApiVersion)) {
       res.status(400).json({ error: 'Invalid Shopify API version — expected YYYY-01, YYYY-04, YYYY-07 or YYYY-10 (e.g. 2026-10)' })
       return
+    }
+    // PUBLIC_BASE_URL lives in .env only (no settings column), so it is
+    // written here alongside the Shopify credentials the same card owns.
+    // Same contract as the env-config route: https, no trailing slash.
+    if (typeof publicBaseUrl === 'string') {
+      const trimmed = publicBaseUrl.trim().replace(/\/+$/, '')
+      if (trimmed && !/^https:\/\/.+/.test(trimmed)) {
+        res.status(400).json({ error: 'PUBLIC_BASE_URL must be an https:// URL' })
+        return
+      }
+      upsertEnvVar('PUBLIC_BASE_URL', trimmed)
+      process.env.PUBLIC_BASE_URL = trimmed
     }
     const body: Record<string, unknown> = { updatedAt: new Date().toISOString() }
 
@@ -7054,9 +7093,17 @@ dbRouter.put('/settings/connections', requirePermission('system', 'edit'), async
     const { startOrderAutoSync } = await import('../orderAutoSync')
     startOrderAutoSync()
 
-    // Persist Shopify config to the .env file (encrypted) so it drives the app on next start too
+    // Persist Shopify config to the .env file so it drives the app on next
+    // start too. The store URL is NOT a credential — it is rendered in
+    // plaintext inputs and only needs `normalizeShopDomain` — and encrypting
+    // it here is exactly what made the env-backed "Store domain" field show
+    // raw `encV1:…` ciphertext. A value already stored encrypted (written by
+    // an older build) is decrypted first, so old installs self-heal on save.
     if (typeof shopifyStoreUrl === 'string' && shopifyStoreUrl.length > 0 && !isMasked(shopifyStoreUrl)) {
-      upsertEnvVar('SHOPIFY_STORE_URL', encryptSecret(normalizeShopDomain(shopifyStoreUrl)))
+      const plainStoreUrl = isEncryptedSecret(shopifyStoreUrl)
+        ? decryptSecret(shopifyStoreUrl) || shopifyStoreUrl
+        : shopifyStoreUrl
+      upsertEnvVar('SHOPIFY_STORE_URL', normalizeShopDomain(plainStoreUrl))
     }
     if (typeof shopifyAccessToken === 'string' && shopifyAccessToken.length > 0 && !isMasked(shopifyAccessToken)) {
       upsertEnvVar('SHOPIFY_ACCESS_TOKEN', encryptSecret(shopifyAccessToken))
