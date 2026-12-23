@@ -7,9 +7,13 @@ import {
   filterPurchaseReport,
   purchaseEntryLineCost,
   purchaseEntryTotals,
+  purchaseQtyFeedback,
+  parsePurchaseQty,
   purchaseIsIntraState,
   purchaseOpeningPayment,
   suggestDocumentNumber,
+  suggestPurchaseBillNumber,
+  financialYearLabel,
   type PurchaseEntryLine,
 } from './purchaseEntry'
 
@@ -145,6 +149,10 @@ test('invoice payload matches the create endpoint and leaves unsaved fields out'
     status: 'pending',
     paidAmount: 0,
     supplierGstin: '29abcde1234f1z5',
+    paymentMethod: null,
+    paymentDetail: null,
+    paymentIfsc: null,
+    invoiceNumber: null,
     items: [
       {
         product: 'Silver Ring',
@@ -272,7 +280,44 @@ test('report filter is inclusive on IST dates and supplier name', () => {
   )
 })
 
+test('purchase bills start at PR-2026-2027-001 and continue inside that financial year', () => {
+  assert.equal(financialYearLabel('2026-12-18'), '2026-2027')
+  assert.equal(financialYearLabel('2027-03-31'), '2026-2027')
+  assert.equal(financialYearLabel('2027-04-01'), '2027-2028')
+  assert.equal(suggestPurchaseBillNumber([], '2026-12-18'), 'PR-2026-2027-001')
+  assert.equal(
+    suggestPurchaseBillNumber(['PR-2026-2027-001', 'PR-2026-001', 'P-2026-004'], '2026-12-18'),
+    'PR-2026-2027-002',
+  )
+})
+
 test('document numbers continue the highest suffix for the year', () => {
   assert.equal(suggestDocumentNumber('P', ['P-2026-001', 'P-2025-050', 'PI-2026-9'], 2026), 'P-2026-002')
   assert.equal(suggestDocumentNumber('PR', [], 2026), 'PR-2026-001')
+})
+
+test('purchase quantity is valid only as a whole number within available stock', () => {
+  assert.equal(parsePurchaseQty('10'), 10)
+  assert.equal(parsePurchaseQty('0'), null)
+  assert.equal(parsePurchaseQty('10.5'), null)
+  const ring = { ...weightItem, stock: 10 }
+  const ok = purchaseQtyFeedback(
+    [{ key: 'a', sku: ring.sku, product: 'Silver Ring', productId: ring.productId, variantId: null, qty: '10' }],
+    [ring],
+  )
+  assert.deepEqual(ok.a, { tone: 'valid', message: '' })
+  const over = purchaseQtyFeedback(
+    [{ key: 'a', sku: ring.sku, product: 'Silver Ring', productId: ring.productId, variantId: null, qty: '11' }],
+    [ring],
+  )
+  assert.deepEqual(over.a, { tone: 'invalid', message: 'Only 10 available.' })
+  const split = purchaseQtyFeedback(
+    [
+      { key: 'a', sku: ring.sku, product: 'Silver Ring', productId: ring.productId, variantId: null, qty: '6' },
+      { key: 'b', sku: ring.sku, product: 'Silver Ring', productId: ring.productId, variantId: null, qty: '5' },
+    ],
+    [ring],
+  )
+  assert.equal(split.a?.tone, 'valid')
+  assert.deepEqual(split.b, { tone: 'invalid', message: 'Only 4 available.' })
 })

@@ -31,6 +31,10 @@ test('unpaid and Cash/UPI payments keep a truthful state and id', () => {
   assert.equal(upi.paymentMethod, 'UPI')
   assert.equal(upi.paymentStatus, 'paid')
   assert.equal(upi.paymentId, null)
+
+  const split = normalizeInvoicePayment({ paymentMethod: 'split', paymentStatus: 'partial', status: 'issued' })
+  assert.equal(split.paymentMethod, 'Split')
+  assert.equal(split.paymentStatus, 'partial')
 })
 
 test('a real Razorpay id is persisted and drives the gateway method', () => {

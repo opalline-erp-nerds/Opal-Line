@@ -401,7 +401,7 @@ test.describe('invoice mutations round-trip', () => {
     const variantRows = await apiClient.put(`/api/v1/db/products/${variantProduct.id}/variants`, {
       options: [{ name: 'color', values: ['red', 'white'] }],
       variants: [
-        { title: 'red', optionValues: ['red'], sku: redSku, sellingPrice: 2200, priceAdjustment: 200, stock: 4 },
+        { title: 'red', optionValues: ['red'], sku: redSku, sellingPrice: 2206, priceAdjustment: 200, stock: 4 },
         { title: 'white', optionValues: ['white'], sku: `${variantSku}-WHI`, sellingPrice: 2000, priceAdjustment: 0, stock: 2 },
       ],
     })
@@ -430,18 +430,25 @@ test.describe('invoice mutations round-trip', () => {
       await page.keyboard.press('Escape')
 
       // First line, typed by hand (no SKU): stock is left alone without one.
-      // Columns: Product / SKU · Qty · Net wt / pc · Rate / gm (locked to the
-      // managed silver rate, no input) · Making / gm · Amount · actions. The
-      // amount line = weight × (rate + making), so driving making/gram alone
-      // guarantees a positive total whatever the environment's silver rate.
+      // Columns: Product / SKU · HUID · Qty · Discount · Stock · Net wt / pc ·
+      // Rate / gm (locked to the managed silver rate, no input) · Making / gm ·
+      // Amount · actions. The amount line = weight × (rate + making), so
+      // driving making/gram alone guarantees a positive total whatever the
+      // environment's silver rate.
+      //
+      // Address the two inputs by their aria-labels, never by td position:
+      // PR #208 inserted HUID/Discount/Stock ahead of Net wt / pc and made
+      // td.nth(4) the input-less Stock cell. `getByLabel` pins the real
+      // column whatever is added next.
       const line = dialog.locator('table tbody tr').first()
       await line.getByPlaceholder('Search name or SKU…').fill(itemName)
-      await line.locator('td').nth(2).locator('input').fill('10') // net wt / pc (gm)
-      await line.locator('td').nth(4).locator('input').fill('90') // making / gm (₹)
+      await line.getByLabel(/^Net weight per piece for line/).fill('10') // net wt / pc (gm)
+      await line.getByLabel(/^Making charge for line/).fill('90') // making / gm (₹)
 
-      // Variant line: the picker must carry the durable ₹200 add-on into the
-      // preview. Fixed ₹2,000 + ₹200 is GST-INCLUSIVE, so its taxable line
-      // amount is ₹2,135.92 and the 3% header puts the ₹200 back once.
+      // Variant line: the picker must carry the durable ₹200 ex-GST add-on
+      // into the preview. Fixed ₹2,000 stays GST-inclusive (backed out at 3%)
+      // and the add-on is added directly, so the taxable line amount is
+      // ₹2,141.75 and the header's 3% GST is charged on top.
       await dialog.getByRole('button', { name: 'Add line' }).click()
       const variantLine = dialog.locator('table tbody tr').nth(1)
       await variantLine.getByPlaceholder('Search name or SKU…').fill(redSku)
@@ -454,12 +461,12 @@ test.describe('invoice mutations round-trip', () => {
       })
       await expect(variantHit, 'the variant must be its own selectable row').toBeVisible({ timeout: 10000 })
       await variantHit.click()
-      await expect(variantLine.getByText('+₹200 add-on')).toBeVisible()
+      await expect(variantLine.getByText('+₹200 ex-GST add-on')).toBeVisible()
       await expect(variantLine.locator('td[title*="fixed piece rate"]')).toHaveAttribute(
         'title',
-        '1 × (₹2000 + ₹200 add-on) ÷ 1.03 (fixed piece rate)',
+        '1 × (₹2000 ÷ 1.03 + ₹200 add-on) (fixed piece rate)',
       )
-      await expect(variantLine.locator('td[title*="fixed piece rate"]')).toHaveText('₹2,135.92')
+      await expect(variantLine.locator('td[title*="fixed piece rate"]')).toHaveText('₹2,141.75')
 
       // Capture the POST body so the add-on can be checked in the payload as
       // well as in the stored sales_invoice_items row.
@@ -503,14 +510,14 @@ test.describe('invoice mutations round-trip', () => {
         | { priceAdjustment?: number; amount?: number }
         | undefined
       expect(Number(storedVariant?.priceAdjustment)).toBe(200, 'sales_invoice_items.price_adjustment must persist')
-      expect(Number(storedVariant?.amount)).toBe(2135.92, '(₹2,000 + ₹200) ÷ 1.03')
+      expect(Number(storedVariant?.amount)).toBe(2141.75, '₹2,000 ÷ 1.03 + ₹200 ex-GST')
       // Comparing against the hand-typed line's stored amount proves the grand
-      // total carries the add-on exactly once (hand line + ₹2,200, then 3%).
+      // total carries the add-on exactly once (hand line + ₹2,141.75, then 3%).
       const storedHand = (stored!.items ?? []).find((it) => it.product === itemName) as
         | { amount?: number }
         | undefined
       const round2 = (v: number) => Math.round(v * 100) / 100
-      const expectedGrand = round2(round2(Number(storedHand?.amount) + 2135.92) * 1.03)
+      const expectedGrand = round2(round2(Number(storedHand?.amount) + 2141.75) * 1.03)
       expect(Number(saved!.grandTotal)).toBe(expectedGrand, 'the add-on is billed exactly once')
 
       // …and the table renders it.

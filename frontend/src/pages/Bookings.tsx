@@ -82,7 +82,7 @@ interface DraftLine {
   qty: string
   /** PER-UNIT price, GST-inclusive — the sales_orders convention. */
   price: string
-  /** Variant "Add to price (₹)" already folded into `price`, kept for display. */
+  /** EX-GST variant "Add to price (₹)" folded into `price` (with GST), kept for display. */
   priceAdjustment?: number | null
 }
 
@@ -163,6 +163,11 @@ function isCancelled(b: SalesOrder): boolean {
 /** Still editable/convertible: never invoiced, never cancelled. */
 function isOpenBooking(b: SalesOrder): boolean {
   return !b.invoice && !isCancelled(b)
+}
+
+/** A stored link is only actionable while it still has a balance to settle. */
+function hasUnpaidLink(b: SalesOrder): boolean {
+  return Boolean(b.paymentLinkId) && Number(b.advancePaid ?? 0) < Number(b.value ?? 0) - 0.01
 }
 
 function itemsSummary(b: SalesOrder): string {
@@ -326,7 +331,7 @@ export function BookingDetailView({
                   <span className="font-medium text-foreground">{li.title || 'Item'}</span>
                   {li.sku ? <span className="ml-1.5 font-mono text-muted-foreground">{li.sku}</span> : null}
                   {Number(li.priceAdjustment) > 0 ? (
-                    <span className="ml-1.5 text-violet-700">+₹{li.priceAdjustment} add-on</span>
+                    <span className="ml-1.5 text-violet-700">+₹{li.priceAdjustment} ex-GST add-on</span>
                   ) : null}
                 </span>
                 <span className="shrink-0 tabular-nums text-muted-foreground">
@@ -488,7 +493,7 @@ export function BookingLineAvailability({
           <span className="text-muted-foreground">· Selling {formatCurrency(sellingPrice)}</span>
         ) : null}
         {Number(priceAdjustment) > 0 ? (
-          <span className="font-medium text-violet-700">· Add-on ₹{priceAdjustment}</span>
+          <span className="font-medium text-violet-700">· Add-on ₹{priceAdjustment} (ex-GST)</span>
         ) : null}
       </p>
 
@@ -695,6 +700,9 @@ export default function Bookings() {
   // Which row's cancel call is in flight (avoids double-submits).
   const [cancelling, setCancelling] = useState<string | null>(null)
   const [refunding, setRefunding] = useState<string | null>(null)
+  // Which row's gateway status check is in flight. The link id is persisted on
+  // the booking, so no client-side name/amount guess is needed.
+  const [syncingPayment, setSyncingPayment] = useState<string | null>(null)
 
   // Catalogue + managed silver rate + store GST rate: everything the form
   // needs to price a line the way Sales Orders does.
@@ -959,8 +967,9 @@ export default function Bookings() {
       sku: item.sku,
       custom: false,
       price: price != null ? String(price) : '',
-      // `sellableItemPrice` already includes this GST-inclusive delta; snapshot
-      // it on the line so a later silver-rate change cannot silently lose it.
+      // `sellableItemPrice` already includes this ex-GST delta plus its GST in
+      // the per-unit price; snapshot it on the line so a later silver-rate
+      // change cannot silently lose it.
       priceAdjustment: item.priceAdjustment,
     })
   }
@@ -1129,8 +1138,31 @@ export default function Bookings() {
     try {
       const r = await dbApi.bookingPaymentLink(b.id)
       window.open(r.url, '_blank', 'noopener')
+      // The id is now persisted on the booking, so the status action appears
+      // immediately after a reload without asking the operator to copy it.
+      void load()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Payment link failed')
+    }
+  }
+
+  const syncPaymentStatus = async (b: SalesOrder) => {
+    if (!b.paymentLinkId) return
+    setSyncingPayment(b.id)
+    try {
+      const r = await dbApi.syncPaymentLink(b.paymentLinkId)
+      if (r.paid) {
+        const recorded = r.reconciled.some((item) => item.ok && !item.duplicate)
+        toast.success(recorded ? 'Payment captured — booking updated' : 'Payment was already captured')
+      } else {
+        toast.info(`Payment is still ${r.status || 'unpaid'}`)
+      }
+      await load()
+      if (viewTarget?.id === b.id) openView(b)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not check payment status')
+    } finally {
+      setSyncingPayment(null)
     }
   }
 
@@ -1695,6 +1727,27 @@ export default function Bookings() {
                     <TooltipContent>Send payment link</TooltipContent>
                   </Tooltip>
                 ) : null}
+                {canEdit && hasUnpaidLink(row.original) ? (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label="Check payment status"
+                        title="Sync this booking's Razorpay payment status"
+                        disabled={syncingPayment === row.original.id}
+                        onClick={() => void syncPaymentStatus(row.original)}
+                      >
+                        {syncingPayment === row.original.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        )}
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>Check payment status</TooltipContent>
+                  </Tooltip>
+                ) : null}
                 {canEdit ? (
                   <Tooltip>
                     <TooltipTrigger asChild>
@@ -1745,7 +1798,7 @@ export default function Bookings() {
     // columns whenever one is redefined would rebuild the whole table for
     // nothing; the permission flags ARE included (a role change must re-render).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  ], [converting, cancelling, refunding, canCreate, canEdit])
+  ], [converting, cancelling, refunding, syncingPayment, canCreate, canEdit])
 
   return (
     <div className="mx-auto w-full max-w-[1600px] space-y-5 px-4 py-4 sm:py-6 lg:px-6">
@@ -2072,7 +2125,7 @@ export default function Bookings() {
               {fieldErrors.lines ? <p className="mt-1.5 text-[12px] text-red-600">{fieldErrors.lines}</p> : null}
               <p className="mt-1.5 text-[11px] text-muted-foreground">
                 Prices fill in from the catalogue at the managed silver rate, exactly as Sales Orders prices them, and stay editable.
-                A picked variant's GST-inclusive "Add to price (₹)" is already in the per-unit price and is snapshotted on the line, so a re-open or rate change cannot lose it or add it twice.
+                A picked variant's EX-GST "Add to price (₹)" is already folded into the per-unit price with its GST and snapshotted on the line, so a re-open or rate change cannot lose it or add it twice.
                 {' '}Stock is shown for EACH store separately (the cross-store total is informational) — booking never reserves or deducts inventory.
               </p>
             </div>
@@ -2200,6 +2253,17 @@ export default function Bookings() {
             {viewTarget && isOpenBooking(viewTarget) && canEdit ? (
               <Button variant="outline" size="sm" onClick={() => sendPaymentLink(viewTarget)}>
                 <Link2 className="h-3.5 w-3.5" /> Payment link
+              </Button>
+            ) : null}
+            {viewTarget && hasUnpaidLink(viewTarget) && canEdit ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={syncingPayment === viewTarget.id}
+                onClick={() => void syncPaymentStatus(viewTarget)}
+              >
+                {syncingPayment === viewTarget.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                Check Payment Status
               </Button>
             ) : null}
             {viewTarget && isOpenBooking(viewTarget) && canEdit ? (

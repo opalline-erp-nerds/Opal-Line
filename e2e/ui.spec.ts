@@ -24,6 +24,8 @@ const PAGES = [
   '/sales/quotations',
   '/reports/business',
   '/shopify/dashboard',
+  '/shopify/compare',
+  '/shopify/price',
   '/accounts/accounting',
 ]
 

@@ -79,6 +79,9 @@ const KEY_COLUMNS = [
   // Variant "Add to price (₹)" on a line (ALTERed by INVOICE_VARIANT_DDL), so
   // the invoice breakdown can still name the add-on after a reload.
   'sales_invoice_items.price_adjustment',
+  // Line discount and hallmark HUID (ALTERed by INVOICE_LINE_DETAIL_DDL).
+  'sales_invoice_items.discount',
+  'sales_invoice_items.huid',
   // The same durable add-on on quotation lines, added by the upgrade ALTER.
   'quotation_items.price_adjustment',
   // Catalogue identity on purchase lines (ALTERed onto the three purchase item
@@ -92,6 +95,14 @@ const KEY_COLUMNS = [
   'purchase_invoice_items.variant_id',
   'purchase_return_items.product_id',
   'purchase_return_items.variant_id',
+  // Razorpay reconciliation columns are ALTERed onto existing tables by
+  // RAZORPAY_RECONCILIATION_DDL, so the upgrade path must restore them.
+  'sales_orders.payment_link_id',
+  'sales_invoices.payment_link_id',
+  'payments.gateway_payment_id',
+  'payments.payment_link_id',
+  'settings.auto_reconcile_razorpay',
+  'settings.razorpay_webhook_secret_encrypted',
 ]
 
 test('upgrade restores the full purchase schema on a pre-purchase database', async (t) => {
@@ -141,13 +152,26 @@ test('upgrade restores the full purchase schema on a pre-purchase database', asy
            drop column if exists booking_line_id,
            drop column if exists booking_allocation_id,
            drop column if exists variant_id,
-           drop column if exists price_adjustment`,
+           drop column if exists price_adjustment,
+           drop column if exists discount,
+           drop column if exists huid`,
       )
       await sql.unsafe('alter table quotation_items drop column if exists price_adjustment')
       await sql.unsafe(
         `alter table booking_allocations drop column if exists line_id,
            drop column if exists invoice_id,
            drop column if exists fulfilled_at`,
+      )
+      // …and one that predates Razorpay payment-link reconciliation.
+      await sql.unsafe('alter table sales_orders drop column if exists payment_link_id')
+      await sql.unsafe('alter table sales_invoices drop column if exists payment_link_id')
+      await sql.unsafe(
+        `alter table payments drop column if exists gateway_payment_id,
+           drop column if exists payment_link_id`,
+      )
+      await sql.unsafe(
+        `alter table settings drop column if exists auto_reconcile_razorpay,
+           drop column if exists razorpay_webhook_secret_encrypted`,
       )
       // Emulate an install whose products.created_at is still a DATE
       // (predates the timestamp upgrade): the upgrade must widen it back.
@@ -307,9 +331,11 @@ test('upgrade restores the full purchase schema on a pre-purchase database', asy
       )
       assert.equal(legacyVariant?.title, 'Red')
       assert.deepEqual(legacyVariant?.option_values, ['Red'])
-      // A pre-add-on row's legacy price becomes the dedicated add-on column,
-      // and selling_price is rebuilt as the EFFECTIVE price above its parent.
-      assert.equal(Number(legacyVariant?.price_adjustment), 100)
+      // A pre-add-on row's legacy GST-INCLUSIVE price (100) is converted to the
+      // EX-GST unit the dedicated column now stores (100 ÷ 1.03 = 97.09), and
+      // selling_price is rebuilt as the EFFECTIVE price above its parent — the
+      // customer-facing price stays exactly where the legacy row left it (1100).
+      assert.equal(Number(legacyVariant?.price_adjustment), 97.09)
       assert.equal(Number(legacyVariant?.selling_price), 1100)
 
       // The backfill is guarded by `price_adjustment IS NULL`, so running the
@@ -320,8 +346,8 @@ test('upgrade restores the full purchase schema on a pre-purchase database', asy
       const [afterSecondBoot] = await sql.unsafe(
         `select selling_price, price_adjustment from product_variants where id = 'VAR-LEGACY'`,
       )
-      assert.equal(Number(afterSecondBoot?.price_adjustment), 100, 're-bootstrap must not add the add-on again')
-      assert.equal(Number(afterSecondBoot?.selling_price), 1100, 'the effective price must stay base + add-on')
+      assert.equal(Number(afterSecondBoot?.price_adjustment), 97.09, 're-bootstrap must not re-convert the add-on')
+      assert.equal(Number(afterSecondBoot?.selling_price), 1100, 'the effective price must stay base + add-on × 1.03')
 
       // …and products.created_at must be widened back to a full timestamp:
       // day granularity tied every same-day product, so "newest first" was

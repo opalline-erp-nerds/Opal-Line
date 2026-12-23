@@ -6,14 +6,17 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { DataTable } from '@/components/ui/data-table'
+import { TablePagination } from '@/components/ui/table-pagination'
+import { slicePage } from '@/lib/pagination'
 import { StatCard } from '@/components/ui/stat-card'
 import { Input } from '@/components/ui/input'
 import { Search } from 'lucide-react'
 import { ShopifyNotConfigured, SyncErrorCard } from '@/components/shopify/sync-cards'
 import { useShopifyResource } from '@/lib/useShopifyResource'
+import { useAuth } from '@/auth/auth-context'
 import { shopifyApi } from '@/lib/api'
 import type { SyncPrice, SyncPriceStatus } from '@/types/shopify'
-import { formatCurrency, formatNumber } from '@/lib/format'
+import { formatCurrency, formatDateTime, formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
 const statusBadge: Record<SyncPriceStatus, { label: string; variant: 'success' | 'warning' | 'info' | 'muted' }> = {
@@ -26,7 +29,13 @@ const statusBadge: Record<SyncPriceStatus, { label: string; variant: 'success' |
 
 export default function ShopifyPricePage() {
   const { data, syncedAt, loading, syncing, error, configured, load, syncNow } = useShopifyResource('price', shopifyApi.getPrice)
+  const { hasPagePermission } = useAuth()
+  // Recompute POSTs /shopify/sync (create); the push POSTs /shopify/price/apply (edit).
+  const canRecompute = hasPagePermission('/shopify/price', 'create')
+  const canPush = hasPagePermission('/shopify/price', 'edit')
   const [query, setQuery] = useState('')
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState<number>(25)
   const [pushing, setPushing] = useState(false)
   const [pushResult, setPushResult] = useState<{ ok: boolean; updated: number; skipped: number; errors: string[] } | null>(null)
 
@@ -39,6 +48,11 @@ export default function ShopifyPricePage() {
     if (!q) return data
     return data.filter((row) => JSON.stringify(row).toLowerCase().includes(q))
   }, [data, query])
+
+  // Stat cards above stay computed over the WHOLE comparison; only the table
+  // renders one page, so a few thousand products no longer become a few
+  // thousand DOM rows.
+  const paged = useMemo(() => slicePage(filtered, page, pageSize), [filtered, page, pageSize])
 
   const handlePush = async () => {
     setPushing(true)
@@ -128,14 +142,18 @@ export default function ShopifyPricePage() {
             <Button variant="outline" size="sm" onClick={() => load()} disabled={loading || syncing || pushing}>
               Refresh
             </Button>
-            <Button variant="outline" size="sm" onClick={syncNow} disabled={syncing || loading || pushing || !configured}>
-              <TrendingUp className={cn('h-3.5 w-3.5', syncing && 'animate-spin')} />
-              {syncing ? 'Computing...' : 'Recompute'}
-            </Button>
-            <Button size="sm" onClick={handlePush} disabled={pushing || pending.length === 0 || !configured}>
-              <BadgeCheck className={cn('h-4 w-4', pushing && 'animate-pulse')} />
-              {pushing ? 'Pushing...' : `Push ${formatNumber(pending.length)} price change${pending.length === 1 ? '' : 's'}`}
-            </Button>
+            {canRecompute ? (
+              <Button variant="outline" size="sm" onClick={syncNow} disabled={syncing || loading || pushing || !configured}>
+                <TrendingUp className={cn('h-3.5 w-3.5', syncing && 'animate-spin')} />
+                {syncing ? 'Computing...' : 'Recompute'}
+              </Button>
+            ) : null}
+            {canPush ? (
+              <Button size="sm" onClick={handlePush} disabled={pushing || pending.length === 0 || !configured}>
+                <BadgeCheck className={cn('h-4 w-4', pushing && 'animate-pulse')} />
+                {pushing ? 'Pushing...' : `Push ${formatNumber(pending.length)} price change${pending.length === 1 ? '' : 's'}`}
+              </Button>
+            ) : null}
           </>
         }
       />
@@ -165,7 +183,7 @@ export default function ShopifyPricePage() {
       {configured && !error ? (
         <>
           <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-2 lg:grid-cols-4">
-            <StatCard icon={Tags} title="Products Compared" value={formatNumber(data.length)} accent="teal" support={syncedAt ? `Computed ${syncedAt}` : 'Not computed'} />
+            <StatCard icon={Tags} title="Products Compared" value={formatNumber(data.length)} accent="teal" support={syncedAt ? `Computed ${formatDateTime(syncedAt)}` : 'Not computed'} />
             <StatCard icon={TrendingUp} title="Price Changes" value={formatNumber(pending.length)} accent="orange" support="Pending push" />
             <StatCard icon={CheckCircle2} title="Up to Date" value={formatNumber(upToDate)} accent="green" support="No change needed" />
             <StatCard icon={AlertCircle} title="No SKU Match" value={formatNumber(noMatch)} accent="slate" support="Not in local catalog" />
@@ -190,10 +208,24 @@ export default function ShopifyPricePage() {
 
               <DataTable
                 columns={columns}
-                data={filtered}
+                data={paged.rows}
                 loading={loading}
                 emptyMessage={query ? 'No products match your search' : 'No products yet'}
               />
+              {!loading && filtered.length > 0 ? (
+                <TablePagination
+                  total={paged.total}
+                  page={paged.page}
+                  pageSize={pageSize}
+                  pageCount={paged.pageCount}
+                  onPageChange={setPage}
+                  onPageSizeChange={(size) => {
+                    setPageSize(size)
+                    setPage(1)
+                  }}
+                  label="products"
+                />
+              ) : null}
             </CardContent>
           </Card>
         </>

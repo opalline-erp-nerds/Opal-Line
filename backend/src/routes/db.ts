@@ -23,7 +23,7 @@ import {
 } from '../lib/barcodeIdentity'
 import { isGenericSku, migrationWarnings, planSkuMigration, type SkuReferences } from '../lib/skuMigration'
 import { applyInvoiceReturn, aggregateReturnedBySku, nextInvoiceStatus, summarizeReturnLines } from '../invoiceReturn'
-import { computeUserPermissions, isSuperAdminUser, requireAnyPermission, requirePermission, roleGrantsAnyModule } from '../rbac'
+import { computeUserPermissions, isSuperAdminUser, requireAnyPermission, requirePagePermission, requirePermission, roleGrantsAnyModule } from '../rbac'
 import {
   validate,
   recoveryPasswordSchema,
@@ -38,6 +38,7 @@ import { recordProductPrice } from '../lib/productPriceHistory'
 import { normalizeProductSetup } from '../lib/productSetup'
 import { encrypt, decrypt,  encryptSecret } from '../lib/crypto'
 import { isConfigured as isShopifyConfigured, config as shopifyConfig, normalizeShopDomain } from '../config'
+import { DEFAULT_SHOPIFY_API_VERSION, isValidShopifyApiVersion } from '../shopifyApiVersion'
 import { upsertEnvVar } from '../lib/envfile'
 import { DispatchError, dispatchOrder, confirmShipmentDelivered } from '../dispatch'
 import { logger } from '../logger'
@@ -50,7 +51,7 @@ import {
   toAgingIso,
   type AgingBucketKey,
 } from '../lib/stockAging'
-import { gstOn, invoiceTotals } from '../invoiceTotals'
+import { gstOn, invoiceDiscountTotal, invoiceTotals } from '../invoiceTotals'
 import { normalizeInvoicePayment, normalizeInvoicePaymentPatch } from '../invoicePayment'
 import {
   DEFAULT_LOCATION_ID,
@@ -72,6 +73,7 @@ import {
 } from '../outstanding'
 import { fixedPieceRateFor } from '../orderPricing'
 import {
+  SALES_GST_RATE,
   invoiceComponentTotals,
   pieceRateTaxableAmount,
   weightTaxableAmount,
@@ -79,7 +81,7 @@ import {
 import { buildStockCountRows, stockCountDelta, stockCountVariantMismatch, stockAtLocation } from '../stockCount'
 import { splitQtyAcrossVariants } from '../lib/variantSplit'
 import { pushInventoryToShopify, getLatestSilverRate, isDefaultVariantRow } from '../shopify'
-import { queueProductOutbound } from '../shopifyOutbound'
+import { enqueueShopifyJob, isListedOnShopify, queueProductOutbound } from '../shopifyOutbound'
 import { fetchStoreLocations, isShopifyLocationId, type ShopifyStoreLocation } from '../shopifyLocations'
 import { escapeHtml } from '../htmlEscape'
 import { routeParam } from '../lib/routeParams'
@@ -1325,7 +1327,7 @@ dbRouter.post('/inventory/stock-anomalies/attribute', requirePermission('invento
     const moved = await db!.transaction(async (tx) => {
       // Product lock first — the same order every stock writer takes.
       const [product] = await tx
-        .select({ id: s.products.id, name: s.products.name, sku: s.products.sku })
+        .select({ id: s.products.id, name: s.products.name, sku: s.products.sku, shopifyId: s.products.shopifyId })
         .from(s.products)
         .where(eq(s.products.id, productId))
         .limit(1)
@@ -1399,7 +1401,16 @@ dbRouter.post('/inventory/stock-anomalies/attribute', requirePermission('invento
         .where(eq(s.stockLevels.productId, productId))
       await tx.update(s.products).set({ stock: Math.floor(Number(productTotal?.qty ?? 0)) })
         .where(eq(s.products.id, productId))
-      return { qty, productName: product.name, productSku: product.sku, variantTitle: variant.title, variantSku: variant.sku }
+
+      // The re-key bypasses applyStockMovement on purpose (it moves nothing —
+      // it only says WHICH variant already holds the balance), so no push would
+      // ever leave the ERP: queue one explicitly, riding this transaction, so
+      // Shopify's level matches the attribution.
+      const shopifyQueued = isListedOnShopify(product.shopifyId)
+        ? await enqueueShopifyJob({ kind: 'inventory', productId, tx, reason: 'stock anomaly attribution' })
+        : false
+
+      return { qty, productName: product.name, productSku: product.sku, variantTitle: variant.title, variantSku: variant.sku, shopifyQueued }
     })
 
     recordCrud('inventory/stock-anomalies', 'Attributed', req, {
@@ -1809,6 +1820,50 @@ dbRouter.get('/suppliers/:id/ledger', requirePermission('purchase', 'view'), asy
     res.status(500).json({ error: 'Failed to load supplier ledger' })
   }
 })
+/** Bills and returns for one supplier, one row per product line. */
+dbRouter.get('/suppliers/:id/purchases', requirePermission('purchase', 'view'), async (req, res) => {
+  if (!requireDb(res)) return
+  try {
+    const { buildSupplierStatement } = await import('../supplierPurchases')
+    const id = routeParam(req.params.id)
+    const [supplier] = await db!.select().from(s.suppliers).where(eq(s.suppliers.id, id)).limit(1)
+    if (!supplier) return res.status(404).json({ error: 'Supplier not found' })
+    const key = String(supplier.name ?? '').trim().toLowerCase()
+    const [invoices, returns, payments] = await Promise.all([
+      db!.select().from(s.purchaseInvoices).where(sql`lower(trim(${s.purchaseInvoices.supplier})) = ${key}`),
+      db!.select().from(s.purchaseReturns).where(sql`lower(trim(${s.purchaseReturns.supplier})) = ${key}`),
+      db!.select().from(s.supplierPayments).where(sql`lower(trim(${s.supplierPayments.supplier})) = ${key}`),
+    ])
+    const invoiceIds = invoices.map((row) => row.id)
+    const returnIds = returns.map((row) => row.id)
+    const paymentIds = payments.map((row) => row.id)
+    const [items, returnItems, allocations] = await Promise.all([
+      invoiceIds.length
+        ? db!.select().from(s.purchaseInvoiceItems).where(inArray(s.purchaseInvoiceItems.invoiceId, invoiceIds))
+        : Promise.resolve([]),
+      returnIds.length
+        ? db!.select().from(s.purchaseReturnItems).where(inArray(s.purchaseReturnItems.returnId, returnIds))
+        : Promise.resolve([]),
+      paymentIds.length
+        ? db!.select().from(s.supplierPaymentAllocations).where(inArray(s.supplierPaymentAllocations.paymentId, paymentIds))
+        : Promise.resolve([]),
+    ])
+    res.json({
+      supplier: {
+        id: supplier.id,
+        name: supplier.name,
+        phone: supplier.phone ?? '',
+        gstin: supplier.gstin ?? null,
+        address: supplier.address ?? '',
+        status: supplier.status === 'inactive' ? 'inactive' : 'active',
+      },
+      ...buildSupplierStatement({ invoices, items, returns, returnItems, payments, allocations }),
+    })
+  } catch (err) {
+    logger.error({ err }, 'Supplier purchases failed')
+    res.status(500).json({ error: 'Failed to load supplier purchases' })
+  }
+})
 dbRouter.get('/suppliers/unmatched-products', requirePermission('purchase', 'view'), async (_req, res) => {
   if (!requireDb(res)) return
   try {
@@ -2102,9 +2157,10 @@ export function normalizeInvoiceItems(raw: unknown, defaultSilverRate?: number, 
       // was drawn from, not just a SKU string.
       row.variantId = String(item.variantId ?? '').trim() || null
       row.qty = Math.max(1, Math.floor(num(item.qty, 1)))
-      // The variant "Add to price (₹)" is snapshotted on the line. It is GST-
-      // INCLUSIVE, so it is backed out of the taxable amount below — never
-      // added to an already-inclusive per-unit price a second time.
+      // The variant "Add to price (₹)" is snapshotted on the line. It is EX-GST:
+      // it is added directly to the taxable amount below, and GST is charged on
+      // top of it — never backed out or added to an already-inclusive per-unit
+      // price a second time.
       const addOn = round2(num(item.priceAdjustment, 0))
       row.priceAdjustment = addOn > 0 ? addOn : null
       row.weight = num(item.weight, 0)
@@ -2119,15 +2175,21 @@ export function normalizeInvoiceItems(raw: unknown, defaultSilverRate?: number, 
       const effectiveSilverRate = managedRate > 0 ? managedRate : providedSilverRate
       row.silverRate = effectiveSilverRate
       row.makingCharge = num(item.makingCharge, 0)
+      // Line discount and HUID are recorded as typed. Neither one changes the
+      // amount or the tax computed below.
+      const lineDiscount = round2(num(item.discount, 0))
+      row.discount = lineDiscount > 0 ? lineDiscount : null
+      const huid = String(item.huid ?? '').trim().slice(0, 32)
+      row.huid = huid || null
       // `tax` is money, never client input. Delete the whitelisted copy first —
       // a tampered payload carrying tax=9999 must not reach sales_invoice_items.
       delete row.tax
       const weight = num(item.weight, 0)
       const makingChargePerGram = num(item.makingCharge, 0)
       if (weight > 0 && effectiveSilverRate > 0) {
-        // amount = weight × (silverRate + makingChargePerGram) + the add-on's
-        // share of the taxable value at THIS invoice's GST rate.
-        row.amount = weightTaxableAmount(weight, effectiveSilverRate, makingChargePerGram, addOn, row.qty, gstRate)
+        // amount = weight × (silverRate + makingChargePerGram) + the ex-GST
+        // add-on (priceAdjustment × qty).
+        row.amount = weightTaxableAmount(weight, effectiveSilverRate, makingChargePerGram, addOn, row.qty)
       } else {
         row.amount = num(item.amount, 0)
       }
@@ -2148,10 +2210,11 @@ export interface PieceRateResolution {
  * Piece-rate override for invoice lines, keyed by lowercased SKU.
  *
  * A Piece Rate Product bills at its fixed rate × qty: the silver-rate
- * calculation (weight × rate + making charge) does not apply. The add-on is
- * GST-INCLUSIVE and rides on the same fixed price, so the taxable amount is
- * `(fixed + addOn) × qty ÷ (1 + rate/100)`; header totals add GST back at the
- * same rate.
+ * calculation (weight × rate + making charge) does not apply. The fixed ₹/pc
+ * stays GST-inclusive and is backed out at 3%; the variant add-on is EX-GST and
+ * is added directly to the taxable amount, so the line is
+ * `fixed × qty ÷ 1.03 + addOn × qty`; header totals add GST back at the
+ * invoice rate.
  */
 export function applyPieceRateItems<T extends Record<string, unknown>>(
   items: T[],
@@ -2164,7 +2227,7 @@ export function applyPieceRateItems<T extends Record<string, unknown>>(
     if (!resolution || !(resolution.fixed > 0)) return it
     const qty = Math.max(1, Math.floor(num(it.qty, 1)))
     const addOn = round2(resolution.addOn)
-    const amount = pieceRateTaxableAmount(resolution.fixed, addOn, qty, gstRate)
+    const amount = pieceRateTaxableAmount(resolution.fixed, addOn, qty)
     return {
       ...it,
       silverRate: 0,
@@ -2377,8 +2440,8 @@ dbRouter.post('/invoices', requirePermission('sales', 'create'), async (req, res
     }
     const silverRate = latestRate.rate
 
-    // Resolve the header rate BEFORE pricing lines: it drives both the
-    // GST-inclusive add-on back-out and every authoritative line tax.
+    // Resolve the header rate BEFORE pricing lines: it drives every
+    // authoritative line tax (the add-on itself is ex-GST).
     const gst = num(body.gst, 3)
     const items = await applyPieceRateInvoiceItems(normalizeInvoiceItems(body.items, silverRate, gst), db, gst)
     const clean = sanitize(body, s.salesInvoices)
@@ -2397,7 +2460,9 @@ dbRouter.post('/invoices', requirePermission('sales', 'create'), async (req, res
 
     const hasItems = items.length > 0
     const subtotal = hasItems ? round2(items.reduce((a, it) => a + num(it.amount, 0), 0)) : num(clean.subtotal, 0)
-    const discount = num(body.discount, 0)
+    // Header discount plus each line's own. GST stays on the full subtotal;
+    // this total is what comes off the grand total.
+    const discount = invoiceDiscountTotal(num(body.discount, 0), items.map((it) => num(it.discount, 0)))
     // Canonical totals: GST on the subtotal, discount off the grand total.
     const totals = invoiceTotals(subtotal, gst, discount)
     const gstAmount = hasItems ? totals.gstAmount : num(clean.gstAmount, totals.gstAmount)
@@ -2405,7 +2470,7 @@ dbRouter.post('/invoices', requirePermission('sales', 'create'), async (req, res
     // Keep the header components equal to the subtotal even when a variant
     // add-on (or a fixed piece rate) is folded into the line amount.
     const components = hasItems
-      ? invoiceComponentTotals(items, gst)
+      ? invoiceComponentTotals(items)
       : { silverValue: num(clean.silverValue, 0), makingCharge: num(clean.makingCharge, 0) }
     const silverValue = components.silverValue
     const makingCharge = components.makingCharge
@@ -2554,9 +2619,17 @@ dbRouter.patch('/invoices/:id', requirePermission('sales', 'edit'), async (req, 
           await applyStockDelta(tx, String(it.sku ?? ''), -num(it.qty, 0), loc, String(it.variantId ?? '') || null)
         }
         const subtotal = round2(items.reduce((a, it) => a + num(it.amount, 0), 0))
-        const discount = num(body.discount, num(existing.discount, 0))
+        // A replacement that omits the header discount keeps the previous
+        // header portion (stored total minus the old line discounts) and adds
+        // the new lines' discounts. Sending `discount` replaces the header
+        // portion only.
+        const oldLineDiscount = round2(oldItems.reduce((a, oi) => a + num(oi.discount, 0), 0))
+        const headerDiscount = body.discount === undefined || body.discount === null || body.discount === ''
+          ? round2(Math.max(0, num(existing.discount, 0) - oldLineDiscount))
+          : num(body.discount, 0)
+        const discount = invoiceDiscountTotal(headerDiscount, items.map((it) => num(it.discount, 0)))
         const { gstAmount, grandTotal } = invoiceTotals(subtotal, gst, discount)
-        const components = invoiceComponentTotals(items, gst)
+        const components = invoiceComponentTotals(items)
         const silverValue = components.silverValue
         const makingCharge = components.makingCharge
         clean.subtotal = subtotal
@@ -3964,14 +4037,20 @@ dbRouter.post('/bookings/:id/payment-link', requirePermission('sales', 'edit'), 
     if (remaining <= 0) return res.status(400).json({ error: 'Booking is already fully paid' })
     const { createRazorpayPaymentLink, isRazorpayConfigured } = await import('../paymentLinks')
     if (!isRazorpayConfigured()) return res.status(400).json({ error: 'Razorpay not configured (set RAZORPAY_KEY_ID + RAZORPAY_KEY_SECRET)', configured: false })
+    const entityId = booking.internalId ?? booking.id
+    const referenceId = `BK-${entityId}`.replace(/[^a-zA-Z0-9-]/g, '')
     const link = await createRazorpayPaymentLink({
       amount: remaining,
       customer: booking.customer ?? 'Customer',
-      description: `Advance for booking ${booking.internalId ?? booking.id} — Opal Line`,
-      referenceId: `BK-${booking.internalId ?? booking.id}`.replace(/[^a-zA-Z0-9-]/g, ''),
+      description: `Advance for booking ${entityId} — Opal Line`,
+      referenceId,
+      // Deterministic correlation: webhook/poll resolve by these ids, never by
+      // the customer's (often blank) name or by matching amounts.
+      notes: { entityType: 'booking', entityId, referenceId },
     })
     if (!link) return res.status(500).json({ error: 'Failed to create payment link' })
-    res.json({ url: link.url, id: link.id, amount: remaining, configured: true })
+    await db!.update(s.salesOrders).set({ paymentLinkId: link.id }).where(eq(s.salesOrders.id, booking.id))
+    res.json({ url: link.url, id: link.id, amount: remaining, configured: true, entityType: 'booking', entityId })
   } catch (err) {
     logger.error({ err }, 'booking payment link failed')
     res.status(500).json({ error: 'Payment link generation failed' })
@@ -4773,7 +4852,9 @@ dbRouter.post('/purchase-orders/from-reorder', requirePermission('purchase', 'cr
 // against the payment ledger. A raw row has no balance, and a status that
 // outran its paid amount is exactly how a paid bill quoted its whole value as
 // still owed next to the purchase report calling it paid.
-dbRouter.get('/purchase-invoices', async (req, res) => {
+// Page-scoped: reading the bill list is the /purchase/invoices page's action,
+// so a role denied that page cannot pull the API behind the UI's back.
+dbRouter.get('/purchase-invoices', requirePagePermission('purchase', '/purchase/invoices', 'view'), async (req, res) => {
   if (!requireDb(res)) return
   try {
     const { enrichPurchaseInvoices } = await import('../purchases')
@@ -4861,6 +4942,10 @@ async function insertPurchaseInvoice(input: Record<string, unknown>) {
         orderId: body.orderId ? String(body.orderId) : null,
         status: opening.status,
         date,
+        paymentMethod: String(body.paymentMethod ?? '').trim() || null,
+        paymentDetail: String(body.paymentDetail ?? '').trim() || null,
+        paymentIfsc: String(body.paymentIfsc ?? '').trim().toUpperCase() || null,
+        invoiceNumber: String(body.invoiceNumber ?? '').trim() || null,
         // Goods can be delivered to a branch rather than the main store.
         locationId,
       } as any)
@@ -6775,6 +6860,7 @@ const SETTINGS_SECRET_COLUMNS = new Set([
   'dbDatabaseEncrypted',
   'dbUserEncrypted',
   'dbPasswordEncrypted',
+  'razorpayWebhookSecretEncrypted',
 ])
 
 dbRouter.get('/settings', requirePermission('system', 'view'), async (_req, res) => {
@@ -6838,6 +6924,11 @@ dbRouter.put('/settings', requirePermission('system', 'edit'), async (req, res) 
       .values({ id: SETTINGS_ID, ...body })
       .onConflictDoUpdate({ target: s.settings.id, set: body })
       .returning()
+    // The returning row is also an API response. Encrypted credentials must
+    // never ride along on a generic settings write, just as on GET.
+    if (row) {
+      for (const k of SETTINGS_SECRET_COLUMNS) delete row[k as keyof typeof row]
+    }
     const actor = actorFromRequest(req)
     void recordActivity({
       action: 'Updated Settings',
@@ -6920,7 +7011,7 @@ dbRouter.get('/settings/connections', requirePermission('system', 'view'), async
       res.json({
         shopifyStoreUrl: shopifyConfig.shop || '',
         shopifyAccessToken: maskSecret(shopifyConfig.accessToken || ''),
-        shopifyApiVersion: shopifyConfig.apiVersion || '2025-10',
+        shopifyApiVersion: shopifyConfig.apiVersion || DEFAULT_SHOPIFY_API_VERSION,
         webhookSecret: '',
         shopifyConfigured: isShopifyConfigured(),
         dbHost: '',
@@ -6954,7 +7045,7 @@ dbRouter.get('/settings/connections', requirePermission('system', 'view'), async
     res.json({
       shopifyStoreUrl: shopifyStoreUrl || '',
       shopifyAccessToken: maskSecret(shopifyAccessToken),
-      shopifyApiVersion: row.shopifyApiVersion ?? '2025-10',
+      shopifyApiVersion: row.shopifyApiVersion ?? DEFAULT_SHOPIFY_API_VERSION,
       webhookSecret: maskSecret(webhookSecret),
       shopifyConfigured: isShopifyConfigured() || Boolean(shopifyStoreUrl && shopifyAccessToken),
       dbHost: dbHost || '',
@@ -6977,6 +7068,12 @@ dbRouter.put('/settings/connections', requirePermission('system', 'edit'), async
   if (!requireDb(res)) return
   try {
     const { shopifyStoreUrl, shopifyAccessToken, shopifyApiVersion, webhookSecret, dbHost, dbPort, dbDatabase, dbUser, dbPassword } = req.body ?? {}
+    // A malformed version would be written to .env and then silently answered
+    // by whatever API version the shop still serves — reject it up front.
+    if (shopifyApiVersion !== undefined && shopifyApiVersion !== '' && !isValidShopifyApiVersion(shopifyApiVersion)) {
+      res.status(400).json({ error: 'Invalid Shopify API version — expected YYYY-01, YYYY-04, YYYY-07 or YYYY-10 (e.g. 2026-10)' })
+      return
+    }
     const body: Record<string, unknown> = { updatedAt: new Date().toISOString() }
 
     const isMasked = (value: unknown): boolean =>
@@ -7081,8 +7178,8 @@ dbRouter.put('/settings/connections', requirePermission('system', 'edit'), async
     if (typeof shopifyAccessToken === 'string' && shopifyAccessToken.length > 0 && !isMasked(shopifyAccessToken)) {
       upsertEnvVar('SHOPIFY_ACCESS_TOKEN', encryptSecret(shopifyAccessToken))
     }
-    if (typeof shopifyApiVersion === 'string' && shopifyApiVersion.length > 0) {
-      upsertEnvVar('SHOPIFY_API_VERSION', shopifyApiVersion)
+    if (typeof shopifyApiVersion === 'string' && shopifyApiVersion.trim()) {
+      upsertEnvVar('SHOPIFY_API_VERSION', shopifyApiVersion.trim())
     }
     if (typeof webhookSecret === 'string' && webhookSecret.length > 0 && !isMasked(webhookSecret)) {
       upsertEnvVar('SHOPIFY_WEBHOOK_SECRET', encryptSecret(webhookSecret))
@@ -7705,8 +7802,12 @@ dbRouter.put('/products/:id/variants', requireAnyPermission(['products', 'invent
           : previousAddOn != null
             ? Math.max(0, roundMoney(Number(previousAddOn) || 0))
             : Math.max(0, roundMoney(Number(legacyAddOn) || 0))
-        effectivePrice = roundMoney(basePrice + addOn)
-      }
+      // selling_price is the EFFECTIVE GST-inclusive price on real rows: the
+      // GST-inclusive base plus the ex-GST add-on put back with 3% GST. A
+      // Default-Title mirror keeps its legacy absolute value (the base alone).
+      const effectivePrice = defaultRow
+        ? roundMoney(Number(v.sellingPrice ?? previousPrice ?? basePrice) || 0)
+        : roundMoney(basePrice + addOn * (1 + SALES_GST_RATE / 100))
       return {
         id,
         productId: product.id,
@@ -8467,6 +8568,7 @@ dbRouter.post('/customers/:name/statement/email', requirePermission('sales', 'ed
 // ─── Razorpay payment link ───────────────────────────────────────────────
 
 dbRouter.post('/dues/payment-link', requirePermission('sales', 'edit'), async (req, res) => {
+  if (!requireDb(res)) return
   try {
     const { createRazorpayPaymentLink, isRazorpayConfigured } = await import('../paymentLinks')
     if (!isRazorpayConfigured()) return res.status(400).json({ error: 'Razorpay not configured (set RAZORPAY_KEY_ID + RAZORPAY_KEY_SECRET)', configured: false })
@@ -8474,17 +8576,76 @@ dbRouter.post('/dues/payment-link', requirePermission('sales', 'edit'), async (r
     const amount = Number(req.body?.amount ?? 0)
     if (!customer) return res.status(400).json({ error: 'customer required' })
     if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ error: 'amount must be > 0' })
+
+    // An invoice-scoped link is the only kind that can be reconciled without
+    // guessing: its deterministic reference id and notes name one invoice.
+    const invoiceKey = String(req.body?.invoiceNumber ?? req.body?.invoiceId ?? '').trim()
+    const invoice = invoiceKey
+      ? (await db!.select().from(s.salesInvoices).where(or(
+          eq(s.salesInvoices.number, invoiceKey),
+          eq(s.salesInvoices.id, invoiceKey),
+        )).limit(1))[0]
+      : undefined
+    if (invoiceKey && !invoice) return res.status(404).json({ error: 'Invoice not found' })
+    const referenceId = invoice
+      ? `INV-${invoice.id}`
+      : `OL-${customer.slice(0, 20).replace(/[^a-z0-9]/gi, '')}-${Date.now().toString(36).toUpperCase()}`
     const link = await createRazorpayPaymentLink({
       amount,
       customer,
-      description: `Outstanding dues for ${customer} — Opal Line`,
-      referenceId: `OL-${customer.slice(0, 20).replace(/[^a-z0-9]/gi, '')}-${Date.now().toString(36).toUpperCase()}`,
+      description: invoice
+        ? `Invoice ${invoice.number} — Opal Line`
+        : `Outstanding dues for ${customer} — Opal Line`,
+      referenceId,
+      ...(invoice ? { notes: { entityType: 'invoice', entityId: invoice.id, referenceId } } : {}),
     })
     if (!link) return res.status(500).json({ error: 'Failed to create payment link' })
-    res.json({ url: link.url, id: link.id, configured: true })
+    if (invoice) {
+      await db!.update(s.salesInvoices).set({ paymentLinkId: link.id }).where(eq(s.salesInvoices.id, invoice.id))
+    }
+    res.json({
+      url: link.url, id: link.id, configured: true,
+      invoiceNumber: invoice?.number ?? null,
+      entityType: invoice ? 'invoice' : null,
+      entityId: invoice?.id ?? null,
+    })
   } catch (err) {
     logger.error({ err }, 'Razorpay payment link failed')
     res.status(500).json({ error: 'Payment link generation failed' })
+  }
+})
+
+/**
+ * Authenticated fallback for customers who pay from a different device while
+ * webhooks are disabled. It calls Razorpay live (15s timeout) and runs the
+ * SAME idempotent helper as the signed webhook, so the two can race safely.
+ */
+dbRouter.post('/payment-links/:id/sync', requirePermission('sales', 'edit'), async (req, res) => {
+  if (!requireDb(res)) return
+  const linkId = routeParam(req.params.id)
+  if (!/^(pl|plink)_[a-zA-Z0-9]+$/i.test(linkId)) {
+    return res.status(400).json({ error: 'Invalid payment link id' })
+  }
+  try {
+    const { isRazorpayConfigured } = await import('../paymentLinks')
+    if (!isRazorpayConfigured()) return res.status(400).json({ error: 'Razorpay not configured', configured: false })
+    const { syncRazorpayPaymentLink } = await import('../razorpayReconciliation')
+    const result = await syncRazorpayPaymentLink(linkId, req.userId ?? null)
+    if (result.timeout) return res.status(504).json({ error: result.error, status: result.status })
+    if (!result.ok) return res.status(502).json({ error: result.error ?? 'Payment status could not be synced', status: result.status })
+    const actor = actorFromRequest(req)
+    void recordActivity({
+      action: 'Synced Payment',
+      module: 'sales',
+      entity: linkId,
+      details: `Razorpay status ${result.status}${result.paid ? ' · reconciled' : ' · unpaid'}`,
+      userId: actor.userId,
+      ip: actor.ip,
+    })
+    res.json({ linkId, ...result, ok: true })
+  } catch (err) {
+    logger.error({ err, linkId }, 'manual Razorpay payment sync failed')
+    res.status(502).json({ error: 'Payment status could not be synced' })
   }
 })
 
@@ -8565,7 +8726,9 @@ dbRouter.get('/supplier-dues/:supplier', requirePermission('purchase', 'view'), 
 
 // Record a supplier payment: writes a ledger row plus per-invoice allocations
 // and advances each invoice's paid amount, so partial payments settle properly.
-dbRouter.post('/supplier-dues/pay', requirePermission('purchase', 'edit'), async (req, res) => {
+// Page-scoped to match SupplierDues.tsx: the Pay button is gated by
+// `hasPagePermission('/reports/supplier-dues', 'edit')`, so the API must be too.
+dbRouter.post('/supplier-dues/pay', requirePermission('purchase', 'edit'), requirePagePermission('reports', '/reports/supplier-dues', 'edit'), async (req, res) => {
   try {
     if (!db) return res.status(503).json({ error: 'Database not configured' })
     const { recordSupplierPayment } = await import('../purchases')
@@ -8580,11 +8743,17 @@ dbRouter.post('/supplier-dues/pay', requirePermission('purchase', 'edit'), async
       allocate,
       ref,
     })
-    if (!result.ok) return res.status(400).json({ error: result.error })
+    // 409 when a `ref` collision tried to reuse an existing payment for a
+    // different supplier or amount; every other validation failure stays 400.
+    if (!result.ok) return res.status(result.status ?? 400).json({ error: result.error })
 
     const actor = actorFromRequest(req)
-    const { postSupplierPaymentJournal } = await import('../accounting/postings')
-    await postSupplierPaymentJournal(result.paymentId, actor.userId ?? null)
+    // An idempotent replay already has its journal — reposting would duplicate
+    // the ledger entry for one payment.
+    if (!result.replayed) {
+      const { postSupplierPaymentJournal } = await import('../accounting/postings')
+      await postSupplierPaymentJournal(result.paymentId, actor.userId ?? null)
+    }
     recordCrud('purchase-invoices', 'Payment recorded', req, {
       supplier: String(req.body?.supplier ?? ''),
       ref: result.ref,

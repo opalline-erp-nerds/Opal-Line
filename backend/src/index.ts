@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { and, desc, eq, inArray, ne, or, sql } from 'drizzle-orm'
 import { config, isConfigured, loadSecretsFromDb } from './config'
 import {
+  getOrderAutoSyncPublicStatus,
   getOrderAutoSyncStatus,
   getOrderSyncIntervalSeconds,
   parseOrderSyncIntervalSeconds,
@@ -17,6 +18,7 @@ import {
 } from './orderAutoSync'
 import { applyPriceSync, applySilverRate, createShopifyDraftOrder, DraftOrderAddressInput, DraftOrderResult, draftOrderInputLines, ensureSynced, getLatestSilverRate, getSilverRateProgress, importShopifyOrders, isDefaultVariantRow, purgeProducts, pushInventoryToShopify, pushProductPriceToShopify, pushProductsToShopify, resolveShopifyVariantTargets, runSync, store, syncProductsToDb, testShopifyConnection, updateShopifyOrder } from './shopify'
 import { buildPricedOrder, fixedPieceRateFor, ORDER_GST_RATE, type OrderCatalogueRow, type ValidatedOrderItem } from './orderPricing'
+import { settleShopSaleInvoice } from './shopSale'
 import type { SyncResource } from './types'
 import { db, schema, checkDbHealth, getDbStats } from './db/client'
 import { deductOrderLineStock, resolveMovementLocation, restoreOrderLineStock } from './stock'
@@ -26,7 +28,9 @@ import { dashboardRouter } from './routes/dashboard'
 import { rbacRouter } from './routes/rbac'
 import { backupRouter } from './routes/backup'
 import { printTemplatesRouter } from './routes/printTemplates'
-import { computeUserPermissions, enforceRbac, requirePermission } from './rbac'
+import { callerCan, computeUserPermissions, enforceRbac, requirePermission } from './rbac'
+import { shopifyEnrichGuard } from './routes/shopifyAccess'
+import { buildShopifyStatus } from './shopifyStatus'
 import { csrfCookieOptions, requireAuth, shutdownSessions } from './sessions'
 import { systemRouter } from './routes/systemStatus'
 import { reportsRouter } from './routes/reports'
@@ -36,7 +40,8 @@ import { logger } from './logger'
 import { CONSTANTS } from './constants'
 import { applyTrustProxy } from './proxyTrust'
 import { PgRateLimitStore, pruneExpiredRateLimits } from './pgRateLimitStore'
-import { captureWebhookRawBody, verifyShopifyWebhook, rejectReplayedWebhook, releaseWebhookId } from './webhooks'
+import { captureWebhookRawBody, verifyShopifyWebhook, verifyRazorpayWebhook, rejectReplayedWebhook, releaseWebhookId } from './webhooks'
+import { handleRazorpayWebhook } from './razorpayReconciliation'
 import { recountCustomerStats } from './customerStats'
 import { startAutoBackup, startDailySummary } from './autoBackup'
 import { startOrderEmailIngest, stopOrderEmailIngest, pollOrderMailbox, isEmailIngestConfigured } from './orderEmailIngest'
@@ -175,6 +180,7 @@ const PUBLIC_AUTH_PATHS = new Set([
   '/api/v1/auth/resend-verification',
   '/api/v1/webhooks/shopify',
   '/api/v1/shopify/flow-webhook',
+  '/api/v1/webhooks/razorpay',
 ])
 
 const csrfProtection = (req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -264,6 +270,43 @@ const emailSendLimiter = rateLimit({
 })
 // Mounted after session resolution (below) so `req.userId` is present and
 // these budgets are per user, not per IP.
+
+// Public invoice view for the QR on a shop-sale bill. The token is random and
+// carries no customer contact details — phone, email and address stay off this
+// response. Registered with the other unauthenticated GETs; middleware order
+// above is unchanged.
+app.get('/api/v1/public/invoices/:token', async (req, res) => {
+  const token = String(req.params.token ?? '')
+  if (!/^[a-f0-9]{36}$/.test(token) || !db) {
+    return res.status(404).json({ error: 'Invoice not found' })
+  }
+  const [invoice] = await db.select().from(schema.salesInvoices).where(eq(schema.salesInvoices.publicToken, token)).limit(1)
+  if (!invoice) return res.status(404).json({ error: 'Invoice not found' })
+  const items = await db.select().from(schema.salesInvoiceItems).where(eq(schema.salesInvoiceItems.invoiceId, invoice.id))
+  const [settings] = await db.select().from(schema.settings).limit(1)
+  res.json({
+    number: invoice.number,
+    date: invoice.date,
+    customer: invoice.customer,
+    billType: invoice.billType === 'estimate' ? 'estimate' : 'tax',
+    paymentStatus: invoice.paymentStatus,
+    subtotal: invoice.subtotal,
+    gst: invoice.gst,
+    gstAmount: invoice.gstAmount,
+    discount: invoice.discount,
+    grandTotal: invoice.grandTotal,
+    items: items.map((item) => ({
+      product: item.product,
+      huid: item.huid,
+      qty: item.qty,
+      weight: item.weight,
+      amount: item.amount,
+    })),
+    businessName: settings?.businessName ?? null,
+    businessGstin: settings?.gstin ?? null,
+    businessAddress: settings?.address ?? null,
+  })
+})
 
 app.get('/api/v1/health', async (_req, res) => {
   const dbHealth = await checkDbHealth()
@@ -443,6 +486,22 @@ app.post('/api/v1/webhooks/shopify', verifyShopifyWebhook, rejectReplayedWebhook
   }
 })
 
+// Signed Razorpay webhook. Registered in the public webhook region (before
+// requireAuth) and CSRF-exempt, but the signature middleware above is the
+// gate: an unsigned delivery never reaches the reconciliation helper.
+app.post('/api/v1/webhooks/razorpay', verifyRazorpayWebhook, async (req, res) => {
+  const event = String((req.body as { event?: unknown } | null)?.event ?? '')
+  try {
+    const result = await handleRazorpayWebhook(req.body as never, req.userId ?? null)
+    logger.info(result, 'Razorpay webhook processed')
+    res.json(result)
+  } catch (err) {
+    // Answer non-2xx so Razorpay retries a delivery whose money write failed.
+    logger.error({ event, err: { message: err instanceof Error ? err.message : 'Unknown error' } }, 'Razorpay webhook failed')
+    res.status(500).json({ ok: false, error: 'Failed to reconcile Razorpay payment' })
+  }
+})
+
 // Product image uploads: authenticated users with inventory edit rights.
 // Files are stored on disk and served from /uploads (see static mount below).
 app.post('/api/v1/uploads/image', requireAuth, requirePermission('inventory', 'edit'), express.json({ limit: '25mb' }), uploadImageHandler)
@@ -507,7 +566,11 @@ app.use('/api/v1/gold', requireAuth, enforceRbac)
 // Shopify Flow webhook — must be BEFORE requireAuth since it's called from Shopify servers (no browser session).
 // The shared verifier hashes the raw bytes captured by the global JSON parser;
 // there is no "skip verification when unconfigured" path.
-app.post('/api/v1/shopify/flow-webhook', verifyShopifyWebhook, async (req, res) => {
+app.post('/api/v1/shopify/flow-webhook', verifyShopifyWebhook, rejectReplayedWebhook, async (req, res) => {
+  // Claimed by rejectReplayedWebhook when the delivery carries
+  // `X-Shopify-Webhook-Id`: a concurrent retry is answered 200 without doing
+  // the work, and a failed run releases the id so Shopify's retry reprocesses.
+  const flowWebhookId = req.shopifyWebhook?.webhookId
   try {
     const body = req.body
 
@@ -579,62 +642,91 @@ app.post('/api/v1/shopify/flow-webhook', verifyShopifyWebhook, async (req, res) 
     }
 
     if (customerName || customerEmail || customerPhone) {
-      const existing = customerEmail
-        ? await db.select().from(schema.customers).where(eq(schema.customers.email, customerEmail)).limit(1)
-        : customerPhone
-          ? await db.select().from(schema.customers).where(eq(schema.customers.phone, customerPhone)).limit(1)
-          : []
-
-      if (existing.length > 0) {
-        await db
-          .update(schema.customers)
-          .set({
-            name: existing[0].name === 'Guest' || !existing[0].name ? customerName || existing[0].name : existing[0].name,
-            email: customerEmail ?? existing[0].email,
-            phone: customerPhone ?? existing[0].phone,
-            city: billingAddress?.city || existing[0].city,
-            province: billingAddress?.province || existing[0].province,
-          })
-          .where(eq(schema.customers.id, existing[0].id))
-      } else if (customerName) {
-        await db.insert(schema.customers).values({
-          id: `C-flow-${Date.now()}`,
-          name: customerName,
-          email: customerEmail,
-          phone: customerPhone,
-          city: billingAddress?.city || null,
-          province: billingAddress?.province || null,
-          status: 'active',
-        }).onConflictDoNothing()
-      }
+      // Idempotent upsert: identity lookup (email → phone → name) plus a
+      // deterministic `C-flow-…` id, so a retried Flow delivery can never
+      // insert a second row for the same person.
+      const { upsertFlowCustomer } = await import('./flowWebhook')
+      await upsertFlowCustomer({
+        name: customerName || null,
+        email: customerEmail,
+        phone: customerPhone,
+        city: billingAddress?.city || null,
+        province: billingAddress?.province || null,
+      })
     }
 
     logger.info({ orderName, customerName }, 'Flow webhook processed')
+    // Success must KEEP the claim: `releaseWebhookId` FORGETS the id, so
+    // releasing here would let a replayed (validly signed) delivery run again
+    // for the whole 3-day window. The id stays remembered and a second request
+    // with the same X-Shopify-Webhook-Id is answered as a duplicate.
     res.json({ ok: true, order: orderName, customer: customerName })
   } catch (err) {
     logger.error({ err }, 'Flow webhook failed')
+    // Only a FAILED run releases, so Shopify's retry of it is a first delivery
+    // again (releasing on success would undo the replay protection).
+    if (flowWebhookId) await releaseWebhookId(flowWebhookId).catch(() => undefined)
     res.status(500).json({ ok: false, error: 'Internal server error' })
   }
 })
 
 app.use('/api/v1/shopify', requireAuth, enforceRbac)
 
-app.get('/api/v1/shopify/status', requireAuth, (_req, res) => {
-  const totals = {
-    orders: store.orders.length,
-    products: store.products.length,
-    customers: store.customers.length,
-    inventory: store.inventory.length,
-    price: store.price.length,
-  }
-  res.json({
+app.get('/api/v1/shopify/status', requireAuth, async (req, res) => {
+  const shell = {
     configured: isConfigured(),
     store: config.shop || null,
     syncing: store.syncing,
-    totals,
-    lastSync: store.lastSync,
     lastError: store.lastError ?? null,
-    logs: [],
+  }
+  // The home dashboard's "Shopify: Connected" pill and Sales → "View on
+  // Shopify" only need the store domain, so the shell stays visible to every
+  // signed-in user. Counts, last-sync stamps and the sync LOG are Shopify
+  // module data: they need `shopify:view` and are withheld without it.
+  const canView = await callerCan(req, 'shopify', 'view')
+  if (!canView) {
+    return res.json({
+      ...shell,
+      restricted: true,
+      totals: { orders: 0, products: 0, variants: 0, customers: 0, inventory: 0, price: 0 },
+      lastSync: {},
+      logs: [],
+      queue: { pending: 0, failed: 0 },
+      lastSyncAt: null,
+      orderAutoSync: null,
+    })
+  }
+
+  // DB-backed: counts and logs survive a backend restart (the old answer was
+  // the in-memory store, which reset to 0 / "No syncs yet" on every boot).
+  const snapshot = await buildShopifyStatus()
+  // Live order auto-sync state, so the dashboard can say exactly why it is
+  // off ("Disabled by ORDER_AUTO_SYNC_INTERVAL_SECONDS=0") instead of
+  // implying a schedule that is not running.
+  let orderAutoSync: Awaited<ReturnType<typeof getOrderAutoSyncPublicStatus>> | null = null
+  try {
+    orderAutoSync = await getOrderAutoSyncPublicStatus()
+  } catch {
+    orderAutoSync = null
+  }
+  const totals = snapshot
+    ? { ...snapshot.totals, price: store.price.length }
+    : {
+        orders: store.orders.length,
+        products: store.products.length,
+        variants: 0,
+        customers: store.customers.length,
+        inventory: store.inventory.length,
+        price: store.price.length,
+      }
+  res.json({
+    ...shell,
+    totals,
+    lastSync: { ...store.lastSync, ...snapshot?.lastSync },
+    logs: snapshot ? snapshot.logs : store.logs,
+    queue: snapshot?.queue ?? { pending: 0, failed: 0 },
+    lastSyncAt: snapshot?.lastSyncAt ?? null,
+    orderAutoSync,
   })
 })
 
@@ -799,11 +891,11 @@ function cachedHandler(resource: SyncResource) {
   return async (_req: express.Request, res: express.Response) => {
     try {
       if (!isConfigured()) {
-        return res.status(503).json({ error: 'Shopify is not configured. See server/.env' })
+        return res.json({ syncedAt: null, data: [], configured: false })
       }
       await ensureSynced(resource)
       const data = store[resource]
-      res.json({ syncedAt: store.lastSync[resource] ?? null, data })
+      res.json({ syncedAt: store.lastSync[resource] ?? null, data, configured: true })
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown error'
       res.status(502).json({ error: message })
@@ -816,6 +908,74 @@ app.get('/api/v1/shopify/products', requirePermission('shopify', 'view'), cached
 app.get('/api/v1/shopify/customers', requirePermission('shopify', 'view'), cachedHandler('customers'))
 app.get('/api/v1/shopify/inventory', requirePermission('shopify', 'view'), cachedHandler('inventory'))
 app.get('/api/v1/shopify/price', requirePermission('shopify', 'view'), cachedHandler('price'))
+
+// ── Outbound queue inspector (ERP → Shopify) ────────────────────────────────
+// The dashboard's red "N failed" chip used to be a dead end: the count was
+// visible but the reason (and any way to re-run the job) was not. These two
+// routes back the failed-jobs panel.
+app.get('/api/v1/shopify/outbound-queue', requirePermission('shopify', 'view'), async (_req, res) => {
+  try {
+    const { listOutboundQueueJobs } = await import('./shopifyOutbound')
+    res.json({ jobs: await listOutboundQueueJobs() })
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Could not read the outbound queue' })
+  }
+})
+
+// Re-arm a failed job after the cause is fixed. `shopify:edit`, not `view`:
+// this writes to the queue and will push to the live store on the next tick.
+app.post('/api/v1/shopify/outbound-queue/:id/retry', requirePermission('shopify', 'edit'), async (req, res) => {
+  try {
+    const id = String(routeParam(req.params.id) ?? '').trim()
+    if (!id) return res.status(400).json({ error: 'Missing outbound job id' })
+    const { retryOutboundQueueJob } = await import('./shopifyOutbound')
+    const job = await retryOutboundQueueJob(id)
+    if (!job) {
+      return res.status(404).json({ error: 'No failed outbound job with that id (it may already have been retried)' })
+    }
+    const actor = actorFromRequest(req)
+    void recordActivity({
+      action: 'Retried Shopify Push',
+      module: 'shopify',
+      entity: job.kind,
+      details: `Outbound job ${job.id} (product ${job.productId}) reset to pending: ${job.lastError ?? 'no error recorded'}`,
+      userId: actor.userId,
+      ip: actor.ip,
+    })
+    res.json({ ok: true, job })
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Could not retry the outbound job' })
+  }
+})
+
+// Give up on a job whose cause is permanent. Same `shopify:edit` gate and the
+// same 404 contract as retry: only a `failed` row can be dismissed, so this
+// can neither probe for ids nor yank work that is still in flight. Deleting
+// the row is the point — a re-armed row would just fail again, and the red
+// chip would stay lit with nothing left to offer the operator.
+app.post('/api/v1/shopify/outbound-queue/:id/dismiss', requirePermission('shopify', 'edit'), async (req, res) => {
+  try {
+    const id = String(routeParam(req.params.id) ?? '').trim()
+    if (!id) return res.status(400).json({ error: 'Missing outbound job id' })
+    const { dismissOutboundQueueJob } = await import('./shopifyOutbound')
+    const job = await dismissOutboundQueueJob(id)
+    if (!job) {
+      return res.status(404).json({ error: 'No failed outbound job with that id (only failed jobs can be dismissed)' })
+    }
+    const actor = actorFromRequest(req)
+    void recordActivity({
+      action: 'Dismissed Shopify Push',
+      module: 'shopify',
+      entity: job.kind,
+      details: `Outbound job ${job.id} (product ${job.productId}) dismissed without a retry: ${job.lastError ?? 'no error recorded'}`,
+      userId: actor.userId,
+      ip: actor.ip,
+    })
+    res.json({ ok: true, job })
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Could not dismiss the outbound job' })
+  }
+})
 
 app.post('/api/v1/shopify/price/apply', requirePermission('shopify', 'edit'), async (req, res) => {
   try {
@@ -974,9 +1134,14 @@ app.post('/api/v1/shopify/products/sync-db', requirePermission('shopify', 'creat
 // Product sync comparison: local DB vs live Shopify catalog (read-only)
 app.get('/api/v1/shopify/products/compare', requirePermission('shopify', 'view'), async (_req, res) => {
   try {
-    const { compareProductsWithShopify } = await import('./syncCompare')
+    const { compareProductsWithShopify, compareRouteBody } = await import('./syncCompare')
     const result = await compareProductsWithShopify()
-    res.status(result.ok ? 200 : 503).json(result)
+    // `compareRouteBody` answers the empty `configured: false` payload ONLY
+    // when the store has no credentials; a configured run always ships its
+    // real `rows` (and, when the fetch failed, `ok: false` + `error`) with
+    // `configured: true`. Treating `configured` as falsy here is what made a
+    // configured store read "Not Connected".
+    res.json(compareRouteBody(result))
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unknown error'
     res.status(502).json({ error: message })
@@ -1001,11 +1166,12 @@ app.post('/api/v1/shopify/products/:id/pull', requirePermission('shopify', 'edit
 
     const price = Number(shop.price)
     await dbh.update(dbMod.schema.products).set({
-      // Shopify's `price` is the FINAL first-variant price — ERP base + the
-      // variant's "Add to price" delta. It must never overwrite the ERP BASE:
-      // doing so compounded the add-on on every pull (618+200 → base 818 →
-      // display 1018 → …). Piece-rate products were already protected; this
-      // protects every variant product the same way. The base is ERP-owned.
+      // Shopify's `price` is the FINAL first-variant price — ERP GST-inclusive
+      // base + the variant's ex-GST "Add to price" delta with 3% GST on top.
+      // It must never overwrite the ERP BASE: doing so compounded the add-on on
+      // every pull (618 + 200 × 1.03 → base 824 → display 1030 → …).
+      // Piece-rate products were already protected; this protects every
+      // variant product the same way. The base is ERP-owned.
       // Stock is deliberately NOT written here: only the difference to what
       // the ledger already holds is posted below, so per-location and
       // per-variant balances stay intact instead of being overwritten by one
@@ -1794,10 +1960,12 @@ app.get('/api/v1/settings/webhook-health', requireAuth, requirePermission('syste
 
 app.post('/api/v1/settings/webhook-health/repair', requireAuth, requirePermission('system', 'edit'), async (_req, res) => {
   try {
-    const { registerShopifyWebhooks } = await import('./webhookRegistration')
-    await registerShopifyWebhooks()
-    const { getWebhookHealth } = await import('./webhookRegistration')
-    res.json(await getWebhookHealth())
+    const { registerShopifyWebhooks, getWebhookHealth } = await import('./webhookRegistration')
+    const report = await registerShopifyWebhooks()
+    const health = await getWebhookHealth()
+    // The report's per-topic failures (with the scope/setting to fix) used to
+    // be discarded here — the UI could only show a bare red "missing" badge.
+    res.json({ ...health, failures: report.failed, skipped: report.skipped ?? null, error: report.error ?? null })
   } catch (err) {
     res.status(502).json({ error: err instanceof Error ? err.message : 'Webhook repair failed' })
   }
@@ -1879,8 +2047,7 @@ app.post('/api/v1/shopify/products/auto-sync/interval', requirePermission('shopi
 // Order auto-sync: how fresh the Sales Orders feed is, and the interval knob.
 app.get('/api/v1/shopify/orders/auto-sync', requirePermission('shopify', 'view'), async (_req, res) => {
   try {
-    const intervalSeconds = await getOrderSyncIntervalSeconds()
-    res.json({ ...getOrderAutoSyncStatus(), intervalSeconds, enabled: intervalSeconds > 0 })
+    res.json(await getOrderAutoSyncPublicStatus())
   } catch (err) {
     res.status(502).json({ error: err instanceof Error ? err.message : 'Unknown error' })
   }
@@ -1992,7 +2159,7 @@ app.post('/api/v1/shopify/recover-pii', requirePermission('shopify', 'create'), 
   }
 })
 
-app.post('/api/v1/shopify/enrich', requirePermission('shopify', 'view'), async (req, res) => {
+app.post('/api/v1/shopify/enrich', shopifyEnrichGuard, async (req, res) => {
   try {
     const { enrichAllIncompleteOrders } = await import('./shopifyDataEnhance')
     const result = await enrichAllIncompleteOrders()
@@ -2188,7 +2355,7 @@ async function shopifyDraftLines(lines: ReadonlyArray<unknown> | null | undefine
 // This bypasses the Admin API PII limitations on development stores.
 // The Flow sends: order name, customer name, email, phone, billing/shipping addresses
 app.post('/api/v1/shopify/orders/create', requirePermission('shopify', 'create'), validate(createOrderSchema), async (req, res) => {
-  const { customer, email, phone, payment: rawPayment, fulfillment: rawFulfillment, status, date, note, items, billingAddress, shippingAddress, syncToShopify, locationId: reqLocation } = req.body
+  const { customer, email, phone, payment: rawPayment, fulfillment: rawFulfillment, status, date, note, items, billingAddress, shippingAddress, syncToShopify, locationId: reqLocation, shopSale, discount: shopDiscount, oldSilverValue, paidAmount, paymentMethod, billType, salesperson } = req.body
 
   // Normalize payment and fulfillment values to handle non-standard values from Shopify/webhooks
   const payment = rawPayment === 'Online' || rawPayment === 'online' ? 'paid' : (rawPayment ?? 'pending')
@@ -2282,7 +2449,8 @@ app.post('/api/v1/shopify/orders/create', requirePermission('shopify', 'create')
           items: itemCount,
           tags: 'manual-order',
           currency: 'INR',
-          discount: 0,
+          discount: shopSale ? Math.max(0, Number(shopDiscount ?? 0) + Number(oldSilverValue ?? 0)) : 0,
+          ...(shopSale && billType === 'estimate' ? { gst: 0 } : {}),
           lineItems: itemsWithCalculatedPrice,
           billingAddress: billingAddress ?? null,
           shippingAddress: shippingAddress ?? null,
@@ -2347,7 +2515,20 @@ app.post('/api/v1/shopify/orders/create', requirePermission('shopify', 'create')
         throw new Error('Customer email and phone belong to different records. Resolve the customer identity before creating this order.')
       }
 
-      const existing = emailCustomer ?? phoneCustomer
+      // A walk-in bill often has no phone or email. Matching that default name
+      // keeps one counter customer instead of inserting a new row on every sale.
+      // Any other name still matches only on email or phone.
+      let walkIn: typeof schema.customers.$inferSelect | undefined
+      if (shopSale && !normalizedEmail && !normalizedPhone && String(customer).trim() === 'Walk-in customer') {
+        const named = await tx
+          .select()
+          .from(schema.customers)
+          .where(sql`lower(btrim(coalesce(${schema.customers.name}, ''))) = 'walk-in customer'`)
+          .limit(2)
+        if (named.length === 1) walkIn = named[0]
+      }
+
+      const existing = emailCustomer ?? phoneCustomer ?? walkIn
 
       if (existing) {
         orderCustomerId = existing.id
@@ -2472,6 +2653,25 @@ app.post('/api/v1/shopify/orders/create', requirePermission('shopify', 'create')
           autoInvoice = await createInvoiceForOrderRow(savedRow, { deductStock: false })
         }
         if (autoInvoice) {
+          // The order pipeline stores GST on the full subtotal and takes the
+          // discount off afterwards. A shop sale takes discount and old silver
+          // off first, so the just-raised invoice is rewritten to that bill.
+          if (shopSale) {
+            const huidBySku: Record<string, string> = {}
+            for (const li of items as Array<{ sku?: string; huid?: string }>) {
+              const huid = String(li.huid ?? '').trim()
+              if (li.sku && huid) huidBySku[String(li.sku)] = huid
+            }
+            await settleShopSaleInvoice(autoInvoice, {
+              discount: Number(shopDiscount ?? 0),
+              oldSilverValue: Number(oldSilverValue ?? 0),
+              paidAmount: Number(paidAmount ?? 0),
+              paymentMethod: String(paymentMethod ?? '').trim(),
+              billType: billType === 'estimate' ? 'estimate' : 'tax',
+              salesperson: String(salesperson ?? '').trim(),
+              huidBySku,
+            })
+          }
           const [fresh] = await db
             .select()
             .from(schema.salesOrders)

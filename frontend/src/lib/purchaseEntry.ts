@@ -9,9 +9,8 @@ import { escapeHtml } from '@/lib/utils'
  *
  * Money matches the server: a weight line is weight × rate, a piece-rate line
  * is qty × ₹/pc, and the invoice tax is a rupee amount the server splits into
- * CGST+SGST or IGST. Fields the purchase tables do not have (reference, bill
- * type, payment mode, notes, discount, return reason) are not part of these
- * payloads.
+ * CGST+SGST or IGST. Bill type, notes, and return reason are print-only.
+ * Payment method, card / UPI / bank detail, and payment status are saved.
  */
 
 /** Same rounding the purchase routes use (`Math.round(n * 100) / 100`). */
@@ -43,6 +42,83 @@ export function isPurchaseLineFilled(line: Pick<PurchaseEntryLine, 'sku' | 'prod
 
 export function purchaseLineQty(qty: string): number {
   return Math.max(1, Math.floor(Number(qty) || 1))
+}
+
+/** A typed purchase quantity: a whole number of 1 or more. Blank, 0 and decimals fail. */
+export function parsePurchaseQty(qty: string): number | null {
+  const trimmed = qty.trim()
+  if (!/^\d+$/.test(trimmed)) return null
+  const n = Number(trimmed)
+  if (!Number.isInteger(n) || n < 1) return null
+  return n
+}
+
+export function formatPurchaseStockLimit(available: number): string {
+  return `Only ${available} available.`
+}
+
+export interface PurchaseQtyLine {
+  key: string
+  sku: string
+  product: string
+  productId: string | null
+  variantId: string | null
+  qty: string
+}
+
+export interface PurchaseQtyFeedback {
+  tone: 'valid' | 'invalid'
+  message: string
+}
+
+/**
+ * Live quantity check for a purchase line.
+ *
+ * A filled line is valid when the quantity is a whole number of at least 1 and
+ * does not exceed the stock still free on that product or variant. Earlier
+ * lines of the same item use up that stock first, so two lines cannot each
+ * take the last pieces. A line with no catalogue stock figure is checked only
+ * for a valid quantity.
+ */
+export function purchaseQtyFeedback(
+  lines: PurchaseQtyLine[],
+  sellables: Array<{ sku: string; productId: string; variantId: string | null; stock: number | null }>,
+): Record<string, PurchaseQtyFeedback> {
+  const feedback: Record<string, PurchaseQtyFeedback> = {}
+  const committed = new Map<string, number>()
+  for (const line of lines) {
+    if (!isPurchaseLineFilled(line)) continue
+    const qty = parsePurchaseQty(line.qty)
+    if (qty == null) {
+      feedback[line.key] = { tone: 'invalid', message: 'Enter a whole quantity of 1 or more.' }
+      continue
+    }
+    const item = sellables.find((row) => row.sku === line.sku)
+      ?? sellables.find((row) => row.productId === line.productId && (row.variantId ?? null) === (line.variantId ?? null))
+    const stock = item?.stock
+    if (stock == null || !Number.isFinite(stock)) {
+      feedback[line.key] = { tone: 'valid', message: '' }
+      continue
+    }
+    const bucket = line.variantId ? `${line.productId ?? item?.productId ?? ''}::${line.variantId}` : (line.productId ?? item?.productId ?? line.sku)
+    const already = committed.get(bucket) ?? 0
+    const available = Math.max(0, Math.floor(stock) - already)
+    if (qty > available) {
+      feedback[line.key] = { tone: 'invalid', message: formatPurchaseStockLimit(available) }
+      committed.set(bucket, already + qty)
+      continue
+    }
+    committed.set(bucket, already + qty)
+    feedback[line.key] = { tone: 'valid', message: '' }
+  }
+  return feedback
+}
+
+export function firstPurchaseQtyError(feedback: Record<string, PurchaseQtyFeedback>): string {
+  for (const row of Object.values(feedback)) {
+    if (row.tone === 'invalid') return row.message
+  }
+  return ''
 }
 
 function percent(value: string): number {
@@ -160,6 +236,10 @@ export function buildPurchaseInvoicePayload(input: {
   supplierGstin: string
   status: PurchaseBillStatus
   paidAmount: string
+  paymentMethod?: string | null
+  paymentDetail?: string | null
+  paymentIfsc?: string | null
+  invoiceNumber?: string | null
   lines: PurchaseEntryLine[]
   sellables: SellableItem[]
 }): PurchaseInvoiceBuild {
@@ -181,6 +261,10 @@ export function buildPurchaseInvoicePayload(input: {
       status: opening.status,
       paidAmount: opening.paidAmount,
       supplierGstin: input.supplierGstin.trim() || null,
+      paymentMethod: input.paymentMethod ?? null,
+      paymentDetail: input.paymentDetail ?? null,
+      paymentIfsc: input.paymentIfsc ?? null,
+      invoiceNumber: input.invoiceNumber?.trim() || null,
       items: usable.map((line) => {
         const piece = purchaseLinePricing(line, input.sellables) === 'piece_rate'
         const cost = purchaseEntryLineCost(line, input.sellables)
@@ -291,6 +375,27 @@ export function filterPurchaseReport(
     if (supplier && row.supplier.trim().toLowerCase() !== supplier) return false
     return true
   })
+}
+
+/** Next purchase bill: `PR-2026-2027-001`, counted inside that financial year. */
+export function suggestPurchaseBillNumber(existing: string[], isoDate: string): string {
+  const fy = financialYearLabel(isoDate)
+  const re = new RegExp(`^PR-${fy}-(\\d+)$`)
+  let max = 0
+  for (const number of existing) {
+    const match = re.exec(number.trim())
+    if (match) max = Math.max(max, Number(match[1]))
+  }
+  return `PR-${fy}-${String(max + 1).padStart(3, '0')}`
+}
+
+/** Indian financial year, April–March, as `2026-2027`. */
+export function financialYearLabel(isoDate: string): string {
+  const [yearText, monthText] = isoDate.split('-')
+  const year = Number(yearText) || new Date().getFullYear()
+  const month = Number(monthText) || 1
+  const start = month >= 4 ? year : year - 1
+  return `${start}-${start + 1}`
 }
 
 /** Next `P-2026-001` style number from the numbers already on file. */

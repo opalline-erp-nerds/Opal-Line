@@ -147,18 +147,19 @@ test('scan resolution matches product barcode, variant barcode, then SKUs — in
   assert.equal(matchProductByCode([plain], ''), null)
 })
 
-// ── Variant pricing: base + additional amount ────────────────────────────────
+// ── Variant pricing: base + additional amount × 1.03 ─────────────────────────
 // Mirrors backend/src/shopify.ts → variantPushPrice, which is what actually
-// reaches Shopify: the ERP selling price is the base, a real option row adds
-// its configured amount (618 + 200 → 818), and a "Default Title" mirror row
-// (every flat/legacy product) prices from the base alone.
+// reaches Shopify: the ERP selling price is the GST-inclusive base, a real
+// option row adds its EX-GST configured amount with 3% GST on top
+// (618 + 200 × 1.03 → 824), and a "Default Title" mirror row (every
+// flat/legacy product) prices from the base alone.
 
-test('real option rows price as base + additional amount', () => {
-  assert.equal(variantFinalPrice(618, 200, 'S'), 818, 'base 618 + add-on 200 → 818')
-  assert.equal(variantFinalPrice(618, 400, 'M'), 1018, 'base 618 + add-on 400 → 1018')
+test('real option rows price as base + additional amount with GST', () => {
+  assert.equal(variantFinalPrice(618, 200, 'S'), 824, 'base 618 + add-on 200 × 1.03 → 824')
+  assert.equal(variantFinalPrice(618, 400, 'M'), 1030, 'base 618 + add-on 400 × 1.03 → 1030')
   assert.equal(variantFinalPrice(618, 0, 'S'), 618, 'no add-on → the base alone')
   assert.equal(variantFinalPrice(618, null, 'S'), 618, 'unpriced row → the base alone')
-  assert.equal(variantFinalPrice(618.455, 200, 'S'), 818.46, 'the sum rounds to cents')
+  assert.equal(variantFinalPrice(618.455, 200, 'S'), 824.46, 'the sum rounds to cents')
 })
 
 test('Default Title mirror rows price from the base — never base + stored value', () => {
@@ -231,11 +232,11 @@ test('variantIsDefaultRow works on the raw catalogue title shape', () => {
   assert.equal(variantAddOn({ title: 'Default Title', sellingPrice: 4800 }), 0)
 })
 
-test('variantEffectivePrice re-derives base + add-on without compounding', () => {
-  const row = { title: 'Red', priceAdjustment: 200, sellingPrice: 4526 }
-  assert.equal(variantEffectivePrice(4326, row), 4526)
-  assert.equal(variantEffectivePrice(4326, row), 4526, 'a second read does not add 200 twice')
-  assert.equal(variantEffectivePrice(5000, row), 5200, 'a silver-rate reprice keeps +200 above the new base')
-  assert.equal(variantEffectivePrice(5000, { title: 'Red', sellingPrice: 200 }), 5200, 'legacy row')
+test('variantEffectivePrice re-derives base + add-on × 1.03 without compounding', () => {
+  const row = { title: 'Red', priceAdjustment: 200, sellingPrice: 4532 }
+  assert.equal(variantEffectivePrice(4326, row), 4532)
+  assert.equal(variantEffectivePrice(4326, row), 4532, 'a second read does not add 200 twice')
+  assert.equal(variantEffectivePrice(5000, row), 5206, 'a silver-rate reprice keeps +200 × 1.03 above the new base')
+  assert.equal(variantEffectivePrice(5000, { title: 'Red', sellingPrice: 200 }), 5206, 'legacy row')
   assert.equal(variantEffectivePrice(4326, { title: 'Default Title', sellingPrice: 4326 }), 4326)
 })

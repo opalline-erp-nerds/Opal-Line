@@ -9,6 +9,7 @@ import { DialogHost, ToastHost } from '@/components/ui/confirm-hosts'
 import { EmptyState } from '@/components/ui/empty-state'
 import { FileQuestion } from 'lucide-react'
 import LoginPage from '@/pages/Login'
+const PublicInvoicePage = lazy(() => import('@/pages/PublicInvoice'))
 
 const DashboardPage = lazy(() => import('@/pages/Dashboard'))
 const OwnerInsightsPage = lazy(() => import('@/pages/OwnerInsights'))
@@ -118,6 +119,7 @@ function App() {
             <Suspense fallback={<div className="flex h-full min-h-[60vh] items-center justify-center text-sm text-muted-foreground">Loading...</div>}>
           <Routes>
             <Route path="/login" element={<LoginPage />} />
+            <Route path="/invoice/:token" element={<PublicInvoicePage />} />
             <Route
               element={
                 <RequireAuth>

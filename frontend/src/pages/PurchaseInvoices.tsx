@@ -539,7 +539,7 @@ export default function PurchaseInvoicesPage() {
       {
         id: 'actions',
         header: 'Actions',
-        meta: { align: 'right' as const, headerClassName: 'w-20' },
+        meta: { align: 'right' as const, headerClassName: 'w-28' },
         cell: ({ row }) => (
           <div className="flex items-center justify-end gap-0.5">
             <TooltipProvider delayDuration={200}>
@@ -561,12 +561,25 @@ export default function PurchaseInvoicesPage() {
                   <TooltipContent>Edit lines / supplier GSTIN</TooltipContent>
                 </Tooltip>
               ) : null}
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label={`Delete ${row.original.number}`}
+                    onClick={() => void deleteInvoice(row.original)}
+                  >
+                    <Trash2 className="h-3.5 w-3.5 text-red-600" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>Delete invoice</TooltipContent>
+              </Tooltip>
             </TooltipProvider>
           </div>
         ),
       },
     ],
-    [openEdit, openView],
+    [deleteInvoice, openEdit, openView],
   )
 
   return (

@@ -2,7 +2,7 @@ import { confirmDialog, toast } from '@/components/ui/confirm'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import type { ColumnDef } from '@/lib/table'
-import { Copy, Download, Eye, FileText, Loader2, Mail, MessageCircle, MoreHorizontal, Pencil, Plus, Printer, RefreshCw, Search, Trash2, Undo2, X } from 'lucide-react'
+import { Copy, Download, Eye, FileText, Loader2, Mail, MessageCircle, MoreHorizontal, Pencil, Plus, Printer, Receipt, RefreshCw, Search, Trash2, Undo2, X } from 'lucide-react'
 import { PageHeader } from '@/components/ui/page-header'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -11,7 +11,8 @@ import { Select } from '@/components/ui/select'
 import { Badge } from '@/components/ui/badge'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { DataTable } from '@/components/ui/data-table'
-import { printCurrentPage } from '@/lib/printTemplate'
+import { invoicePrintDoc, mergePrintConfig, printDocument, reservePrintWindow } from '@/lib/printTemplate'
+import { hydrateInvoiceForPrint, printInvoiceThermalReceipt } from '@/lib/thermalReceipt'
 import { AppDialog } from '@/components/ui/app-dialog'
 import { DialogFooter } from '@/components/ui/dialog'
 import {
@@ -22,7 +23,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { dbApi } from '@/lib/api'
+import { dbApi, printTemplatesApi } from '@/lib/api'
 import { ManualInvoiceDialog } from '@/components/manual-invoice-dialog'
 import { InvoiceReturnDialog } from '@/components/invoice-return-dialog'
 import { exportTable } from '@/lib/export'
@@ -319,12 +320,60 @@ export default function SalesInvoicesPage() {
     setInvoiceItems(inv.items ?? [])
     if (!inv.items?.length) {
       dbApi.getInvoiceById(inv.id).then((full) => {
-        if (openInvoiceIdRef.current === inv.id) setInvoiceItems(full?.items ?? [])
+        if (openInvoiceIdRef.current !== inv.id) return
+        setInvoiceItems(full?.items ?? [])
+        // The list row carries no lines, and BOTH print paths build from
+        // `viewInvoice` — without this the bill printed with zero items.
+        if (full?.items?.length) setViewInvoice(full)
       }).catch(() => {})
     }
   }, [])
 
   const openInvoicePage = useCallback((inv: Invoice) => navigate(`/sales/invoices/${inv.id}`), [navigate])
+
+  /**
+   * The view / post-create dialog's Print button.
+   *
+   * It used to print whatever happened to be on screen — the modal with its
+   * buttons and page chrome — instead of a Sales Invoice. This builds the real
+   * document through the same pipeline the Detail page uses (hydrated lines +
+   * Settings + the saved print template).
+   *
+   * The window is reserved BEFORE the first await: a popup blocker only
+   * honours `window.open()` while the click gesture is still live, and
+   * everything below it is a network round trip.
+   */
+  const printViewInvoice = async () => {
+    const inv = viewInvoice
+    if (!inv) return
+    const reserved = reservePrintWindow()
+    try {
+      const [full, settings, template] = await Promise.all([
+        hydrateInvoiceForPrint(inv, dbApi.getInvoiceById),
+        dbApi.getSettings(),
+        printTemplatesApi.getDefault('invoice').catch(() => null),
+      ])
+      const doc = invoicePrintDoc(full, {
+        business: {
+          businessName: settings?.businessName || full.businessName,
+          businessGstin: settings?.gstin || full.businessGstin || null,
+          businessAddress: settings?.address || full.businessAddress || null,
+          businessPhone: settings?.phone || full.businessPhone || null,
+          businessEmail: settings?.email || full.businessEmail || null,
+        },
+      })
+      printDocument(
+        doc,
+        mergePrintConfig(template?.config),
+        { docType: 'invoice', tagline: '92.5 Sterling Silver Jewellery', showImages: false },
+        undefined,
+        reserved,
+      )
+    } catch (err) {
+      reserved?.close()
+      toast.error(err instanceof Error ? err.message : 'Could not print this invoice')
+    }
+  }
 
   const columns = useMemo<ColumnDef<Invoice>[]>(
     () => [
@@ -464,6 +513,9 @@ export default function SalesInvoicesPage() {
                 {emailingId === row.original.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Mail className="h-3.5 w-3.5" />} Email bill
               </DropdownMenuItem>
               <DropdownMenuItem onClick={() => navigate(`/sales/invoices/${row.original.id}`)}><Download className="h-3.5 w-3.5" /> Download PDF</DropdownMenuItem>
+              <DropdownMenuItem onClick={() => void printInvoiceThermalReceipt(row.original)}>
+                <Receipt className="h-3.5 w-3.5" /> Thermal Print (80mm)
+              </DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem
                 disabled={row.original.status === 'refunded' || row.original.status === 'cancelled' || row.original.status === 'fully_returned'}
@@ -582,8 +634,16 @@ export default function SalesInvoicesPage() {
             <Button variant="outline" onClick={() => viewInvoice && openEdit(viewInvoice)}>
               <Pencil className="h-4 w-4" /> Edit
             </Button>
-            <Button variant="outline" onClick={() => void printCurrentPage()}>
+            <Button variant="outline" onClick={() => void printViewInvoice()}>
               <Printer className="h-4 w-4" /> Print / PDF
+            </Button>
+            {/* Extra option beside the standard invoice print: the 80mm
+                thermal roll. Same page, both choices available. */}
+            <Button
+              variant="outline"
+              onClick={() => viewInvoice && void printInvoiceThermalReceipt(viewInvoice)}
+            >
+              <Receipt className="h-4 w-4" /> Thermal (80mm)
             </Button>
             {(() => {
               const inv = viewInvoice
@@ -762,6 +822,16 @@ export default function SalesInvoicesPage() {
         onCreated={(inv) => {
           setInvoices((prev) => [inv, ...prev])
           setViewInvoice(inv)
+          // `POST /db/invoices` answers with the row, not its lines — fetch the
+          // hydrated invoice so the post-create dialog shows every line item
+          // right away, and so both print buttons build from real items.
+          dbApi.getInvoiceById(inv.id)
+            .then((full) => {
+              if (!full?.items?.length) return
+              setViewInvoice((cur) => (cur?.id === inv.id ? full : cur))
+              setInvoiceItems(full.items)
+            })
+            .catch(() => {})
         }}
       />
     </div>

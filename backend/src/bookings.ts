@@ -82,7 +82,7 @@ export function parseBookingContact(body: unknown): { email: string; phone: stri
 export interface BookingLineInput {
   price: number
   quantity: number
-  /** Variant add-on already folded into `price` — informational only here. */
+  /** EX-GST variant add-on folded into `price` (with its GST) — informational only here. */
   priceAdjustment?: number | null
 }
 
@@ -140,7 +140,7 @@ export interface StoredBookingLine {
   quantity: number
   /** PER-UNIT price, GST-inclusive — the sales_orders convention (orderPricing.ts). */
   price: number
-  /** Variant "Add to price (₹)" already folded into `price`; kept for breakdowns. */
+  /** EX-GST variant "Add to price (₹)" folded into `price` (with GST); kept for breakdowns. */
   priceAdjustment?: number | null
   /** Catalogue relationship, so the booking keeps pointing at the real product… */
   productId?: string

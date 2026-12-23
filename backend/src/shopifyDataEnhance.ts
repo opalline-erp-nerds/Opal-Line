@@ -1,4 +1,5 @@
 import { config, isConfigured } from './config'
+import { shopifyHttpFetch } from './lib/shopifyHttp'
 import { getRawClient } from './db/client'
 import {
   isPlaceholderName,
@@ -9,6 +10,7 @@ import {
   type OrderAddress,
 } from './shopifyCustomerData'
 import { logger } from './logger'
+import { operationNameOf, readGraphQLData } from './lib/shopifyGraphql'
 
 /**
  * Enhanced Shopify data fetching.
@@ -37,21 +39,29 @@ export function isPiiAccessDenied(): boolean {
   return piiAccessDenied
 }
 
-async function graphqlRequest<T>(query: string, variables?: Record<string, any>): Promise<T | null> {
+async function graphqlRequest<T>(query: string, variables?: Record<string, any>, operation?: string): Promise<T | null> {
   if (!isConfigured()) return null
   if (piiAccessDenied) return null
+  // Named in the log line: the two customer documents are anonymous, so the
+  // caller passes `fetchCustomerById` / `fetchCustomerBySearch` / `fetchOrderById`.
+  const op = operation ?? operationNameOf(query)
 
   const url = `https://${config.shop}.myshopify.com/admin/api/${config.apiVersion}/graphql.json`
   try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'X-Shopify-Access-Token': config.accessToken,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
+    // Read-only query: a timeout, a 429 or a 5xx may all be retried safely.
+    const res = await shopifyHttpFetch(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'X-Shopify-Access-Token': config.accessToken,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ query, variables }),
       },
-      body: JSON.stringify({ query, variables }),
-    })
+      { attempts: 3, retry5xx: true, retryNetwork: true, baseDelayMs: 500 },
+    )
 
     if (!res.ok) {
       logger.error({ status: res.status }, 'Shopify GraphQL request failed')
@@ -73,10 +83,13 @@ async function graphqlRequest<T>(query: string, variables?: Record<string, any>)
         }
         return null
       }
-      logger.error({ errors: json.errors }, 'Shopify GraphQL errors')
-      return null
+      // Anything else on a 200: log the operation, the message and the field
+      // path as a warning, then return null — never the partial `data`, which
+      // would hand the caller a half-empty customer/order to write over the
+      // values the ERP already has.
+      return readGraphQLData<T>(json, op, { status: res.status })
     }
-    return json.data ?? null
+    return readGraphQLData<T>(json, op, { status: res.status })
   } catch (err) {
     logger.error({ err }, 'Shopify GraphQL request exception')
     return null
@@ -84,6 +97,48 @@ async function graphqlRequest<T>(query: string, variables?: Record<string, any>)
 }
 
 // ─── Fetch full customer details ──────────────────────────────────
+
+/**
+ * Parse a Shopify `UnsignedInt64` scalar.
+ *
+ * API `2026-10` returns these as **strings** (`"12"`), older payloads as
+ * numbers (`12`); both must land as the same count. Returns `null` for a
+ * missing/blank/non-numeric value so a caller can tell "Shopify did not send
+ * it" apart from a genuine `0` — a bare `|| 0` reports an absent field as a
+ * real zero.
+ */
+export function parseUnsignedInt64(value: unknown): number | null {
+  if (value == null) return null
+  const text = typeof value === 'number' ? String(value) : String(value).trim()
+  if (text === '') return null
+  const n = Number(text)
+  if (!Number.isFinite(n) || n < 0) return null
+  return Math.floor(n)
+}
+
+export interface ShopifyMoney {
+  amount: string
+  currencyCode: string
+}
+
+/**
+ * Parse a Shopify money value (`MoneyV2` / `amountSpent { amount currencyCode }`,
+ * or a bare amount string from an older payload). Returns `null` when the value
+ * is absent or not a number — never `0`, which would read as "spent nothing".
+ */
+export function parseMoney(value: unknown): ShopifyMoney | null {
+  if (value == null) return null
+  if (typeof value === 'string' || typeof value === 'number') {
+    const text = String(value).trim()
+    if (text === '' || !Number.isFinite(Number(text))) return null
+    return { amount: text, currencyCode: '' }
+  }
+  const v = value as { amount?: unknown; currencyCode?: unknown }
+  if (v.amount == null) return null
+  const text = String(v.amount).trim()
+  if (text === '' || !Number.isFinite(Number(text))) return null
+  return { amount: text, currencyCode: typeof v.currencyCode === 'string' ? v.currencyCode : '' }
+}
 
 export interface ShopifyCustomer {
   id: string
@@ -118,8 +173,8 @@ export async function fetchCustomerById(shopifyCustomerId: string): Promise<Shop
         lastName
         email
         phone
-        ordersCount
-        totalSpent
+        numberOfOrders
+        amountSpent { amount currencyCode }
         tags
         createdAt
         updatedAt
@@ -136,7 +191,7 @@ export async function fetchCustomerById(shopifyCustomerId: string): Promise<Shop
     }
   }`
 
-  const data = await graphqlRequest<{ node: any }>(gql, { id: `gid://shopify/Customer/${shopifyCustomerId}` })
+  const data = await graphqlRequest<{ node: any }>(gql, { id: `gid://shopify/Customer/${shopifyCustomerId}` }, 'fetchCustomerById')
   if (!data?.node) return null
 
   const c = data.node
@@ -146,8 +201,8 @@ export async function fetchCustomerById(shopifyCustomerId: string): Promise<Shop
     lastName: c.lastName || '',
     email: c.email || null,
     phone: c.phone || null,
-    ordersCount: c.ordersCount || 0,
-    totalSpent: c.totalSpent || '0.0',
+    ordersCount: parseUnsignedInt64(c.numberOfOrders) ?? 0,
+    totalSpent: parseMoney(c.amountSpent)?.amount ?? '0.0',
     tags: c.tags || [],
     createdAt: c.createdAt || '',
     updatedAt: c.updatedAt || '',
@@ -173,8 +228,8 @@ export async function fetchCustomerBySearch(query: string): Promise<ShopifyCusto
           lastName
           email
           phone
-          ordersCount
-          totalSpent
+          numberOfOrders
+          amountSpent { amount currencyCode }
           tags
           createdAt
           updatedAt
@@ -192,7 +247,7 @@ export async function fetchCustomerBySearch(query: string): Promise<ShopifyCusto
     }
   }`
 
-  const data = await graphqlRequest<{ customers: { edges: Array<{ node: any }> } }>(gql, { q: query })
+  const data = await graphqlRequest<{ customers: { edges: Array<{ node: any }> } }>(gql, { q: query }, 'fetchCustomerBySearch')
   if (!data?.customers?.edges?.length) return null
 
   const c = data.customers.edges[0].node
@@ -202,8 +257,8 @@ export async function fetchCustomerBySearch(query: string): Promise<ShopifyCusto
     lastName: c.lastName || '',
     email: c.email || null,
     phone: c.phone || null,
-    ordersCount: c.ordersCount || 0,
-    totalSpent: c.totalSpent || '0.0',
+    ordersCount: parseUnsignedInt64(c.numberOfOrders) ?? 0,
+    totalSpent: parseMoney(c.amountSpent)?.amount ?? '0.0',
     tags: c.tags || [],
     createdAt: c.createdAt || '',
     updatedAt: c.updatedAt || '',
@@ -345,7 +400,7 @@ export async function fetchOrderById(shopifyOrderId: string): Promise<ShopifyOrd
     }
   }`
 
-  const data = await graphqlRequest<{ node: any }>(query, { id: `gid://shopify/Order/${shopifyOrderId}` })
+  const data = await graphqlRequest<{ node: any }>(query, { id: `gid://shopify/Order/${shopifyOrderId}` }, 'fetchOrderById')
   const node = data?.node
   if (!node) return null
 

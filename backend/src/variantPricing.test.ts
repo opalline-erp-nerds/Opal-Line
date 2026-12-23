@@ -7,44 +7,52 @@ import {
   taxableAddOn,
   weightTaxableAmount,
 } from './variantPricing'
-import { gstOn, roundMoney } from './invoiceTotals'
+import { gstOn, invoiceTotals, roundMoney } from './invoiceTotals'
 
-// Variant add-ons are GST-inclusive. Back them out at the DOCUMENT's rate, not
-// a hardcoded 3%, so the GST added by the header returns exactly the add-on.
-const rates = [3, 5, 12, 18]
-
+// Variant add-ons are EX-GST: they enter the taxable subtotal directly and the
+// header's GST is charged on top of them. Nothing is divided back out.
 test('the default rate is still 3% for callers with no configured rate', () => {
   assert.equal(SALES_GST_RATE, 3)
-  assert.equal(taxableAddOn(103, 1), 100)
+  assert.equal(taxableAddOn(200, 1), 200)
 })
 
-for (const rate of rates) {
-  const inclusive = 100 + rate // ₹100 of add-on plus GST at rate%
+test('the ex-GST add-on scales with quantity and is never divided by a GST rate', () => {
+  assert.equal(taxableAddOn(200, 2), 400)
+  assert.equal(taxableAddOn(103, 1), 103)
+  assert.equal(taxableAddOn(0, 5), 0)
+  assert.equal(taxableAddOn(200, 0), 0)
+})
 
-  test(`a ${rate}% GST add-on is backed out once and put back exactly once`, () => {
-    const taxable = taxableAddOn(inclusive, 1, rate)
-    assert.equal(taxable, roundMoney(inclusive / (1 + rate / 100)))
-    assert.equal(gstOn(taxable, rate), roundMoney(inclusive - taxable))
+test('the verification example: 5g × ₹306 + 5g × ₹20 + ₹200 add-on @ 3%', () => {
+  const amount = weightTaxableAmount(5, 306, 20, 200, 1)
+  assert.equal(amount, 1830)
+  const { gstAmount, grandTotal } = invoiceTotals(amount, 3, 0)
+  assert.equal(gstAmount, 54.9)
+  assert.equal(grandTotal, 1884.9)
+})
 
-    const weightLine = weightTaxableAmount(10, 100, 0, inclusive, 2, rate)
-    assert.equal(weightLine, roundMoney(1000 + (inclusive * 2) / (1 + rate / 100)))
+test('a weight line adds the ex-GST add-on directly to the taxable amount', () => {
+  // 10 g × (₹100 + ₹5) + 2 × ₹105 = 1050 + 210 = 1260.
+  const amount = weightTaxableAmount(10, 100, 5, 105, 2)
+  assert.equal(amount, 1260)
+  assert.equal(gstOn(amount, 5), roundMoney(1260 * 0.05))
+})
 
-    // The catalogue's fixed ₹/pc stays 3%-inclusive; only the add-on follows
-    // the document's rate.
-    const pieceLine = pieceRateTaxableAmount(200, inclusive, 3, rate)
-    assert.equal(pieceLine, roundMoney((600 / 1.03) + (inclusive * 3) / (1 + rate / 100)))
-  })
-}
+test('a piece-rate line backs out only the fixed ₹/pc and adds the ex-GST add-on', () => {
+  // ₹200 × 3 ÷ 1.03 + ₹100 × 3.
+  const pieceLine = pieceRateTaxableAmount(200, 100, 3)
+  assert.equal(pieceLine, roundMoney(600 / 1.03 + 300))
+})
 
 test('a fixed piece rate is never repriced by the document GST rate', () => {
-  assert.equal(pieceRateTaxableAmount(200, 0, 3, 5), roundMoney(600 / 1.03))
+  assert.equal(pieceRateTaxableAmount(200, 0, 3), roundMoney(600 / 1.03))
 })
 
 test('invoice header components reconcile at a non-default rate', () => {
-  const amount = weightTaxableAmount(10, 100, 5, 105, 2, 5)
-  assert.equal(amount, 1250) // 10 × (100 + 5) + 2 × (105 ÷ 1.05)
-  const totals = invoiceComponentTotals([{ qty: 2, weight: 10, silverRate: 100, makingCharge: 5, priceAdjustment: 105, amount }], 5)
+  const amount = weightTaxableAmount(10, 100, 5, 105, 2)
+  assert.equal(amount, 1260)
+  const totals = invoiceComponentTotals([{ qty: 2, weight: 10, silverRate: 100, makingCharge: 5, priceAdjustment: 105, amount }])
   assert.equal(totals.silverValue + totals.makingCharge, amount)
   assert.equal(totals.makingCharge, 50)
-  assert.equal(totals.silverValue, 1200)
+  assert.equal(totals.silverValue, 1210)
 })

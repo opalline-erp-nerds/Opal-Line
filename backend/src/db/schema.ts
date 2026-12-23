@@ -197,15 +197,17 @@ export const productVariants = pgTable('product_variants', {
   barcode: text('barcode'),
   shopifyVariantId: text('shopify_variant_id'),
   /**
-   * The variant's EFFECTIVE price (base selling price + priceAdjustment), kept
-   * in sync by the variant save and every silver-rate reprice. A Default-Title
-   * mirror row keeps its legacy absolute value here.
+   * The variant's EFFECTIVE GST-inclusive price (base selling price +
+   * priceAdjustment × 1.03), kept in sync by the variant save and every
+   * silver-rate reprice. A Default-Title mirror row keeps its legacy absolute
+   * value here.
    */
   sellingPrice: numericNumber('selling_price'),
   /**
    * The Shopify-style "Add to price (₹)" amount: 0 = the product's base price,
-   * 200 = base + ₹200. Stored separately from `sellingPrice` so a rate change
-   * can rebuild the effective price without ever losing the delta.
+   * 200 = base + ₹200 ex-GST (the storefront price adds 3% GST on top).
+   * Stored separately from `sellingPrice` so a rate change can rebuild the
+   * effective price without ever losing the delta.
    */
   priceAdjustment: numericNumber('price_adjustment'),
   compareAtPrice: numericNumber('compare_at_price'),
@@ -289,6 +291,8 @@ export const salesOrders = pgTable('sales_orders', {
   shippingAddress: jsonb('shipping_address'),
   isBooking: boolean('is_booking'),
   advancePaid: numericNumber('advance_paid'),
+  /** Latest Razorpay payment link issued for this booking's outstanding advance. */
+  paymentLinkId: text('payment_link_id'),
   /**
    * Booking-form fields (also written by other local orders where set).
    * `note` already existed as a column but was never exposed here; the
@@ -432,12 +436,22 @@ export const salesInvoices = pgTable('sales_invoices', {
   paymentMethod: text('payment_method'),
   paymentStatus: text('payment_status'),
   paymentId: text('payment_id'),
+  /** Latest Razorpay payment link issued for this invoice's outstanding dues. */
+  paymentLinkId: text('payment_link_id'),
   status: text('status'),
   date: ts('date'),
   dueDate: ts('due_date'),
   currency: text('currency').default('INR'),
+  /** Random token for the public invoice link. NULL on invoices raised before shop sales. */
+  publicToken: text('public_token'),
+  salesperson: text('salesperson'),
+  /** `tax` or `estimate`. NULL means the historical tax invoice. */
+  billType: text('bill_type'),
+  oldSilverValue: numericNumber('old_silver_value'),
+  paidAmount: numericNumber('paid_amount'),
 }, (table) => ({
   numberIdx: uniqueIndex('sales_invoices_number_idx').on(table.number),
+  publicTokenIdx: uniqueIndex('sales_invoices_public_token_idx').on(table.publicToken).where(sql`${table.publicToken} is not null`),
   shopifyOrderIdx: index('sales_invoices_shopify_order_idx').on(table.shopifyOrder),
   customerIdx: index('sales_invoices_customer_idx').on(table.customer),
   dateIdx: index('sales_invoices_date_idx').on(table.date),
@@ -466,6 +480,15 @@ export const salesInvoiceItems = pgTable('sales_invoice_items', {
   makingCharge: numericNumber('making_charge'),
   tax: numericNumber('tax'),
   amount: numericNumber('amount'),
+  /**
+   * Rupee discount on this line. It does not change the line's taxable amount
+   * or its GST — those stay on the silver-rate / piece-rate formula. The
+   * invoice header stores the sum of these plus the header discount, and that
+   * total is what comes off the grand total. NULL means no line discount.
+   */
+  discount: numericNumber('discount'),
+  /** Hallmark HUID typed at the counter. NULL when the piece has none. */
+  huid: text('huid'),
   /**
    * Where THIS line's units were fulfilled from (Phase 4, Option A). Written
    * on new invoices whenever this call moved stock — one row per allocated
@@ -541,6 +564,14 @@ export const purchaseInvoices = pgTable('purchase_invoices', {
   date: ts('date'),
   /** How much has been paid against this invoice (ledger-backed). */
   paidAmount: numericNumber('paid_amount').default(0),
+  /** Cash, Card, UPI, or Bank. NULL on bills saved before this field existed. */
+  paymentMethod: text('payment_method'),
+  /** Card number, UPI transaction id, or bank account number. NULL for cash. */
+  paymentDetail: text('payment_detail'),
+  /** Bank IFSC. NULL unless the method is Bank. */
+  paymentIfsc: text('payment_ifsc'),
+  /** Supplier's own invoice number, separate from our bill number. */
+  invoiceNumber: text('invoice_number'),
   /** Supplier tax details — needed to claim input credit. */
   supplierGstin: text('supplier_gstin'),
   supplierState: text('supplier_state'),
@@ -1073,12 +1104,18 @@ export const payments = pgTable('payments', {
   status: text('status'),
   date: ts('date'),
   reconciled: boolean('reconciled'),
+  /** Razorpay `pay_…` settlement id — the strict gateway idempotency key. */
+  gatewayPaymentId: text('gateway_payment_id'),
+  /** Razorpay `pl_…` / `plink_…` link that produced this row. */
+  paymentLinkId: text('payment_link_id'),
 }, (table) => ({
   refIdx: index('payments_ref_idx').on(table.ref),
   invoiceIdx: index('payments_invoice_idx').on(table.invoice),
   customerIdx: index('payments_customer_idx').on(table.customer),
   dateIdx: index('payments_date_idx').on(table.date),
   reconciledIdx: index('payments_reconciled_idx').on(table.reconciled),
+  gatewayPaymentIdx: uniqueIndex('payments_gateway_payment_id_unique').on(table.gatewayPaymentId).where(sql`${table.gatewayPaymentId} is not null`),
+  paymentLinkIdx: index('payments_payment_link_id_idx').on(table.paymentLinkId).where(sql`${table.paymentLinkId} is not null`),
 }))
 
 export const auditLogs = pgTable('audit_logs', {
@@ -1273,6 +1310,8 @@ export const settings = pgTable('settings', {
   autoUpdateMcx: boolean('auto_update_mcx'),
   requireRateApproval: boolean('require_rate_approval'),
   autoReconcileRazorpay: boolean('auto_reconcile_razorpay'),
+  /** Encrypted Razorpay webhook signing secret (never returned in plaintext). */
+  razorpayWebhookSecretEncrypted: text('razorpay_webhook_secret_encrypted'),
   notificationSettings: jsonb('notification_settings'),
   paymentReminders: boolean('payment_reminders'),
   lowStockAlerts: boolean('low_stock_alerts'),

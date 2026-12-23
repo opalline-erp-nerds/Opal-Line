@@ -47,7 +47,8 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { dbApi, shopifyApi, printTemplatesApi, formatApiError } from '@/lib/api'
+import { dbApi, shopifyApi, printTemplatesApi, formatApiError, ApiError } from '@/lib/api'
+import { ShopSaleDialog } from '@/components/shop-sale-dialog'
 import { computeLineStockErrors, stockErrorsFromApiError } from '@/lib/orderStock'
 import { useOrderAutoRefresh } from '@/hooks/use-order-auto-refresh'
 import { newOrdersMessage } from '@/lib/orderAutoRefresh'
@@ -276,6 +277,7 @@ export default function SalesOrdersPage() {
   }
 
   const [dialogOpen, setDialogOpen] = useState(false)
+  const [shopSaleOpen, setShopSaleOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   const [formError, setFormError] = useState('')
   const [created, setCreated] = useState<CreateResult | null>(null)
@@ -1017,39 +1019,6 @@ export default function SalesOrdersPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dialogOpen])
 
-  const openDialog = () => {
-    setEditing(null)
-    setFormError('')
-    setServerStockErrors({})
-    setCreated(null)
-    setCustomerSel('')
-    setCustomerName('')
-    setCustomerEmail('')
-    setCustomerPhone('')
-    setBillingAddr(emptyAddress())
-    setShippingAddr(emptyAddress())
-    setSameAsBilling(true)
-    setOrderDate(todayIST())
-    setPayment('paid')
-    setFulfillment('unfulfilled')
-    setOrderStatus('confirmed')
-    setNote('')
-    setSyncToShopify(true)
-    setLineItems([emptyLine()])
-    setSilverRate(null)
-    setDialogOpen(true)
-    // Fetch the current applied silver rate from Silver Rate Management
-    setSilverRateLoading(true)
-    dbApi.getSilverRate()
-      .then((rate) => {
-        setSilverRate(rate.rate)
-        setSilverRateLoading(false)
-      })
-      .catch(() => {
-        setSilverRateLoading(false)
-      })
-  }
-
   const totalValue = useMemo(() => orderLinesTotal(lineItems), [lineItems])
 
   // Weight & Pricing summary: every line's total weight (g), summed.
@@ -1258,9 +1227,11 @@ export default function SalesOrdersPage() {
    * itself as 200 × (rate + making) the moment qty or weight is touched.
    */
   const lineUnitPrice = (li: OrderLineItem): number | undefined => {
-    // The add-on is GST-inclusive and rides ON TOP of the recomputed base, so
-    // a live-rate or qty edit must add — never replace — it.
+    // The add-on is EX-GST and rides ON TOP of the recomputed GST-inclusive
+    // base, so a live-rate or qty edit must add `addOn × 1.03` — never replace
+    // the base or add the raw add-on twice.
     const addOn = li.priceAdjustment ?? 0
+    const gstInclusiveAddOn = Math.round((addOn * 1.03) * 100) / 100
     const base = li.pieceRate && li.pieceRate > 0
       ? li.pieceRate
       : perUnitLinePrice({
@@ -1272,7 +1243,7 @@ export default function SalesOrdersPage() {
           makingCharge: li.makingCharge,
           fallback: null,
         })
-    return base == null ? undefined : Math.round((base + addOn) * 100) / 100
+    return base == null ? undefined : Math.round((base + gstInclusiveAddOn) * 100) / 100
   }
 
   const updateLineItem = (key: string, patch: Partial<OrderLineItem>) => {
@@ -1523,7 +1494,7 @@ export default function SalesOrdersPage() {
             <Button variant="outline" size="sm" onClick={repairPii} disabled={syncingOrders}>
               <UserRoundCheck className="h-3.5 w-3.5" /> Repair customer info
             </Button>
-            <Button size="sm" className="gap-1.5" onClick={openDialog}>
+            <Button size="sm" className="gap-1.5" onClick={() => setShopSaleOpen(true)}>
               <Plus className="h-4 w-4" /> Manual Order
             </Button>
           </>
@@ -1639,6 +1610,18 @@ export default function SalesOrdersPage() {
           />
         </CardContent>
       </Card>
+
+      <ShopSaleDialog
+        open={shopSaleOpen}
+        onOpenChange={setShopSaleOpen}
+        customers={customers}
+        products={products}
+        onSaved={reload}
+        onEdit={(order) => {
+          setShopSaleOpen(false)
+          startEdit(order)
+        }}
+      />
 
       <AppDialog
         open={dialogOpen}
@@ -1945,8 +1928,8 @@ export default function SalesOrdersPage() {
                       // weight fields only record the physical item.
                       const isPieceRate = Boolean(li.pieceRate && li.pieceRate > 0)
                       const addOnPerPiece = li.priceAdjustment ?? 0
-                      // An add-on-only line (zero making charge) still has a
-                      // GST-inclusive variant price worth breaking out.
+                      // An add-on-only line (zero making charge) still has an
+                      // ex-GST variant add-on worth breaking out.
                       const showBreakdown =
                         !isPieceRate && Boolean(silverRate && effWeightPerPiece > 0 && (makingCharge > 0 || addOnPerPiece > 0))
                       const breakdown = orderLinePriceBreakdown({
@@ -2050,7 +2033,7 @@ export default function SalesOrdersPage() {
                                   <div>Silver: {silverRate!.toFixed(2)} × {effWeightPerPiece} × {li.qty} = ₹{breakdown.silver.toFixed(2)}</div>
                                   <div>Making: {makingCharge.toFixed(2)} × {effWeightPerPiece} × {li.qty} = ₹{breakdown.making.toFixed(2)}</div>
                                   {breakdown.addOn > 0 ? (
-                                    <div>Add-on (incl. GST): ₹{breakdown.addOn.toFixed(2)} ÷ {1 + 3 / 100} = ₹{breakdown.taxableAddOn.toFixed(2)} taxable</div>
+                                    <div>Add-on (ex-GST): ₹{breakdown.addOn.toFixed(2)} taxable</div>
                                   ) : null}
                                   <div>Subtotal: ₹{breakdown.taxable.toFixed(2)}</div>
                                   <div>GST (3%): ₹{breakdown.gst.toFixed(2)}</div>
@@ -2518,14 +2501,114 @@ function AddressFields({
 }
 
 /** Customer 360: lifetime stats, recent orders, outstanding dues for this order's customer. */
+export type Customer360State = 'idle' | 'loading' | 'ready' | 'missing' | 'error'
+
+/**
+ * The body of the Customer 360 card. Split out (and exported) so each state is
+ * renderable in a unit test: a 404 must read as "no data yet" and a failure as
+ * "unavailable + retry" — the old card collapsed both into a perpetual
+ * "Loading…".
+ */
+export function Customer360Body({
+  state,
+  data,
+  onRetry,
+}: {
+  state: Customer360State
+  data: Customer360 | null
+  onRetry: () => void
+}) {
+  if (state === 'ready' && data) {
+    return (
+      <>
+        <div className="grid grid-cols-3 gap-2">
+          <div className="rounded-md border p-2">
+            <p className="text-[10px] text-muted-foreground">Lifetime value</p>
+            <p className="text-sm font-semibold tabular-nums">{formatCurrency(data.lifetimeValue)}</p>
+          </div>
+          <div className="rounded-md border p-2">
+            <p className="text-[10px] text-muted-foreground">Orders</p>
+            <p className="text-sm font-semibold tabular-nums">{data.totalOrders}</p>
+          </div>
+          <div className={cn('rounded-md border p-2', data.outstanding > 0 && 'border-red-500/40 bg-red-500/10')}>
+            <p className="text-[10px] text-muted-foreground">Outstanding</p>
+            <p className="text-sm font-semibold tabular-nums">{formatCurrency(data.outstanding)}</p>
+          </div>
+        </div>
+        {data.orders.length > 0 && (
+          <div>
+            <p className="mb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Recent orders</p>
+            <div className="space-y-1">
+              {data.orders.slice(0, 5).map((o) => (
+                <div key={o.id} className="flex items-center justify-between gap-2 text-xs">
+                  <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{o.internalId || o.shopifyId || o.id.slice(0, 8)}</span>
+                  <span className="shrink-0 text-muted-foreground">{o.date ? formatDate(o.date) : ''}</span>
+                  <span className="shrink-0 tabular-nums font-medium">{formatCurrency(Number(o.value ?? 0))}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+        {data.payments.filter((p) => (p.amount ?? 0) !== 0).length > 0 && (
+          <div>
+            <p className="mb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Recent payments</p>
+            <div className="space-y-1">
+              {data.payments.slice(0, 5).map((p) => (
+                <div key={p.id} className="flex items-center justify-between gap-2 text-xs">
+                  <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{p.invoice ?? p.ref ?? '—'}</span>
+                  <span className="shrink-0 text-muted-foreground">{p.date ? formatDate(p.date) : ''}</span>
+                  <span className={cn('shrink-0 tabular-nums font-medium', (p.amount ?? 0) < 0 && 'text-red-500 dark:text-red-400')}>
+                    {formatCurrency(Number(p.amount ?? 0))}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </>
+    )
+  }
+  if (state === 'missing') {
+    return <p className="text-xs text-muted-foreground">No 360 data recorded for this customer yet.</p>
+  }
+  if (state === 'error') {
+    return (
+      <p className="text-xs text-muted-foreground">
+        Customer 360 is unavailable right now.{' '}
+        <button type="button" className="font-medium text-foreground underline" onClick={onRetry}>
+          Retry
+        </button>
+      </p>
+    )
+  }
+  return <p className="text-xs text-muted-foreground">Loading…</p>
+}
+
 function Customer360Card({ customer }: { customer: string }) {
   const [data, setData] = useState<Customer360 | null>(null)
+  const [state, setState] = useState<Customer360State>('idle')
   const [open, setOpen] = useState(false)
 
+  const load = useCallback(() => {
+    setState('loading')
+    dbApi.customer360(customer)
+      .then((next) => {
+        setData(next)
+        setState('ready')
+      })
+      .catch((err: unknown) => {
+        setData(null)
+        // A 404 is a real answer (no 360 row for this customer yet); anything
+        // else is a transport/server failure. Both used to leave the card on a
+        // perpetual "Loading…" because `data` stayed null.
+        setState(err instanceof ApiError && err.status === 404 ? 'missing' : 'error')
+      })
+  }, [customer])
+
   useEffect(() => {
-    if (!open || !customer || data) return
-    dbApi.customer360(customer).then(setData).catch(() => setData(null))
-  }, [open, customer, data])
+    if (!open || !customer || state !== 'idle') return
+    load()
+  }, [open, customer, state, load])
 
   if (!customer) return null
   return (
@@ -2536,56 +2619,7 @@ function Customer360Card({ customer }: { customer: string }) {
       </button>
       {open && (
         <div className="mt-2 space-y-2">
-          {!data ? (
-            <p className="text-xs text-muted-foreground">Loading…</p>
-          ) : (
-            <>
-              <div className="grid grid-cols-3 gap-2">
-                <div className="rounded-md border p-2">
-                  <p className="text-[10px] text-muted-foreground">Lifetime value</p>
-                  <p className="text-sm font-semibold tabular-nums">{formatCurrency(data.lifetimeValue)}</p>
-                </div>
-                <div className="rounded-md border p-2">
-                  <p className="text-[10px] text-muted-foreground">Orders</p>
-                  <p className="text-sm font-semibold tabular-nums">{data.totalOrders}</p>
-                </div>
-                <div className={cn('rounded-md border p-2', data.outstanding > 0 && 'border-red-500/40 bg-red-500/10')}>
-                  <p className="text-[10px] text-muted-foreground">Outstanding</p>
-                  <p className="text-sm font-semibold tabular-nums">{formatCurrency(data.outstanding)}</p>
-                </div>
-              </div>
-              {data.orders.length > 0 && (
-                <div>
-                  <p className="mb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Recent orders</p>
-                  <div className="space-y-1">
-                    {data.orders.slice(0, 5).map((o) => (
-                      <div key={o.id} className="flex items-center justify-between gap-2 text-xs">
-                        <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{o.internalId || o.shopifyId || o.id.slice(0, 8)}</span>
-                        <span className="shrink-0 text-muted-foreground">{o.date ? formatDate(o.date) : ''}</span>
-                        <span className="shrink-0 tabular-nums font-medium">{formatCurrency(Number(o.value ?? 0))}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-              {data.payments.filter((p) => (p.amount ?? 0) !== 0).length > 0 && (
-                <div>
-                  <p className="mb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Recent payments</p>
-                  <div className="space-y-1">
-                    {data.payments.slice(0, 5).map((p) => (
-                      <div key={p.id} className="flex items-center justify-between gap-2 text-xs">
-                        <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{p.invoice ?? p.ref ?? '—'}</span>
-                        <span className="shrink-0 text-muted-foreground">{p.date ? formatDate(p.date) : ''}</span>
-                        <span className={cn('shrink-0 tabular-nums font-medium', (p.amount ?? 0) < 0 && 'text-red-500 dark:text-red-400')}>
-                          {formatCurrency(Number(p.amount ?? 0))}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </>
-          )}
+          <Customer360Body state={state} data={data} onRetry={load} />
         </div>
       )}
     </div>

@@ -5,6 +5,7 @@ import { requireAuth } from '../sessions'
 import { requirePermission } from '../rbac'
 import { upsertEnvVar } from '../lib/envfile'
 import { encryptSecret, decryptSecret, isEncryptedSecret } from '../lib/crypto'
+import { DEFAULT_SHOPIFY_API_VERSION, isValidShopifyApiVersion } from '../shopifyApiVersion'
 import { logger } from '../logger'
 
 /**
@@ -35,7 +36,7 @@ export const ENV_CONFIG_DEFS: EnvVarDef[] = [
   // ── Shopify ──
   { key: 'SHOPIFY_STORE_URL', group: 'shopify', label: 'Store domain', placeholder: 'your-store.myshopify.com', hint: 'Overridden by Settings → Connections when set there' },
   { key: 'SHOPIFY_ACCESS_TOKEN', group: 'shopify', label: 'Admin API access token', secret: true, placeholder: 'shpat_…' },
-  { key: 'SHOPIFY_API_VERSION', group: 'shopify', label: 'API version', placeholder: '2025-10' },
+  { key: 'SHOPIFY_API_VERSION', group: 'shopify', label: 'API version', placeholder: DEFAULT_SHOPIFY_API_VERSION, hint: 'Format YYYY-01 / -04 / -07 / -10 (e.g. 2026-10)' },
   { key: 'PUBLIC_BASE_URL', group: 'shopify', label: 'Public base URL', placeholder: 'https://your-tunnel.loca.lt', hint: 'Used for webhook registration' },
 
   // ── Order email ingest ──
@@ -56,6 +57,7 @@ export const ENV_CONFIG_DEFS: EnvVarDef[] = [
   // ── Payments ──
   { key: 'RAZORPAY_KEY_ID', group: 'payments', label: 'Razorpay key ID', placeholder: 'rzp_live_…' },
   { key: 'RAZORPAY_KEY_SECRET', group: 'payments', label: 'Razorpay key secret', secret: true, placeholder: '…' },
+  { key: 'RAZORPAY_WEBHOOK_SECRET', group: 'payments', label: 'Razorpay webhook secret', secret: true, placeholder: '…', hint: 'Used to verify x-razorpay-signature on /api/v1/webhooks/razorpay' },
 
   // ── WhatsApp ──
   { key: 'WHATSAPP_ACCESS_TOKEN', group: 'whatsapp', label: 'Access token', secret: true, placeholder: 'EAAG…' },
@@ -128,6 +130,10 @@ export function registerEnvConfigRoutes(app: Express) {
             res.status(400).json({ error: 'PUBLIC_BASE_URL must be an https:// URL' })
             return
           }
+        }
+        if (def.key === 'SHOPIFY_API_VERSION' && value && !isValidShopifyApiVersion(value)) {
+          res.status(400).json({ error: 'SHOPIFY_API_VERSION must be YYYY-01, YYYY-04, YYYY-07 or YYYY-10 (e.g. 2026-10)' })
+          return
         }
         upsertEnvVar(def.key, value)
         process.env[def.key] = value

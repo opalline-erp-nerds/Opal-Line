@@ -22,7 +22,7 @@
  * nothing about the integration is rebuilt here.
  */
 import { randomUUID } from 'node:crypto'
-import { and, asc, eq, inArray, isNull, lte, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from 'drizzle-orm'
 import { db, schema } from './db/client'
 import { isConfigured } from './config'
 import { logger } from './logger'
@@ -60,6 +60,25 @@ export function outboundJobKey(kind: OutboundKind, productId: string): string {
   return `${kind}:${productId}`
 }
 
+/**
+ * `OPAL_DISABLE_SHOPIFY_PUSH=1` stops EVERY outbound Shopify write — the
+ * queued worker included. The immediate push paths already honour it
+ * (`returns.ts`), so without this check a local/staging run would still push
+ * through the durable queue and the flag would be a half-truth.
+ */
+export function isShopifyPushDisabled(): boolean {
+  return process.env.OPAL_DISABLE_SHOPIFY_PUSH === '1'
+}
+
+let pushDisabledNoted = false
+
+/** Log the pause once per process instead of on every 15s tick. */
+function notePushDisabled(): void {
+  if (pushDisabledNoted) return
+  pushDisabledNoted = true
+  logger.warn('OPAL_DISABLE_SHOPIFY_PUSH=1 — Shopify outbound worker paused; queued jobs stay pending until it is unset')
+}
+
 /** Exponential backoff from an attempt count (1 → 30s, 2 → 1m, … capped at 1h). */
 export function retryDelayMs(attempts: number): number {
   const n = Math.max(1, Math.floor(Number(attempts) || 1))
@@ -92,6 +111,12 @@ export async function enqueueShopifyJob(input: QueueShopifyJobInput): Promise<bo
   const client = input.tx ?? db
   if (!client) return false
   if (!isConfigured()) return false
+  // Disabled pushes never even queue: a job created here would only sit until
+  // the flag is lifted (or, worse, fire on a staging store).
+  if (isShopifyPushDisabled()) {
+    notePushDisabled()
+    return false
+  }
   const productId = String(input.productId ?? '').trim()
   if (!productId) return false
   const at = nowIso()
@@ -326,6 +351,151 @@ export async function recoverInterruptedOutboundJobs(options: { staleAfterMs?: n
   }
 }
 
+/**
+ * Recent outbound work for the dashboard's failed-queue inspector.
+ *
+ * Staff needed a way to see WHY a push stopped: the counter on the status
+ * pill said "N failed" but the reason lived only in `sync_logs`. This reads
+ * the queue rows themselves — pending and failed only, newest first — so the
+ * dashboard can show `lastError` next to the job it belongs to.
+ */
+export interface OutboundQueueJob {
+  id: string
+  kind: string
+  productId: string
+  /** SKU of the product the job targets, when it still exists (display aid). */
+  productSku: string | null
+  status: string
+  attempts: number
+  /** Earliest time the worker may pick this job up (null once failed). */
+  nextAttemptAt: string | null
+  lastError: string | null
+  updatedAt: string | null
+}
+
+/** Statuses the inspector shows: work still owed plus work that gave up. */
+export const OUTBOUND_QUEUE_STATUSES = ['failed', 'pending'] as const
+
+const QUEUE_JOB_COLUMNS = {
+  id: schema.shopifySyncJobs.id,
+  kind: schema.shopifySyncJobs.kind,
+  productId: schema.shopifySyncJobs.productId,
+  status: schema.shopifySyncJobs.status,
+  attempts: schema.shopifySyncJobs.attempts,
+  nextAttemptAt: schema.shopifySyncJobs.nextAttemptAt,
+  lastError: schema.shopifySyncJobs.lastError,
+  updatedAt: schema.shopifySyncJobs.updatedAt,
+}
+
+/** Fill in the product SKU so the dashboard can name the job's target. */
+async function withProductSku(
+  jobs: Array<Omit<OutboundQueueJob, 'productSku'>>,
+): Promise<OutboundQueueJob[]> {
+  if (jobs.length === 0 || !db) return jobs.map((j) => ({ ...j, productSku: null }))
+  const ids = [...new Set(jobs.map((j) => j.productId))]
+  let skuById = new Map<string, string>()
+  try {
+    const rows = await db
+      .select({ id: schema.products.id, sku: schema.products.sku })
+      .from(schema.products)
+      .where(inArray(schema.products.id, ids))
+    skuById = new Map(rows.map((r) => [r.id, r.sku ?? '']))
+  } catch {
+    // Product table missing: the queue rows still render without a SKU.
+  }
+  return jobs.map((j) => ({ ...j, productSku: skuById.get(j.productId) ?? null }))
+}
+
+export async function listOutboundQueueJobs(
+  options: { statuses?: readonly string[]; limit?: number } = {},
+): Promise<OutboundQueueJob[]> {
+  if (!db) return []
+  const statuses = [...(options.statuses ?? OUTBOUND_QUEUE_STATUSES)]
+  if (statuses.length === 0) return []
+  const limit = Math.max(1, Math.min(options.limit ?? 100, 200))
+  try {
+    const rows = await db
+      .select(QUEUE_JOB_COLUMNS)
+      .from(schema.shopifySyncJobs)
+      .where(inArray(schema.shopifySyncJobs.status, [...statuses]))
+      .orderBy(desc(schema.shopifySyncJobs.updatedAt))
+      .limit(limit)
+    return await withProductSku(rows)
+  } catch {
+    // Table missing on a mid-upgrade install: an empty list, not a 500.
+    return []
+  }
+}
+
+/**
+ * Put one failed job back on the queue after the operator fixed the cause.
+ *
+ * A failed row has `next_attempt_at = NULL`, so the worker will never look at
+ * it again — only a human (or a fresh ERP edit, which re-arms through
+ * `enqueueShopifyJob`) can revive it. The reset mirrors that re-arm exactly:
+ * back to `pending`, attempts cleared so the backoff budget starts over, the
+ * stale error kept until the next attempt overwrites it (hiding the cause the
+ * operator just read would be a regression), and `next_attempt_at` now so the
+ * next 15s tick picks it up.
+ *
+ * Returns the updated job, or null when the id is unknown.
+ */
+export async function retryOutboundQueueJob(id: string): Promise<OutboundQueueJob | null> {
+  if (!db) return null
+  const jobId = String(id ?? '').trim()
+  if (!jobId) return null
+  try {
+    const updated = await db
+      .update(schema.shopifySyncJobs)
+      .set({
+        status: 'pending',
+        attempts: 0,
+        nextAttemptAt: nowIso(),
+        updatedAt: nowIso(),
+      })
+      .where(and(eq(schema.shopifySyncJobs.id, jobId), eq(schema.shopifySyncJobs.status, 'failed')))
+      .returning(QUEUE_JOB_COLUMNS)
+    if (updated.length === 0) return null
+    const [job] = await withProductSku(updated)
+    return job ?? null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Drop a failed job the operator has decided never to re-run.
+ *
+ * `retry` could only ever put a row back on the queue, so a job whose cause is
+ * permanent (a listing Shopify refuses, a product deleted in the ERP) stayed
+ * red for ever with no way to clear it. Dismissing deletes the row outright —
+ * the ERP edit that created it is gone from the queue, and a later edit simply
+ * enqueues a fresh job through `enqueueShopifyJob`.
+ *
+ * The 404 contract matches `retryOutboundQueueJob` exactly: unknown id, blank
+ * id and any job that is not `failed` are all indistinguishable from "nothing
+ * to dismiss", so a caller cannot use this endpoint to probe for job ids or to
+ * yank work that is still in flight.
+ *
+ * Returns the dismissed job, or null when there was nothing to dismiss.
+ */
+export async function dismissOutboundQueueJob(id: string): Promise<OutboundQueueJob | null> {
+  if (!db) return null
+  const jobId = String(id ?? '').trim()
+  if (!jobId) return null
+  try {
+    const deleted = await db
+      .delete(schema.shopifySyncJobs)
+      .where(and(eq(schema.shopifySyncJobs.id, jobId), eq(schema.shopifySyncJobs.status, 'failed')))
+      .returning(QUEUE_JOB_COLUMNS)
+    if (deleted.length === 0) return null
+    const [job] = await withProductSku(deleted)
+    return job ?? null
+  } catch {
+    return null
+  }
+}
+
 interface JobRow {
   id: string
   kind: string
@@ -376,7 +546,7 @@ async function runJob(job: JobRow): Promise<JobOutcome & { sku?: string | null }
   const kind = job.kind as OutboundKind
   const result =
     kind === 'product'
-      ? await shopify.pushProductsToShopify([row.id])
+      ? await shopify.pushProductsToShopify([row.id], { persistSyncLog: false })
       : kind === 'price'
         ? await shopify.pushProductPriceToShopify(row.id)
         : await shopify.pushInventoryToShopify([row.id])
@@ -433,6 +603,13 @@ async function recordJobLog(job: JobRow, outcome: JobOutcome & { sku?: string | 
 export async function runOutboundShopifyJobs(limit = BATCH): Promise<OutboundTickResult> {
   const result: OutboundTickResult = { processed: 0, failed: 0, deferred: 0 }
   if (!db) return result
+  // One switch stops the whole worker: nothing is claimed, nothing is pushed,
+  // and pending jobs simply wait for the flag to be lifted.
+  if (isShopifyPushDisabled()) {
+    notePushDisabled()
+    return result
+  }
+  pushDisabledNoted = false
   // Safety net for a claim that outlived its worker: the boot pass only runs
   // once, so an interruption that happens while this process is already up is
   // picked up here once the row stops making progress. Runs before the

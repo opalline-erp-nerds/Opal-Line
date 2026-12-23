@@ -128,6 +128,52 @@ const INVOICE_VARIANT_DDL: string[] = [
 ]
 
 /**
+ * Line discount and hallmark HUID on a sales invoice item.
+ *
+ * Applied from both createSchema and applyUpgrades. Additive only: existing
+ * lines stay NULL, which means "no line discount" and "no HUID". The line
+ * amount and its GST are not rewritten. No backfill runs.
+ */
+const INVOICE_LINE_DETAIL_DDL: string[] = [
+  `ALTER TABLE sales_invoice_items ADD COLUMN IF NOT EXISTS discount numeric`,
+  `ALTER TABLE sales_invoice_items ADD COLUMN IF NOT EXISTS huid text`,
+]
+
+/**
+ * Shop-sale invoice fields. Additive only: historical invoices stay NULL,
+ * which means "no public link, tax invoice, nothing paid recorded here".
+ * The unique index ignores NULLs, so existing rows are left as they are.
+ */
+const SHOP_SALE_INVOICE_DDL: string[] = [
+  `ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS public_token text`,
+  `ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS salesperson text`,
+  `ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS bill_type text`,
+  `ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS old_silver_value numeric`,
+  `ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS paid_amount numeric`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS sales_invoices_public_token_idx ON sales_invoices (public_token) WHERE public_token IS NOT NULL`,
+]
+
+/**
+ * Razorpay payment-link reconciliation state. Applied only from applyUpgrades
+ * (which also runs on fresh installs after every table exists): the payments
+ * table is created later in createSchema, so running these ALTERs in that
+ * statement loop would hit a relation that does not exist yet.
+ */
+const RAZORPAY_RECONCILIATION_DDL: string[] = [
+  `ALTER TABLE sales_orders ADD COLUMN IF NOT EXISTS payment_link_id text`,
+  `ALTER TABLE sales_invoices ADD COLUMN IF NOT EXISTS payment_link_id text`,
+  `ALTER TABLE payments ADD COLUMN IF NOT EXISTS gateway_payment_id text`,
+  `ALTER TABLE payments ADD COLUMN IF NOT EXISTS payment_link_id text`,
+  // A captured pay_… id must never create two payment rows, however many
+  // webhook retries or concurrent manual syncs deliver it.
+  `CREATE UNIQUE INDEX IF NOT EXISTS payments_gateway_payment_id_unique ON payments (gateway_payment_id) WHERE gateway_payment_id is not null`,
+  `CREATE INDEX IF NOT EXISTS payments_payment_link_id_idx ON payments (payment_link_id) WHERE payment_link_id is not null`,
+  // The toggle ships in fresh schemas but older installs never received it.
+  `ALTER TABLE settings ADD COLUMN IF NOT EXISTS auto_reconcile_razorpay boolean`,
+  `ALTER TABLE settings ADD COLUMN IF NOT EXISTS razorpay_webhook_secret_encrypted text`,
+]
+
+/**
  * Catalogue identity on purchase line items (order / invoice / return).
  *
  * Added by `applyUpgrades` ONLY, and deliberately not from createSchema's
@@ -312,23 +358,23 @@ const STOCK_LEDGER_DDL: string[] = [
         WHERE selling_price IS NULL AND price IS NOT NULL;
      END IF;
      -- One-time migration to the explicit add-on column. Before this column
-     -- existed, selling_price held the ADD-ON for a real option row. Seed the
-     -- new column from it, then materialise the EFFECTIVE price in selling_price
-     -- (base + add-on). The price_adjustment IS NULL guard makes this safe to
+     -- existed, selling_price held the GST-INCLUSIVE ADD-ON for a real option. Seed the
+     -- new column with its EX-GST share, then materialise the EFFECTIVE GST-inclusive price in selling_price
+     -- (base + add-on × 1.03). The price_adjustment IS NULL guard makes this safe to
      -- re-run on every boot and on installs that already use the new shape.
      UPDATE product_variants
-        SET price_adjustment = COALESCE(selling_price, 0)
+        SET price_adjustment = ROUND((COALESCE(selling_price, 0) / 1.03)::numeric, 2)
       WHERE price_adjustment IS NULL
         AND COALESCE(lower(btrim(title)), '') NOT IN ('', 'default title');
      UPDATE product_variants
         SET price_adjustment = 0
       WHERE price_adjustment IS NULL;
      UPDATE product_variants v
-        SET selling_price = ROUND((COALESCE(p.selling_price, 0) + COALESCE(v.price_adjustment, 0))::numeric, 2)
+        SET selling_price = ROUND((COALESCE(p.selling_price, 0) + COALESCE(v.price_adjustment, 0) * 1.03)::numeric, 2)
        FROM products p
       WHERE p.id = v.product_id
         AND COALESCE(lower(btrim(v.title)), '') NOT IN ('', 'default title')
-        AND ROUND((COALESCE(p.selling_price, 0) + COALESCE(v.price_adjustment, 0))::numeric, 2)
+        AND ROUND((COALESCE(p.selling_price, 0) + COALESCE(v.price_adjustment, 0) * 1.03)::numeric, 2)
             IS DISTINCT FROM v.selling_price;
    END $$`,
   `CREATE UNIQUE INDEX IF NOT EXISTS product_variants_sku_idx ON product_variants (sku)`,
@@ -970,6 +1016,10 @@ async function createSchema(sql: postgres.Sql): Promise<void> {
     await tx.unsafe(`ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS igst numeric`)
     await tx.unsafe(`ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS tcs_rate numeric`)
     await tx.unsafe(`ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS tcs_amount numeric`)
+    await tx.unsafe(`ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS payment_method text`)
+    await tx.unsafe(`ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS payment_detail text`)
+    await tx.unsafe(`ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS payment_ifsc text`)
+    await tx.unsafe(`ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS invoice_number text`)
     await tx.unsafe(`CREATE INDEX IF NOT EXISTS purchase_invoices_status_idx ON purchase_invoices (status)`)
 
     // Purchase line items — what arrives, and what adds to stock.
@@ -1065,6 +1115,8 @@ async function createSchema(sql: postgres.Sql): Promise<void> {
     for (const stmt of COLLECTIONS_DDL) await tx.unsafe(stmt)
     for (const stmt of BOOKING_FULFILMENT_DDL) await tx.unsafe(stmt)
     for (const stmt of INVOICE_VARIANT_DDL) await tx.unsafe(stmt)
+    for (const stmt of INVOICE_LINE_DETAIL_DDL) await tx.unsafe(stmt)
+    for (const stmt of SHOP_SALE_INVOICE_DDL) await tx.unsafe(stmt)
 
     // ── Finance ───────────────────────────────────────────────────────────
     await tx.unsafe(`
@@ -1744,6 +1796,9 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
     ...SHOPIFY_OUTBOUND_DDL,
     ...BOOKING_FULFILMENT_DDL,
     ...INVOICE_VARIANT_DDL,
+    ...INVOICE_LINE_DETAIL_DDL,
+    ...SHOP_SALE_INVOICE_DDL,
+    ...RAZORPAY_RECONCILIATION_DDL,
       // Quotations carry the same durable variant add-on as invoices. Existing
       // installs need the column too, or a saved add-on is silently dropped.
       `ALTER TABLE quotation_items ADD COLUMN IF NOT EXISTS price_adjustment numeric`,
@@ -2212,6 +2267,10 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
       `ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS igst numeric`,
       `ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS tcs_rate numeric`,
       `ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS tcs_amount numeric`,
+      `ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS payment_method text`,
+      `ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS payment_detail text`,
+      `ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS payment_ifsc text`,
+      `ALTER TABLE purchase_invoices ADD COLUMN IF NOT EXISTS invoice_number text`,
       `CREATE INDEX IF NOT EXISTS purchase_invoices_status_idx ON purchase_invoices (status)`,
       `CREATE TABLE IF NOT EXISTS purchase_invoice_items (
         id text PRIMARY KEY,

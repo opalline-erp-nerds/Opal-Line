@@ -76,7 +76,7 @@ export async function collectDues(): Promise<CustomerDue[]> {
     invoiceNumbers: numbersByCustomer.get(String(row.customer ?? 'Unknown')) ?? [],
   }))
 }
- 
+
 export interface DuesStatement {
   buffer: Buffer
   totalDue: number
@@ -98,6 +98,8 @@ export interface CustomerStatement {
   invoiceCount: number
   totalBilled: number
   totalPaid: number
+  /** Credit-note value already netted off the billed total (matches the PDF). */
+  totalCredited: number
   outstanding: number
 }
 
@@ -189,7 +191,7 @@ export async function generateCustomerStatementPDF(customer: string): Promise<Cu
 
     doc.end()
     const buffer = await done
-    return { buffer, invoiceCount: invoices.length, totalBilled, totalPaid, outstanding }
+    return { buffer, invoiceCount: invoices.length, totalBilled, totalPaid, totalCredited, outstanding }
   } catch (err) {
     logger.error({ err }, 'Customer statement PDF generation failed')
     return null

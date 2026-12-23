@@ -61,6 +61,7 @@ import type {
   StockTransferDetail,
   Supplier,
   SupplierLedger,
+  SupplierPurchases,
   SupplierSummary,
   SyncLog,
   TopCategory,
@@ -354,11 +355,16 @@ export const dbApi = {
   /** Email the owner a summary of what is owed to suppliers. */
   sendSupplierDuesSummary: (to?: string): Promise<{ ok: boolean; sent: number; to?: string; message?: string; error?: string }> =>
     request('/db/supplier-dues/remind', { method: 'POST', body: JSON.stringify({ to }) }),
-  createPaymentLink: (customer: string, amount: number) =>
-    request<{ url: string; id: string; configured: boolean }>('/db/dues/payment-link', {
+  createPaymentLink: (customer: string, amount: number, invoiceNumber?: string) =>
+    request<{ url: string; id: string; configured: boolean; invoiceNumber?: string | null; entityType?: string | null; entityId?: string | null }>('/db/dues/payment-link', {
       method: 'POST',
-      body: JSON.stringify({ customer, amount }),
+      body: JSON.stringify({ customer, amount, ...(invoiceNumber ? { invoiceNumber } : {}) }),
     }),
+  syncPaymentLink: (linkId: string) =>
+    request<{
+      ok: boolean; linkId: string; status: string; paid: boolean; timeout?: boolean
+      reconciled: Array<{ ok: boolean; duplicate: boolean; paymentId?: string; amount?: number; entityType?: string; reason?: string }>
+    }>(`/db/payment-links/${encodeURIComponent(linkId)}/sync`, { method: 'POST', body: JSON.stringify({}) }),
   sendWhatsApp: (phone: string, message: string) =>
     request<{ ok: boolean; messageId: string; configured: boolean }>('/db/send-whatsapp', {
       method: 'POST',
@@ -627,6 +633,8 @@ export const dbApi = {
   getSuppliers: () => list<Supplier>('/db/suppliers', PAGED),
   getSupplier: (id: string) => request<Supplier>(`/db/suppliers/${encodeURIComponent(id)}`),
   getSupplierSummary: () => request<SupplierSummary>('/db/suppliers/summary'),
+  getSupplierPurchases: (id: string) =>
+    request<SupplierPurchases>(`/db/suppliers/${encodeURIComponent(id)}/purchases`),
   getSupplierLedger: (id: string, range?: { from?: string; to?: string }) => {
     const query = new URLSearchParams()
     if (range?.from) query.set('from', range.from)

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Loader2, Plus, Trash2 } from 'lucide-react'
+import { Loader2, Plus, ScanBarcode, Trash2 } from 'lucide-react'
 import { toast } from '@/components/ui/confirm'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -10,48 +10,20 @@ import { CustomerPicker, type CustomerHit } from '@/components/customer-picker'
 import { dbApi } from '@/lib/api'
 import { formatCurrency } from '@/lib/format'
 import { useSilverRate } from '@/lib/silver-rate-context'
-import { lineAmount, invoiceTotalsPreview } from '@/lib/invoicePricing'
-import { flattenSellableItems, searchSellableItems, sellableItemValue, type SellableItem } from '@/lib/sellableItems'
+import { lineAmount, invoiceDiscountTotal, invoiceTotalsPreview } from '@/lib/invoicePricing'
+import { applyInvoiceScan, emptyInvoiceLine, invoiceStockError, lineFromSellable, type InvoiceDraftLine } from '@/lib/invoiceScan'
+import { flattenSellableItems, resolveSellableByCode, searchSellableItems, sellableItemValue, type SellableItem } from '@/lib/sellableItems'
+import { productDropdownVisible } from '@/lib/productPicker'
 import type { Invoice, Product } from '@/types'
 
 /** Sentinel: the line's product is typed by hand, not picked from the catalogue. */
 const CUSTOM_SKU = '__custom__'
 
-/** One editable line in the manual-invoice form. */
-interface DraftLine {
-  product: string
-  sku: string
-  /** Catalogue row the line points at — empty on a hand-typed line. */
-  productId: string
-  /** The exact variant when the picked row was one; '' = the product itself. */
-  variantId: string
-  qty: string
-  /** Per-PIECE net weight in grams (from the catalogue). */
-  netWeight: string
-  /** Making charge PER GRAM (from the catalogue, editable). */
-  makingCharge: string
-  /**
-   * Fixed GST-inclusive ₹/pc when the picked row is a Piece Rate product,
-   * else ''. A line carrying it bills `(fixed + addOn) × qty ÷ 1.03` and never
-   * touches the silver maths — `applyPieceRateItems` applies this server-side.
-   */
-  pieceRate: string
-  /** GST-inclusive variant "Add to price (₹)" snapshotted from the picked row. */
-  priceAdjustment: string
-}
+/** One editable line. Stock, discount and HUID live on the shared scan line. */
+type DraftLine = InvoiceDraftLine
 
 function emptyLine(): DraftLine {
-  return {
-    product: '',
-    sku: '',
-    productId: '',
-    variantId: '',
-    qty: '1',
-    netWeight: '',
-    makingCharge: '',
-    pieceRate: '',
-    priceAdjustment: '',
-  }
+  return emptyInvoiceLine()
 }
 
 /** Total billable weight for a line = per-piece net weight × qty. */
@@ -75,14 +47,13 @@ interface DraftForm {
   paymentStatus: string
   status: string
   gst: string
-  discount: string
 }
 
 function emptyForm(): DraftForm {
   return {
     customer: '', customerEmail: '', customerPhone: '', buyerGstin: '',
     paymentMethod: 'Cash', paymentStatus: 'pending', status: 'issued',
-    gst: '3', discount: '0',
+    gst: '3',
   }
 }
 
@@ -135,8 +106,18 @@ export function ManualInvoiceDialog({
   // Tracks the query whose results are in hits, so the spinner is
   // derived (not set synchronously in the search effect).
   const [resolvedProductQuery, setResolvedProductQuery] = useState('')
+  /**
+   * The ONE line row whose product input owns the search. Every row renders
+   * the same picker, so without this a single shared query opened the
+   * suggestion list under every row at once (typing in line #3 used to drop
+   * the list under #1, #2 and #3 together).
+   */
+  const [activeProductRow, setActiveProductRow] = useState<number | null>(null)
   const [form, setForm] = useState<DraftForm>(emptyForm)
   const [lines, setLines] = useState<DraftLine[]>([emptyLine()])
+  const [scanCode, setScanCode] = useState('')
+  const [scanNote, setScanNote] = useState('')
+  const scanRef = useRef<HTMLInputElement>(null)
   const productToken = useRef(0)
 
   // Managed rate per gram; 0 until the provider loads (blocks submit below).
@@ -152,9 +133,14 @@ export function ManualInvoiceDialog({
       setProductQuery('')
       setHits([])
       setServerHits([])
+      setActiveProductRow(null)
+      setScanCode('')
+      setScanNote('')
       setForm({ ...emptyForm(), customer: initialCustomer ?? '', customerPhone: initialCustomerPhone ?? '' })
       setLines([emptyLine()])
     })
+    const focusScan = window.setTimeout(() => scanRef.current?.focus(), 50)
+    return () => window.clearTimeout(focusScan)
   }, [open, initialCustomer, initialCustomerPhone])
 
   // Seed the product search with the full catalogue on first open so the
@@ -213,18 +199,22 @@ export function ManualInvoiceDialog({
   const setLine = (index: number, patch: Partial<DraftLine>) =>
     setLines((prev) => prev.map((l, i) => (i === index ? { ...l, ...patch } : l)))
 
-  const removeLine = (index: number) =>
+  const removeLine = (index: number) => {
+    // Dropping a row must not leave its dropdown pointing at a row index that
+    // no longer exists.
+    setActiveProductRow(null)
     setLines((prev) => (prev.length === 1 ? [emptyLine()] : prev.filter((_, i) => i !== index)))
+  }
 
   /**
    * Picking a row prefills its identity and the numbers that drive the price,
-   * including the variant's GST-inclusive add-on. A Piece Rate row switches the
-   * line onto its fixed ₹/pc — no weight, no making charge — so the taxable
-   * amount is `(fixed + addOn) × qty ÷ 1.03`, exactly as the server stores it.
+   * including the variant's EX-GST add-on. A Piece Rate row switches the line
+   * onto its fixed ₹/pc — no weight, no making charge — so the taxable amount
+   * is `fixed × qty ÷ 1.03 + addOn × qty`, exactly as the server stores it.
    */
   const pickProduct = (index: number, value: string) => {
     if (value === CUSTOM_SKU) {
-      setLine(index, { sku: '', product: '', productId: '', variantId: '', netWeight: '', makingCharge: '', pieceRate: '', priceAdjustment: '' })
+      setLine(index, { sku: '', product: '', productId: '', variantId: '', netWeight: '', makingCharge: '', pieceRate: '', priceAdjustment: '', stock: null, discount: '', huid: '' })
       return
     }
     // The row may have come from the loaded catalogue or from a server search.
@@ -232,17 +222,36 @@ export function ManualInvoiceDialog({
       sellables.find((s) => sellableItemValue(s) === value) ??
       serverSellables.find((s) => sellableItemValue(s) === value)
     if (!item) return
-    const pieceRate = item.pricingType === 'piece_rate' && item.fixedPieceRate != null
-    setLine(index, {
-      sku: item.sku,
-      product: item.variantName ? `${item.productName} - ${item.variantName}` : item.productName,
-      productId: item.productId,
-      variantId: item.variantId ?? '',
-      netWeight: pieceRate ? '' : item.netWeight != null ? String(item.netWeight) : '',
-      makingCharge: pieceRate ? '' : item.makingCharge != null ? String(item.makingCharge) : '',
-      pieceRate: pieceRate ? String(item.fixedPieceRate) : '',
-      priceAdjustment: item.priceAdjustment ? String(item.priceAdjustment) : '',
-    })
+    const name = item.variantName ? `${item.productName} - ${item.variantName}` : item.productName
+    if (item.stock != null && item.stock <= 0) {
+      setScanNote(`${name} is out of stock`)
+      return
+    }
+    setLine(index, lineFromSellable(item))
+  }
+
+  const handleScan = async () => {
+    const code = scanCode.trim()
+    setScanCode('')
+    if (!code) return
+    let found = resolveSellableByCode([...sellables, ...serverSellables], code)
+    if (!found) {
+      try {
+        const rows = await dbApi.searchProducts(code)
+        found = resolveSellableByCode(flattenSellableItems(rows), code)
+      } catch {
+        found = null
+      }
+    }
+    if (!found) {
+      setScanNote(`No product matches "${code}"`)
+      scanRef.current?.focus()
+      return
+    }
+    const result = applyInvoiceScan(lines, found)
+    setLines(result.lines)
+    setScanNote(result.error ?? `Added ${found.sku}`)
+    scanRef.current?.focus()
   }
 
   // Customer autofetch: picking an existing customer fills their contact block.
@@ -256,26 +265,30 @@ export function ManualInvoiceDialog({
   }
 
   const totals = useMemo(() => {
-    const priced = lines
-      .filter((l) => l.sku.trim() !== '' || l.product.trim() !== '')
-      .map((l) => ({
-        weight: lineTotalWeight(l),
-        silverRatePerGram: ratePerGram,
-        makingChargePerGram: Number(l.makingCharge) || 0,
-        // A Piece Rate line bills (fixed + addOn) × qty ÷ 1.03; weight and
-        // rates are ignored there (the server applies the same rule).
-        pieceRate: isPieceRateLine(l) ? Number(l.pieceRate) : undefined,
-        qty: Math.max(1, Math.floor(Number(l.qty) || 1)),
-        priceAdjustment: Number(l.priceAdjustment) || 0,
-      }))
-    return invoiceTotalsPreview(priced, Number(form.gst) || 0, Number(form.discount) || 0)
-  }, [lines, form.gst, form.discount, ratePerGram])
+    const filled = lines.filter((l) => l.sku.trim() !== '' || l.product.trim() !== '')
+    const priced = filled.map((l) => ({
+      weight: lineTotalWeight(l),
+      silverRatePerGram: ratePerGram,
+      makingChargePerGram: Number(l.makingCharge) || 0,
+      // A Piece Rate line bills fixed × qty ÷ 1.03 + addOn × qty; weight and
+      // rates are ignored there (the server applies the same rule).
+      pieceRate: isPieceRateLine(l) ? Number(l.pieceRate) : undefined,
+      qty: Math.max(1, Math.floor(Number(l.qty) || 1)),
+      priceAdjustment: Number(l.priceAdjustment) || 0,
+    }))
+    const discount = invoiceDiscountTotal(0, filled.map((l) => Number(l.discount) || 0))
+    return invoiceTotalsPreview(priced, Number(form.gst) || 0, discount)
+  }, [lines, form.gst, ratePerGram])
+
+  const stockError = useMemo(() => invoiceStockError(lines), [lines])
 
   const submit = async () => {
     const customer = form.customer.trim()
     if (!customer) { setError('Customer name is required'); return }
     const usable = lines.filter((l) => l.sku.trim() !== '' || l.product.trim() !== '')
     if (usable.length === 0) { setError('Add at least one line item'); return }
+    const overStock = invoiceStockError(usable)
+    if (overStock) { setError(overStock); return }
     // Only a weight-based line needs the managed rate: a Piece Rate line bills
     // its fixed ₹/pc whether or not silver is quoted today.
     const needsRate = usable.some((l) => !isPieceRateLine(l))
@@ -292,7 +305,7 @@ export function ManualInvoiceDialog({
         paymentStatus: form.paymentStatus,
         status: form.status,
         gst: Number(form.gst) || 0,
-        discount: Number(form.discount) || 0,
+        discount: 0,
         date: new Date().toISOString(),
         // Intentionally no per-line `tax`: the server derives it from each
         // line's taxable amount and the header GST rate above. A stale/tampered
@@ -313,9 +326,10 @@ export function ManualInvoiceDialog({
             // column that survives; productId is dropped server-side).
             productId: l.productId || undefined,
             variantId: l.variantId || undefined,
-            // Durable GST-inclusive delta from the picked variant. The server
-            // snapshots it on the invoice line and backs it out of the taxable
-            // amount once — never add it to the picked effective price again.
+            // Durable EX-GST delta from the picked variant. The server
+            // snapshots it on the invoice line and adds it directly to the
+            // taxable amount once — never add it to the picked effective price
+            // again.
             priceAdjustment: Number(l.priceAdjustment) || 0,
             qty,
             weight,
@@ -324,6 +338,8 @@ export function ManualInvoiceDialog({
             // matching the stored row.
             silverRate: piece ? 0 : ratePerGram,
             makingCharge: making,
+            discount: Math.max(0, Number(l.discount) || 0),
+            huid: l.huid.trim() || null,
             amount: lineAmount({
               weight,
               silverRatePerGram: ratePerGram,
@@ -357,7 +373,7 @@ export function ManualInvoiceDialog({
       footer={
         <DialogFooter className="flex-wrap gap-2">
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>Cancel</Button>
-          <Button onClick={() => void submit()} disabled={saving}>
+          <Button onClick={() => void submit()} disabled={saving || Boolean(stockError)}>
             {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : null} Create invoice
           </Button>
         </DialogFooter>
@@ -383,6 +399,31 @@ export function ManualInvoiceDialog({
           <Field label="Buyer GSTIN (optional)"><Input value={form.buyerGstin} onChange={(e) => setForm((f) => ({ ...f, buyerGstin: e.target.value.toUpperCase() }))} placeholder="e.g. 27AAAAA0000A1Z5" maxLength={15} /></Field>
         </div>
 
+        <div className="rounded-md border border-primary/40 bg-primary/5 px-3 py-2.5">
+          <label className="block space-y-1.5">
+            <span className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-primary">
+              <ScanBarcode className="h-4 w-4" />
+              Scan SKU
+            </span>
+            <Input
+              ref={scanRef}
+              value={scanCode}
+              onChange={(e) => setScanCode(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter') return
+                e.preventDefault()
+                void handleScan()
+              }}
+              placeholder="Scan or type a SKU and press Enter"
+              aria-label="Scan SKU"
+              autoFocus
+              disabled={saving}
+              className="bg-background"
+            />
+          </label>
+          {scanNote ? <p className={`mt-1.5 text-[11px] ${scanNote.startsWith('Added') ? 'text-muted-foreground' : 'text-danger-700'}`}>{scanNote}</p> : null}
+        </div>
+
         <div>
           <div className="mb-2 flex items-center justify-between">
             <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Line items</p>
@@ -395,7 +436,10 @@ export function ManualInvoiceDialog({
               <thead>
                 <tr className="border-b border-border/60 text-left text-xs uppercase tracking-wide text-muted-foreground">
                   <th className="min-w-[210px] px-3 py-2 font-medium">Product / SKU</th>
+                  <th className="w-28 px-2 py-2 font-medium">HUID</th>
                   <th className="w-20 px-2 py-2 text-right font-medium">Qty</th>
+                  <th className="w-24 px-2 py-2 text-right font-medium">Discount</th>
+                  <th className="w-24 px-2 py-2 text-right font-medium">Stock</th>
                   <th className="w-28 px-2 py-2 text-right font-medium">Net wt / pc</th>
                   <th className="w-28 px-2 py-2 text-right font-medium">Rate / gm</th>
                   <th className="w-28 px-2 py-2 text-right font-medium">Making / gm</th>
@@ -420,61 +464,107 @@ export function ManualInvoiceDialog({
                   return (
                     <tr key={index} className="border-b border-border/40 last:border-0">
                       <td className="px-2 py-1.5">
-                        <Input
-                          value={line.sku ? `${line.product} (${line.sku})` : line.product}
-                          onChange={(e) => {
-                            const v = e.target.value
-                            // Typing clears the picked row (back to a hand line)
-                            // and re-runs the product search.
-                            setLine(index, {
-                              product: v,
-                              sku: '',
-                              productId: '',
-                              variantId: '',
-                              netWeight: '',
-                              makingCharge: '',
-                              pieceRate: '',
-                              priceAdjustment: '',
-                            })
-                            setProductQuery(v)
-                          }}
-                          placeholder="Search name or SKU…"
-                          className="h-8 text-xs"
-                          aria-label="Search products"
-                        />
-                        {productQuery.trim() !== '' && (hits.length > 0 || searchingProducts) ? (
-                          <div className="mt-1 max-h-32 overflow-auto rounded-md border border-border/60 bg-card p-1">
-                            {searchingProducts && hits.length === 0 ? (
-                              <p className="flex items-center gap-2 px-2 py-1 text-[11px] text-muted-foreground">
-                                <Loader2 className="h-3 w-3 animate-spin" /> Searching…
-                              </p>
-                            ) : (
-                              hits.map((item) => (
-                                <button
-                                  key={sellableItemValue(item)}
-                                  type="button"
-                                  onClick={() => {
-                                    pickProduct(index, sellableItemValue(item))
-                                    setProductQuery('')
-                                  }}
-                                  className="flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left text-[11px] transition-colors hover:bg-muted"
-                                >
-                                  {/* The label already carries the variant's
-                                      code — `silver toy - red (OL-GIF-001-RED)`. */}
-                                  <span className="truncate">{item.label}</span>
-                                  {item.pricingType === 'piece_rate' && item.fixedPieceRate != null ? (
-                                    <span className="shrink-0 rounded bg-emerald-100 px-1 text-[9px] font-semibold text-emerald-700">
-                                      fixed ₹{item.fixedPieceRate}/pc
-                                    </span>
-                                  ) : null}
-                                </button>
-                              ))
-                            )}
-                          </div>
-                        ) : null}
+                        {/* ONE row owns the picker: `activeProductRow` decides
+                            whose list is open, so typing here can never open
+                            its neighbours'. The list is rendered IN FLOW under
+                            this row's input — as an `absolute` overlay it was
+                            clipped by the table's `overflow-x-auto` wrapper
+                            (which computes `overflow-y: auto`) and never
+                            appeared, while still growing only this row. */}
+                        <div className="relative">
+                          <Input
+                            value={line.sku ? `${line.product} (${line.sku})` : line.product}
+                            onChange={(e) => {
+                              const v = e.target.value
+                              // Typing clears the picked row (back to a hand line)
+                              // and re-runs the product search.
+                              setLine(index, {
+                                product: v,
+                                sku: '',
+                                productId: '',
+                                variantId: '',
+                                netWeight: '',
+                                makingCharge: '',
+                                pieceRate: '',
+                                priceAdjustment: '',
+                                stock: null,
+                                discount: '',
+                                huid: '',
+                              })
+                              setActiveProductRow(index)
+                              setProductQuery(v)
+                            }}
+                            onFocus={() => {
+                              // Moving to another row hands it the search — and
+                              // drops the previous row's query, so its results
+                              // can never be listed under this input.
+                              if (activeProductRow !== index) setProductQuery('')
+                              setActiveProductRow(index)
+                            }}
+                            onBlur={() => setActiveProductRow(null)}
+                            onKeyDown={(e) => {
+                              if (e.key !== 'Escape') return
+                              e.preventDefault()
+                              setProductQuery('')
+                              setActiveProductRow(null)
+                            }}
+                            placeholder="Search name or SKU…"
+                            className="h-8 text-xs"
+                            aria-label="Search products"
+                          />
+                          {productDropdownVisible({
+                            activeRow: activeProductRow,
+                            rowIndex: index,
+                            query: productQuery,
+                            hasHits: hits.length > 0,
+                            searching: searchingProducts,
+                          }) ? (
+                            <div className="relative z-10 mt-1 max-h-32 w-full overflow-auto rounded-md border border-border/60 bg-card p-1 shadow-md">
+                              {searchingProducts && hits.length === 0 ? (
+                                <p className="flex items-center gap-2 px-2 py-1 text-[11px] text-muted-foreground">
+                                  <Loader2 className="h-3 w-3 animate-spin" /> Searching…
+                                </p>
+                              ) : (
+                                hits.map((item) => (
+                                  <button
+                                    key={sellableItemValue(item)}
+                                    type="button"
+                                    // Keep focus on the input so `onBlur` cannot
+                                    // close the list before this click lands.
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={() => {
+                                      pickProduct(index, sellableItemValue(item))
+                                      setProductQuery('')
+                                      setActiveProductRow(null)
+                                    }}
+                                    className="flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left text-[11px] transition-colors hover:bg-muted"
+                                  >
+                                    {/* The label already carries the variant's
+                                        code — `silver toy - red (OL-GIF-001-RED)`. */}
+                                    <span className="truncate">{item.label}</span>
+                                    {item.pricingType === 'piece_rate' && item.fixedPieceRate != null ? (
+                                      <span className="shrink-0 rounded bg-emerald-100 px-1 text-[9px] font-semibold text-emerald-700">
+                                        fixed ₹{item.fixedPieceRate}/pc
+                                      </span>
+                                    ) : null}
+                                  </button>
+                                ))
+                              )}
+                            </div>
+                          ) : null}
+                        </div>
+                      </td>
+                      <td className="px-2 py-1.5">
+                        <Input value={line.huid} onChange={(e) => setLine(index, { huid: e.target.value })} aria-label={`HUID for line ${index + 1}`} placeholder="HUID" className="h-8 text-xs" maxLength={32} />
                       </td>
                       <td className="px-2 py-1.5">
                         <Input type="number" min="1" value={line.qty} onChange={(e) => setLine(index, { qty: e.target.value })} aria-label={`Qty for line ${index + 1}`} className="h-8 text-right text-xs" />
+                      </td>
+                      <td className="px-2 py-1.5">
+                        <Input type="number" min="0" step="0.01" value={line.discount} onChange={(e) => setLine(index, { discount: e.target.value })} aria-label={`Discount for line ${index + 1} (₹)`} className="h-8 text-right text-xs" />
+                      </td>
+                      <td className="px-2 py-1.5 text-right text-xs tabular-nums">
+                        {line.stock == null ? <span className="text-muted-foreground">—</span> : line.stock <= 0 ? <span className="text-danger-700">Out of stock</span> : <span className="text-muted-foreground">{line.stock}</span>}
                       </td>
                       <td className="px-2 py-1.5">
                         {/* A Piece Rate line bills its fixed price: weight is not
@@ -486,7 +576,7 @@ export function ManualInvoiceDialog({
                           ? <span className="text-emerald-700">₹{Number(line.pieceRate)} / pc</span>
                           : ratePerGram > 0 ? ratePerGram.toFixed(2) : '—'}
                         {addOn > 0 ? (
-                          <span className="mt-0.5 block text-[10px] font-semibold text-violet-700">+₹{addOn} add-on</span>
+                          <span className="mt-0.5 block text-[10px] font-semibold text-violet-700">+₹{addOn} ex-GST add-on</span>
                         ) : null}
                       </td>
                       <td className="px-2 py-1.5">
@@ -496,9 +586,9 @@ export function ManualInvoiceDialog({
                         className="px-2 py-1.5 text-right tabular-nums text-xs"
                         title={
                           piece
-                            ? `${qty} × (₹${Number(line.pieceRate)}${addOn > 0 ? ` + ₹${addOn} add-on` : ''}) ÷ 1.03 (fixed piece rate)`
+                            ? `${qty} × (₹${Number(line.pieceRate)} ÷ 1.03${addOn > 0 ? ` + ₹${addOn} add-on` : ''}) (fixed piece rate)`
                             : weight > 0
-                              ? `${weight.toFixed(3)} gm × (₹${ratePerGram.toFixed(2)} + making)${addOn > 0 ? ` + ${qty} × ₹${addOn} ÷ 1.03 add-on` : ''}`
+                              ? `${weight.toFixed(3)} gm × (₹${ratePerGram.toFixed(2)} + making)${addOn > 0 ? ` + ${qty} × ₹${addOn} ex-GST add-on` : ''}`
                               : undefined
                         }
                       >
@@ -515,11 +605,12 @@ export function ManualInvoiceDialog({
               </tbody>
             </table>
           </div>
+          {stockError ? <p className="mt-1.5 text-[11px] text-danger-700">{stockError}</p> : null}
           <p className="mt-1.5 text-[11px] text-muted-foreground">
             Rate / gm is locked to the managed silver rate; a Piece Rate product bills its fixed ₹/pc instead (weight
-            and making are not part of that calculation). A picked variant's "Add to price (₹)" is GST-INCLUSIVE: the
-            taxable amount includes add-on × qty ÷ 1.03 (or fixed + add-on for Piece Rate), and the 3% GST puts
-            exactly the add-on back once.
+            and making are not part of that calculation). A picked variant's "Add to price (₹)" is EX-GST: the
+            taxable amount includes add-on × qty directly (or fixed × qty ÷ 1.03 + add-on × qty for Piece Rate), and
+            the header GST is charged on top of that subtotal.
           </p>
         </div>
 
@@ -528,11 +619,18 @@ export function ManualInvoiceDialog({
             <Field label="GST (%)">
               <Input type="number" min="0" step="0.01" value={form.gst} onChange={(e) => setForm((f) => ({ ...f, gst: e.target.value }))} />
             </Field>
-            <Field label="Discount (₹)">
-              <Input type="number" min="0" step="0.01" value={form.discount} onChange={(e) => setForm((f) => ({ ...f, discount: e.target.value }))} />
-            </Field>
             <Field label="Payment method">
-              <Input value={form.paymentMethod} onChange={(e) => setForm((f) => ({ ...f, paymentMethod: e.target.value }))} placeholder="Cash / UPI / Card" />
+              <Select
+                aria-label="Payment method"
+                options={[
+                  { value: 'Cash', label: 'Cash' },
+                  { value: 'UPI', label: 'UPI' },
+                  { value: 'Card', label: 'Card' },
+                  { value: 'Split', label: 'Split' },
+                ]}
+                value={form.paymentMethod}
+                onValueChange={(v) => setForm((f) => ({ ...f, paymentMethod: v }))}
+              />
             </Field>
             <Field label="Payment status">
               <Select
@@ -563,7 +661,7 @@ export function ManualInvoiceDialog({
             {totals.discount > 0 ? (
               <div className="flex justify-between"><span className="text-muted-foreground">Discount</span><span className="tabular-nums">− {formatCurrency(totals.discount)}</span></div>
             ) : null}
-            <div className="flex justify-between border-t border-border/60 pt-1 font-semibold"><span>Grand total</span><span className="tabular-nums">{formatCurrency(totals.grandTotal)}</span></div>
+            <div className="flex justify-between border-t border-border/60 pt-1 font-semibold"><span>Grand total</span><span className="tabular-nums">{formatCurrency(totals.grandTotal, { decimals: true })}</span></div>
           </div>
         </div>
       </div>

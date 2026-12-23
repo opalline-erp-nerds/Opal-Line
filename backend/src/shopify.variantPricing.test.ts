@@ -1,17 +1,18 @@
-// Variant pricing contract: the ERP-calculated selling price is the BASE for
-// every variant. The "Add to price (₹)" delta lives in the dedicated
-// product_variants.price_adjustment column, while selling_price is the
-// EFFECTIVE price (base + add-on). Rows saved before the column existed still
-// carry the delta in selling_price and must keep working. Final prices are
-// derived, never written back into the base, so a repeated push or inbound pull
-// can only re-derive the same price — it can never add the amount twice.
+// Variant pricing contract: the ERP-calculated selling price is the
+// GST-inclusive BASE for every variant. The "Add to price (₹)" delta lives in
+// the dedicated product_variants.price_adjustment column and is EX-GST, while
+// selling_price is the EFFECTIVE price (base + add-on × 1.03). Rows saved
+// before the column existed still carry the delta in selling_price and must
+// keep working. Final prices are derived, never written back into the base, so
+// a repeated push or inbound pull can only re-derive the same price — it can
+// never add the amount twice.
 //
 // Scenarios pinned here (faithful in-memory mock of the Admin REST API over a
 // throwaway database — no credentials, no network, no real store):
-//   1. create push sends 818.00 / 1018.00 for add-ons 200 / 400 on base 618
+//   1. create push sends 824.00 / 1030.00 for add-ons 200 / 400 on base 618
 //   2. the price push (the exact function the outbound price job runs) agrees
-//   3. repeated pushes + an inbound mirror keep 818/1018 and the add-ons
-//   4. a silver-rate reprice moves the base and rebuilds base + add-on
+//   3. repeated pushes + an inbound mirror keep 824/1030 and the add-ons
+//   4. a silver-rate reprice moves the base and rebuilds base + add-on × 1.03
 //   5. a flat single-variant product still pushes its base (500, not 1000)
 //   6. a legacy placeholder product (Title/Default Title options, absolute
 //      mirror row 4800 on base 4738) pushes 4738 — never 4738 + 4800 = 9538
@@ -401,7 +402,7 @@ function makeMockShopify() {
 // ─── The test ────────────────────────────────────────────────────────────────
 
 test(
-  'Variant pricing = ERP base + additional amount (mock store, scratch DB)',
+  'Variant pricing = ERP base + additional amount × 1.03 (mock store, scratch DB)',
   { skip: baseDbUrl ? false : 'DATABASE_URL is not set — needs a local PostgreSQL to create the scratch database' },
   async () => {
     // 1. Scratch database, created/dropped around the run.
@@ -438,11 +439,11 @@ test(
       const shopify = await import('./shopify')
 
       // ── The rule, as a pure function ────────────────────────────────────
-      assert.equal(shopify.finalVariantPrice(618, 200), 818, 'base 618 + add-on 200 = 818')
-      assert.equal(shopify.finalVariantPrice(618, 400), 1018, 'base 618 + add-on 400 = 1018')
+      assert.equal(shopify.finalVariantPrice(618, 200), 824, 'base 618 + add-on 200 × 1.03 = 824')
+      assert.equal(shopify.finalVariantPrice(618, 400), 1030, 'base 618 + add-on 400 × 1.03 = 1030')
       assert.equal(shopify.finalVariantPrice(618, 0), 618, 'no add-on → the base alone')
       assert.equal(shopify.finalVariantPrice(618, null), 618, 'an unpriced variant falls back to the base')
-      assert.equal(shopify.finalVariantPrice(618.455, 200), 818.46, 'the sum rounds to cents')
+      assert.equal(shopify.finalVariantPrice(618.455, 200), 824.46, 'the sum rounds to cents')
       assert.equal(shopify.isDefaultVariantRow('Default Title', ['Default Title']), true, 'the flat-product placeholder')
       assert.equal(shopify.isDefaultVariantRow('', []), true, 'an unnamed row is a mirror')
       assert.equal(shopify.isDefaultVariantRow('S', ['S']), false, 'a real option row')
@@ -453,12 +454,12 @@ test(
       )
       assert.equal(
         shopify.variantPushPrice(618, { title: 'S', optionValues: ['S'], sellingPrice: 200 }),
-        818,
-        'legacy real option row: the delta in selling_price is still the add-on',
+        824,
+        'legacy real option row: the delta in selling_price is the ex-GST add-on',
       )
       assert.equal(
         shopify.variantPushPrice(618, { title: 'S', optionValues: ['S'], sellingPrice: 818, priceAdjustment: 200 }),
-        818,
+        824,
         'new row: the effective sellingPrice is never added a second time',
       )
 
@@ -494,8 +495,8 @@ test(
       const listingA = Number(listedA.shopifyId)
       assert.ok(Number.isFinite(listingA) && listingA > 0, 'local row points at the new listing')
       const createdVariants = new Map<string, any>(mock.product(listingA).variants.map((v) => [v.sku, v]))
-      assert.equal(createdVariants.get('VAR-PRICE-001-S')?.price, '818.00', 'base 618 + add-on 200 → 818')
-      assert.equal(createdVariants.get('VAR-PRICE-001-M')?.price, '1018.00', 'base 618 + add-on 400 → 1018')
+      assert.equal(createdVariants.get('VAR-PRICE-001-S')?.price, '824.00', 'base 618 + add-on 200 × 1.03 → 824')
+      assert.equal(createdVariants.get('VAR-PRICE-001-M')?.price, '1030.00', 'base 618 + add-on 400 × 1.03 → 1030')
       assert.equal(createdVariants.get('VAR-PRICE-001-S')?.compare_at_price, '900.00', 'compare-at stays absolute on create')
       assert.equal(createdVariants.get('VAR-PRICE-001-M')?.compare_at_price, '1200.00', 'compare-at stays absolute on create')
 
@@ -503,8 +504,8 @@ test(
       const pricePush1 = await shopify.pushProductPriceToShopify(pA)
       assert.equal(pricePush1.ok, true, `price push failed: ${pricePush1.errors.join('; ')}`)
       assert.equal(pricePush1.updated, 2, 'both variants matched by SKU')
-      assert.equal(mock.product(listingA).variants.find((v) => v.sku === 'VAR-PRICE-001-S')?.price, '818.00')
-      assert.equal(mock.product(listingA).variants.find((v) => v.sku === 'VAR-PRICE-001-M')?.price, '1018.00')
+      assert.equal(mock.product(listingA).variants.find((v) => v.sku === 'VAR-PRICE-001-S')?.price, '824.00')
+      assert.equal(mock.product(listingA).variants.find((v) => v.sku === 'VAR-PRICE-001-M')?.price, '1030.00')
 
       // ── 3. Repeated sync must not add the amount again ──────────────────
       const pricePush2 = await shopify.pushProductPriceToShopify(pA)
@@ -515,14 +516,19 @@ test(
       assert.equal(pull.ok, true, `pull failed: ${pull.errors.join('; ')}`)
       assert.deepEqual(
         mock.product(listingA).variants.map((v) => [v.sku, v.price]),
-        [['VAR-PRICE-001-S', '818.00'], ['VAR-PRICE-001-M', '1018.00']],
-        'still base + add-on after repeated pushes and an inbound pull',
+        [['VAR-PRICE-001-S', '824.00'], ['VAR-PRICE-001-M', '1030.00']],
+        'still base + add-on × 1.03 after repeated pushes and an inbound pull',
       )
       const rowsAfter = await db.select().from(s.productVariants).where(eq(s.productVariants.productId, pA))
       assert.deepEqual(
         rowsAfter.map((v) => [v.sku, Number(v.sellingPrice)]).sort(),
         [['VAR-PRICE-001-M', 400], ['VAR-PRICE-001-S', 200]],
-        'the pull never rewrites the stored add-ons',
+        'the pull preserves the stored legacy selling_price deltas',
+      )
+      assert.deepEqual(
+        rowsAfter.map((v) => [v.sku, v.priceAdjustment]).sort(),
+        [['VAR-PRICE-001-M', null], ['VAR-PRICE-001-S', null]],
+        'and does not invent a dedicated add-on column value for legacy rows',
       )
       const [productAfterPull] = await db.select().from(s.products).where(eq(s.products.id, pA))
       assert.equal(Number(productAfterPull.sellingPrice), 618, 'the base survives the pull')
@@ -531,21 +537,21 @@ test(
       await db.update(s.products).set({ sellingPrice: 700 }).where(eq(s.products.id, pA))
       const pricePush3 = await shopify.pushProductPriceToShopify(pA)
       assert.equal(pricePush3.ok, true, pricePush3.errors.join('; '))
-      assert.equal(mock.product(listingA).variants.find((v) => v.sku === 'VAR-PRICE-001-S')?.price, '900.00', 'new base 700 + 200 → 900')
-      assert.equal(mock.product(listingA).variants.find((v) => v.sku === 'VAR-PRICE-001-M')?.price, '1100.00', 'new base 700 + 400 → 1100')
+      assert.equal(mock.product(listingA).variants.find((v) => v.sku === 'VAR-PRICE-001-S')?.price, '906.00', 'new base 700 + 200 × 1.03 → 906')
+      assert.equal(mock.product(listingA).variants.find((v) => v.sku === 'VAR-PRICE-001-M')?.price, '1112.00', 'new base 700 + 400 × 1.03 → 1112')
       const push3 = await shopify.pushProductsToShopify([pA])
       assert.equal(push3.ok, true, push3.errors.join('; '))
       const variantPut = mock.calls.filter((c) => c.method === 'PUT' && c.path === `products/${listingA}`).pop()
       assert.ok(variantPut, 'the content push sends the options/variants PUT')
       const putBySku = new Map<string, any>(variantPut.body.product.variants.map((v: any): [string, any] => [String(v.sku), v]))
-      assert.equal(putBySku.get('VAR-PRICE-001-S')?.price, '900.00', 'the update push carries base + add-on too')
-      assert.equal(putBySku.get('VAR-PRICE-001-M')?.price, '1100.00')
+      assert.equal(putBySku.get('VAR-PRICE-001-S')?.price, '906.00', 'the update push carries base + add-on × 1.03 too')
+      assert.equal(putBySku.get('VAR-PRICE-001-M')?.price, '1112.00')
       assert.equal(putBySku.get('VAR-PRICE-001-S')?.compare_at_price, '900.00', 'compare-at is never base + compare-at')
       const rowsAfterReprice = await db.select().from(s.productVariants).where(eq(s.productVariants.productId, pA))
       assert.deepEqual(
         rowsAfterReprice.map((v) => Number(v.sellingPrice)).sort((a, b) => a - b),
         [200, 400],
-        'the reprice never touches the stored add-ons',
+        'a product-only reprice push never touches the stored variant selling prices or add-ons',
       )
 
       // ── 5. Flat single-variant product: the base alone, never doubled ───
@@ -663,7 +669,7 @@ test(
         title: 'S',
         optionValues: ['S'],
         sku: 'VAR-PRICE-DELTA-S',
-        sellingPrice: 818,
+        sellingPrice: 824,
         priceAdjustment: 200,
         stock: 1,
         status: 'active',
@@ -672,7 +678,7 @@ test(
       assert.equal(pushD.ok, true, `durable add-on push failed: ${pushD.errors.join('; ')}`)
       const [listedD] = await db.select().from(s.products).where(eq(s.products.id, pD))
       const listingD = Number(listedD.shopifyId)
-      assert.equal(mock.product(listingD).variants[0].price, '818.00', 'effective price is the price pushed, once')
+      assert.equal(mock.product(listingD).variants[0].price, '824.00', 'effective GST-inclusive price is the price pushed, once')
 
       // The two-way mirror used to copy 818 back into products.selling_price,
       // so the next push displayed/pushed 1018 and compounded every 10 minutes.
@@ -683,16 +689,70 @@ test(
       const [variantAfterMirror] = await db.select().from(s.productVariants).where(eq(s.productVariants.id, variantD))
       assert.equal(Number(variantAfterMirror.priceAdjustment), 200, 'the add-on survives the mirror')
 
+      // ── 8. Multi-variant silver-rate push: variants 1..n, not just the first ──
+      // The batch price list models a listing's FIRST variant, so the silver-rate
+      // push used to move variants[0] only and left the rest of a multi-variant
+      // product on the old rate until some other push path ran.
+      const pE = randomUUID()
+      await db.insert(s.products).values({
+        id: pE,
+        name: 'Multi Variant Reprice Ring',
+        sku: 'VAR-BATCH-001',
+        category: 'Rings',
+        collection: 'Rings',
+        gst: 3,
+        netWeight: 10,
+        makingCharge: 0,
+        stock: 3,
+        shopifyStatus: 'not-listed',
+        status: 'active',
+        trackInventory: true,
+        chargeOnTax: true,
+        sellingPrice: 618,
+        options: [{ name: 'Size', values: ['S', 'M', 'L'] }],
+        createdAt: '2026-12-01',
+      })
+      await db.insert(s.productVariants).values([
+        { id: randomUUID(), productId: pE, title: 'S', optionValues: ['S'], sku: 'VAR-BATCH-001-S', sellingPrice: 818, priceAdjustment: 100, stock: 1, status: 'active' },
+        { id: randomUUID(), productId: pE, title: 'M', optionValues: ['M'], sku: 'VAR-BATCH-001-M', sellingPrice: 818, priceAdjustment: 200, stock: 1, status: 'active' },
+        { id: randomUUID(), productId: pE, title: 'L', optionValues: ['L'], sku: 'VAR-BATCH-001-L', sellingPrice: 818, priceAdjustment: 300, stock: 1, status: 'active' },
+      ])
+      const pushE = await shopify.pushProductsToShopify([pE])
+      assert.equal(pushE.ok, true, `multi-variant create push failed: ${pushE.errors.join('; ')}`)
+      const [listedE] = await db.select().from(s.products).where(eq(s.products.id, pE))
+      const listingE = Number(listedE.shopifyId)
+      assert.deepEqual(
+        mock.product(listingE).variants.map((v) => [v.sku, v.price]),
+        [['VAR-BATCH-001-S', '721.00'], ['VAR-BATCH-001-M', '824.00'], ['VAR-BATCH-001-L', '927.00']],
+        'create push: base 618 + each add-on × 1.03 (100/200/300 → 721/824/927)',
+      )
+
       // A real rate change recomputes the GST-inclusive base to ₹2,060
       // (10 g × ₹200 × 1.03) and rebuilds the variant's effective price above
-      // it — +₹200, not +₹818.
+      // it — +₹200 × 1.03, not +₹818.
       const repriced = await shopify.applySilverRate(200, { source: 'manual' })
       assert.ok(repriced.affected >= 1, `the rate change must reprice our new product: ${JSON.stringify(repriced)}`)
       const [afterReprice] = await db.select().from(s.products).where(eq(s.products.id, pD))
       assert.equal(Number(afterReprice.sellingPrice), 2060, 'the new GST-inclusive base comes from the new rate')
       const [variantAfterReprice] = await db.select().from(s.productVariants).where(eq(s.productVariants.id, variantD))
       assert.equal(Number(variantAfterReprice.priceAdjustment), 200, 'the durable delta is unchanged')
-      assert.equal(Number(variantAfterReprice.sellingPrice), 2260, 'effective = new base + add-on')
+      assert.equal(Number(variantAfterReprice.sellingPrice), 2266, 'effective = new base + add-on × 1.03')
+
+      // The same rate change must reach EVERY variant of the multi-variant
+      // listing: 2,060 + 100/200/300 × 1.03 = 2,163 / 2,266 / 2,369.
+      assert.deepEqual(
+        mock.product(listingE).variants.map((v) => [v.sku, v.price]),
+        [['VAR-BATCH-001-S', '2163.00'], ['VAR-BATCH-001-M', '2266.00'], ['VAR-BATCH-001-L', '2369.00']],
+        'the silver-rate push reprices variants 1..n, not just the first variant',
+      )
+      const variantsAfterE = await db.select().from(s.productVariants).where(eq(s.productVariants.productId, pE))
+      assert.deepEqual(
+        variantsAfterE
+          .map((v) => [v.sku, Number(v.priceAdjustment), Number(v.sellingPrice)])
+          .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+        [['VAR-BATCH-001-L', 300, 2369], ['VAR-BATCH-001-M', 200, 2266], ['VAR-BATCH-001-S', 100, 2163]],
+        'the ex-GST add-ons never drift and each effective price is rebuilt on the new base',
+      )
 
       assert.deepEqual(mock.unmatched, [], 'every Admin API endpoint the pushes touch is modelled by the mock')
     } finally {

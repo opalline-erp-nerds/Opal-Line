@@ -8,10 +8,14 @@ import {
   Download,
   ExternalLink,
   FileText,
+  Link2,
+  Loader2,
   Mail,
   MessageCircle,
   Pencil,
   Printer,
+  Receipt,
+  RefreshCw,
   ShieldCheck,
   ShoppingBag,
   Trash2,
@@ -22,6 +26,7 @@ import { Button } from '@/components/ui/button'
 import { InvoiceReturnDialog } from '@/components/invoice-return-dialog'
 import { PrintTemplatePicker } from '@/components/print-template-picker'
 import { printDocument, mergePrintConfig, invoicePrintDoc } from '@/lib/printTemplate'
+import { printInvoiceThermalReceipt } from '@/lib/thermalReceipt'
 import { printTemplatesApi } from '@/lib/api'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -34,6 +39,7 @@ import { formatCurrency, formatDateTime, formatWeight } from '@/lib/format'
 import {
   displayInvoiceLines,
   hasRealRazorpayPayment,
+  invoiceBalanceDue as invoiceDue,
   invoicePaymentState,
   isRazorpayPaymentId,
   lineMoney,
@@ -44,6 +50,16 @@ import {
 
 /** Every rupee on this screen uses the same two-decimal convention as print. */
 const rupees = (value: number | null | undefined) => formatCurrency(value, { decimals: true })
+
+/** Only a real unsettled state may offer a new check/create action. */
+function isUnsettledInvoice(invoice: Invoice): boolean {
+  const state = invoicePaymentState(invoice)
+  return state === 'pending' || state === 'partial' || state === 'failed'
+}
+
+// `invoiceDue` is the shared backend-dues rule from lib/invoicePresentation
+// (imported above), so this screen, the payment link and the thermal receipt
+// all read the same collected/owed figures.
 
 /**
  * Header badge: the real stored payment state, never a hard-coded PAID.
@@ -199,6 +215,8 @@ export function InvoiceItemsCard({ invoice }: { invoice: Invoice }) {
                       <div>
                         <p className="font-medium text-foreground">{item.product}</p>
                         <p className="text-[10.5px] text-muted-foreground">{item.sku}</p>
+                        {item.huid ? <p className="text-[10.5px] text-muted-foreground">HUID {item.huid}</p> : null}
+                        {Number(item.discount) > 0 ? <p className="text-[10.5px] text-muted-foreground">Discount {rupees(Number(item.discount))}</p> : null}
                       </div>
                     </div>
                   </TableCell>
@@ -235,6 +253,7 @@ export default function InvoiceDetailPage() {
   const [loading, setLoading] = useState(true)
   const [refunding, setRefunding] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [paymentBusy, setPaymentBusy] = useState<'create' | 'sync' | null>(null)
   const [waSending, setWaSending] = useState(false)
   const [emailSending, setEmailSending] = useState(false)
   // Auto UPI QR for printables (from Settings UPI ID); null = hidden.
@@ -287,6 +306,55 @@ export default function InvoiceDetailPage() {
     return () => { cancelled = true }
   }, [id])
 
+  const reloadInvoice = async () => {
+    if (!id) return
+    const fresh = await dbApi.getInvoiceById(id)
+    // Reload from the server: a sync may have changed paymentStatus, paymentId
+    // and the document status in one transaction.
+    if (fresh) setInvoice(fresh)
+  }
+
+  const createPaymentLink = async () => {
+    if (!invoice || !isUnsettledInvoice(invoice)) return
+    setPaymentBusy('create')
+    try {
+      const payments = await dbApi.getPayments()
+      const amount = invoiceDue(invoice, payments)
+      if (amount <= 0) {
+        toast.info('No outstanding balance remains on this invoice')
+        await reloadInvoice()
+        return
+      }
+      const link = await dbApi.createPaymentLink(invoice.customer, amount, invoice.number)
+      window.open(link.url, '_blank', 'noopener')
+      toast.success('Payment link created — check its status after payment')
+      await reloadInvoice()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Payment link failed')
+    } finally {
+      setPaymentBusy(null)
+    }
+  }
+
+  const syncPaymentLink = async () => {
+    if (!invoice?.paymentLinkId) return
+    setPaymentBusy('sync')
+    try {
+      const result = await dbApi.syncPaymentLink(invoice.paymentLinkId)
+      if (result.paid) {
+        const recorded = result.reconciled.some((item) => item.ok && !item.duplicate)
+        toast.success(recorded ? 'Payment captured — invoice updated' : 'Payment was already recorded')
+      } else {
+        toast.info(`Payment is still ${result.status || 'unpaid'}`)
+      }
+      await reloadInvoice()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not check payment status')
+    } finally {
+      setPaymentBusy(null)
+    }
+  }
+
   // Fetch the UPI QR once the invoice total is known; silently absent when
   // no UPI ID is configured in Settings.
   useEffect(() => {
@@ -335,6 +403,7 @@ export default function InvoiceDetailPage() {
         businessAddress: settings?.address || invoice.businessAddress || null,
         businessPhone: settings?.phone || invoice.businessPhone || null,
         businessEmail: settings?.email || invoice.businessEmail || null,
+        purity: settings?.defaultPurity ?? null,
       },
     })
     // An explicit config comes from the saved-template picker; otherwise the
@@ -456,6 +525,25 @@ export default function InvoiceDetailPage() {
             <PrintTemplatePicker docType="invoice" onSelect={(config) => printInvoice(config)} />
             <Button variant="outline" size="sm" onClick={() => printInvoice()}><Printer className="h-3.5 w-3.5" /> Print</Button>
             <Button variant="outline" size="sm" onClick={() => printInvoice({ mode: 'pdf' })}><Download className="h-3.5 w-3.5" /> Save as PDF</Button>
+            {/* Extra option beside the A4 invoice: the 80mm thermal roll. The
+                standard Print / Save as PDF above stays the default. */}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void printInvoiceThermalReceipt(invoice, { settings })}
+            >
+              <Receipt className="h-3.5 w-3.5" /> Thermal Print (80mm)
+            </Button>
+            {isUnsettledInvoice(invoice) && !invoice.paymentLinkId ? (
+              <Button variant="outline" size="sm" onClick={() => void createPaymentLink()} disabled={paymentBusy !== null}>
+                {paymentBusy === 'create' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Link2 className="h-3.5 w-3.5" />} Payment Link
+              </Button>
+            ) : null}
+            {isUnsettledInvoice(invoice) && invoice.paymentLinkId ? (
+              <Button variant="outline" size="sm" onClick={() => void syncPaymentLink()} disabled={paymentBusy !== null} title="Check the live Razorpay payment status">
+                {paymentBusy === 'sync' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />} Sync Payment
+              </Button>
+            ) : null}
             <Button variant="outline" size="sm" onClick={emailInvoice} disabled={emailSending}><Mail className="h-3.5 w-3.5" /> {emailSending ? 'Sending…' : 'Email'}</Button>
             {invoice.customerPhone ? (
               <Button variant="outline" size="sm" onClick={sendWhatsAppInvoice} disabled={waSending}><MessageCircle className="h-3.5 w-3.5" /> {waSending ? 'Sending…' : 'Send WhatsApp'}</Button>

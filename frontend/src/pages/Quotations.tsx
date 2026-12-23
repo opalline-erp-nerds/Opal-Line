@@ -36,6 +36,7 @@ import { useSilverRate } from '@/lib/silver-rate-context'
 import { productHasVariants, productVariants, variantAddOn, variantLabel } from '@/lib/productVariants'
 import {
   parseQuotationQty,
+  quotationFixedRateFromAmount,
   quotationLineAmount,
   quotationLineIssues,
   quotationLineWeight,
@@ -99,7 +100,7 @@ interface ItemForm {
   silverRate: string
   makingCharge: string
   pieceRate: string
-  /** GST-inclusive variant "Add to price (₹)" snapshotted from the picked row. */
+  /** EX-GST variant "Add to price (₹)" snapshotted from the picked row. */
   priceAdjustment: string
   /** Chosen explicitly via the "custom line" option — no catalogue SKU. */
   custom: boolean
@@ -384,19 +385,18 @@ export default function QuotationsPage() {
             const weightTotal = Number(it.weight ?? 0)
             const perPiece = qty > 0 ? Math.round((weightTotal / qty) * 1000) / 1000 : 0
             // Piece-rate lines are stored with every rate component zeroed and
-            // amount = (fixed + addOn) × qty ÷ 1.03 (applyPieceRateItems).
-            // Recover the catalogue fixed rate — NEVER amount/qty, which would
-            // bake the GST-inclusive add-on into the base and add it twice on
-            // re-save. The stored amount is only the fallback for a delisted SKU.
+            // amount = fixed × qty ÷ 1.03 + addOn × qty (applyPieceRateItems).
+            // Recover the catalogue fixed rate by INVERTING that formula — never
+            // amount/qty (which bakes the add-on into the base) and never
+            // × (1 + document gst), because the fixed ₹/pc is always 3%-inclusive
+            // whatever GST rate the quotation carries. The stored amount is only
+            // the fallback for a delisted SKU.
             const pieceShaped =
               !weightTotal && !Number(it.silverRate ?? 0) && !Number(it.makingCharge ?? 0) && Number(it.amount ?? 0) > 0
             const addOn = Math.max(0, Number(it.priceAdjustment) || 0)
             const pieceProduct = products.find((p) => p.sku.trim().toLowerCase() === it.sku?.trim().toLowerCase())
             const catalogueFixed = Number(pieceProduct?.fixedPieceRate) > 0 ? Number(pieceProduct?.fixedPieceRate) : 0
-            const gst = Number(q.gst ?? 3) || 0
-            const fallbackFixed = addOn > 0
-              ? Math.max(0, round2((Number(it.amount) / qty) * (1 + gst / 100) - addOn))
-              : round2(Number(it.amount) / qty)
+            const fallbackFixed = quotationFixedRateFromAmount(Number(it.amount) || 0, qty, addOn)
             const rateSeed = (v: number | null | undefined) =>
               Number(v) > 0 ? String(v) : ratePerGram > 0 ? String(ratePerGram) : ''
             return {
@@ -525,8 +525,8 @@ export default function QuotationsPage() {
         silverRate: piece ? 0 : Number(it.silverRate) || 0,
         makingCharge: piece ? 0 : Number(it.makingCharge) || 0,
         amount: quotationLineAmount(toLineInput(it, qty)),
-        // Durable GST-inclusive delta. The server snapshots it on the line and
-        // backs it out of the taxable amount once — no double count on reopen.
+        // Durable EX-GST delta. The server snapshots it on the line and adds
+        // it directly to the taxable amount once — no double count on reopen.
         priceAdjustment: Number(it.priceAdjustment) || 0,
       })
     })
@@ -1082,7 +1082,7 @@ export default function QuotationsPage() {
                         autoComplete="off"
                       />
                       {addOn > 0 ? (
-                        <span className="mt-0.5 block text-[10px] font-semibold text-violet-700">+₹{addOn} variant add-on (GST inclusive)</span>
+                        <span className="mt-0.5 block text-[10px] font-semibold text-violet-700">+₹{addOn} variant add-on (ex-GST)</span>
                       ) : null}
                       {showDropdown && (
                         <div className="absolute z-20 mt-1 max-h-44 w-full overflow-auto rounded-md border border-border/60 bg-card p-1 shadow-md">
@@ -1183,8 +1183,8 @@ export default function QuotationsPage() {
                       <div className="flex items-center gap-3 text-xs text-muted-foreground">
                         <span className="font-semibold text-foreground">
                           Line ({piece
-                            ? `(₹${Number(it.pieceRate)}${addOn > 0 ? ` + ₹${addOn}` : ''}) × ${parseQuotationQty(it.qty) ?? 0} ÷ 1.03`
-                            : `${totalWeightOf(it, parseQuotationQty(it.qty) ?? 0)}g × (rate + making)${addOn > 0 ? ` + ${parseQuotationQty(it.qty) ?? 0} × ₹${addOn} ÷ 1.03` : ''}`}): {formatCurrency(lineTotal)}
+                            ? `(₹${Number(it.pieceRate)} ÷ 1.03${addOn > 0 ? ` + ₹${addOn}` : ''}) × ${parseQuotationQty(it.qty) ?? 0}`
+                            : `${totalWeightOf(it, parseQuotationQty(it.qty) ?? 0)}g × (rate + making)${addOn > 0 ? ` + ${parseQuotationQty(it.qty) ?? 0} × ₹${addOn} ex-GST` : ''}`}): {formatCurrency(lineTotal)}
                         </span>
                       </div>
                       {items.length > 1 && (
@@ -1197,9 +1197,9 @@ export default function QuotationsPage() {
                 )
               })}
               <p className="text-[11px] text-muted-foreground">
-                Amount = net wt × qty × (rate ₹/g + making ₹/g), plus a picked variant's GST-INCLUSIVE add-on backed out
-                as add-on × qty ÷ 1.03. Piece Rate products bill (fixed + add-on) × qty ÷ 1.03; the header's 3% GST puts
-                the add-on back exactly once. {ratePerGram > 0 ? `Managed silver rate: ₹${ratePerGram}/g.` : 'Silver rate not loaded yet — set it in Silver Rate Management.'}
+                Amount = net wt × qty × (rate ₹/g + making ₹/g), plus a picked variant's EX-GST add-on
+                (add-on × qty) added directly to the taxable subtotal. Piece Rate products bill fixed × qty ÷ 1.03 +
+                add-on × qty; the header's GST is charged on top of that subtotal. {ratePerGram > 0 ? `Managed silver rate: ₹${ratePerGram}/g.` : 'Silver rate not loaded yet — set it in Silver Rate Management.'}
               </p>
             </div>
 
@@ -1271,7 +1271,7 @@ export default function QuotationsPage() {
                     <div key={it.id ?? i} className="flex justify-between text-xs">
                       <span>
                         {it.product || it.sku} × {it.qty}{it.weight ? ` · ${it.weight}g` : ''}
-                        {Number(it.priceAdjustment) > 0 ? ` · +₹${it.priceAdjustment} add-on` : ''}
+                        {Number(it.priceAdjustment) > 0 ? ` · +₹${it.priceAdjustment} ex-GST add-on` : ''}
                       </span>
                       <span className="tabular-nums">{formatCurrency(it.amount)}</span>
                     </div>

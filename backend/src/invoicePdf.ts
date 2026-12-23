@@ -270,67 +270,55 @@ export async function createPDFBuffer(data: InvoiceData): Promise<Buffer> {
     const T = { body: 9, money: 9, head: 8, name: 9.5, sub: 7 }
     const PAD = 8 // inner padding for every table cell
 
-    // ══════════════════════════════════════════════════════════════
-    // HEADER — Dark banner with business name
-    // ══════════════════════════════════════════════════════════════
-    drawRoundedRect(doc, left, 24, contentW, 50, 4, COLORS.headerBg)
-    doc.fontSize(20).font('Helvetica-Bold').fillColor(COLORS.headerText)
-      .text(data.businessName, left + 16, 31, { width: contentW - 32 })
-    doc.fontSize(8.5).font('Helvetica').fillColor('#a0aec0')
-      .text(`${data.businessAddress}`, left + 16, 52, { width: contentW - 32 })
-    doc.fontSize(8).fillColor('#a0aec0')
-      .text(`GSTIN: ${data.businessGstin}  |  State: ${data.businessState} (${data.businessStateCode})  |  Ph: ${data.businessPhone}  |  ${data.businessEmail}`, left + 16, 63, { width: contentW - 32 })
+    // Classic tax-invoice header: company block, then billed-to / shipped-to
+    // beside the invoice number, date, payment and mode.
+    doc.rect(left, 24, contentW, 742).lineWidth(0.8).stroke('#222222')
+    doc.fontSize(16).font('Helvetica-Bold').fillColor('#111111')
+      .text(data.businessName, left + 10, 32, { width: contentW - 20, align: 'center' })
+    doc.fontSize(8).font('Helvetica').fillColor('#333333')
+      .text(data.businessAddress || '', left + 10, 52, { width: contentW - 20, align: 'center' })
+    doc.text(`Contact: ${[data.businessPhone, data.businessEmail].filter(Boolean).join(' · ')}`, left + 10, 63, { width: contentW - 20, align: 'center' })
+    doc.font('Helvetica-Bold').text(`GSTIN: ${data.businessGstin}`, left + 10, 74, { width: contentW - 20, align: 'center' })
+    doc.font('Helvetica').fontSize(8).text('TAX INVOICE', left + 10, 86, { width: contentW - 20, align: 'center' })
 
-    doc.y = 84
+    const billY = 102
+    const partyW = contentW * 0.62
+    doc.rect(left + 8, billY, contentW - 16, 118).lineWidth(0.6).stroke('#222222')
+    doc.moveTo(left + 8 + partyW, billY).lineTo(left + 8 + partyW, billY + 118).stroke('#222222')
 
-    // ══════════════════════════════════════════════════════════════
-    // TAX INVOICE badge + Invoice details
-    // ══════════════════════════════════════════════════════════════
-    // Badge
-    drawRoundedRect(doc, right - 116, 84, 116, 23, 3, COLORS.accent)
-    doc.fontSize(10.5).font('Helvetica-Bold').fillColor(COLORS.primary)
-      .text('TAX INVOICE', right - 116, 89, { width: 116, align: 'center', lineBreak: false })
+    const partyLines = [
+      data.customerName,
+      data.customerAddress || '',
+      data.customerPhone ? `Contact: ${data.customerPhone}` : '',
+      data.customerEmail || '',
+      data.customerGstin ? `GSTIN: ${data.customerGstin}` : '',
+      data.customerState ? `State: ${data.customerState}${data.customerStateCode ? `-${data.customerStateCode}` : ''}` : '',
+    ].filter(Boolean)
 
-    // Invoice info
-    doc.fontSize(9.5).font('Helvetica').fillColor(COLORS.text)
-    const infoY = 116
-    doc.font('Helvetica-Bold').text('Invoice No:', left, infoY)
-    doc.font('Helvetica').text(` ${data.invoiceNumber}`, left + 64, infoY)
-    doc.font('Helvetica-Bold').text('Date:', left + 220, infoY)
-    doc.font('Helvetica').text(` ${data.date}`, left + 245, infoY)
-
-    doc.font('Helvetica-Bold').text('Payment:', left, infoY + 15)
-    doc.font('Helvetica').text(` ${data.paymentMethod} (${data.paymentStatus})`, left + 54, infoY + 15)
-    if (data.shopifyOrder) {
-      doc.font('Helvetica-Bold').text('Order:', left + 220, infoY + 15)
-      doc.font('Helvetica').text(` ${data.shopifyOrder}`, left + 245, infoY + 15)
+    const drawParty = (title: string, y: number) => {
+      doc.fontSize(8).font('Helvetica-Bold').fillColor('#111111').text(title, left + 14, y, { width: partyW - 16 })
+      doc.font('Helvetica').fontSize(8)
+      partyLines.forEach((line, i) => {
+        doc.text(line, left + 14, y + 12 + i * 10, { width: partyW - 16, lineBreak: false })
+      })
     }
+    drawParty('Details of Receiver | Billed to:', billY + 6)
+    drawParty('Details of Consignee | Shipped to:', billY + 62)
 
-    doc.y = infoY + 36
+    const metaX = left + 16 + partyW
+    const meta = [
+      ['Invoice No', data.invoiceNumber],
+      ['Date', data.date],
+      ['Payment', data.paymentStatus],
+      ['Mode', data.paymentMethod || '—'],
+      ...(data.shopifyOrder ? [['Order', data.shopifyOrder]] : []),
+    ]
+    meta.forEach((row, i) => {
+      doc.font('Helvetica').fontSize(8).fillColor('#111111').text(row[0], metaX, billY + 10 + i * 16, { width: 62, lineBreak: false })
+      doc.font('Helvetica-Bold').text(`: ${row[1]}`, metaX + 62, billY + 10 + i * 16, { width: contentW - partyW - 90, lineBreak: false })
+    })
 
-    // ══════════════════════════════════════════════════════════════
-    // BILL TO / SHIP TO
-    // ══════════════════════════════════════════════════════════════
-    const billY = doc.y
-    drawRoundedRect(doc, left, billY, contentW, 52, 3, COLORS.lightBg)
-
-    doc.fontSize(7).font('Helvetica-Bold').fillColor(COLORS.muted)
-      .text('BILL TO', left + 10, billY + 6)
-    doc.fontSize(9).font('Helvetica-Bold').fillColor(COLORS.text)
-      .text(data.customerName, left + 10, billY + 18, { width: 200 })
-    doc.fontSize(8).font('Helvetica').fillColor(COLORS.muted)
-    let custDetails = ''
-    if (data.customerPhone) custDetails += data.customerPhone
-    if (data.customerEmail) custDetails += (custDetails ? '  |  ' : '') + data.customerEmail
-    if (custDetails) doc.text(custDetails, left + 10, billY + 32, { width: 200 })
-    if (data.customerGstin) doc.text(`GSTIN: ${data.customerGstin}`, left + 10, billY + 44, { width: 200 })
-
-    doc.fontSize(7).font('Helvetica-Bold').fillColor(COLORS.muted)
-      .text('STATE', left + 300, billY + 6)
-    doc.fontSize(8).font('Helvetica').fillColor(COLORS.text)
-      .text(`${data.customerState} (${data.customerStateCode})`, left + 300, billY + 18)
-
-    doc.y = billY + 60
+    doc.y = billY + 128
 
     // ══════════════════════════════════════════════════════════════
     // ITEMS TABLE

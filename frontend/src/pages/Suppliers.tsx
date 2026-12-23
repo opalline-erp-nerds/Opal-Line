@@ -2,7 +2,7 @@ import { toast, confirmDialog } from '@/components/ui/confirm'
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
 import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import type { ColumnDef } from '@/lib/table'
-import { BookOpen, Building2, CheckCircle2, Loader2, MapPin, Pencil, Phone, Plus, Search, Trash2, User, XCircle } from 'lucide-react'
+import { BookOpen, Building2, CheckCircle2, Eye, Loader2, MapPin, Pencil, Phone, Plus, Search, Trash2, User, XCircle } from 'lucide-react'
 import { PageHeader } from '@/components/ui/page-header'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -12,14 +12,18 @@ import { Textarea } from '@/components/ui/textarea'
 import { Select } from '@/components/ui/select'
 import { Badge } from '@/components/ui/badge'
 import { DataTable } from '@/components/ui/data-table'
+import { SearchableSelect } from '@/components/ui/searchable-select'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { DialogFooter } from '@/components/ui/dialog'
 import { AppDialog } from '@/components/ui/app-dialog'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import { useAuth } from '@/auth/auth-context'
 import { dbApi } from '@/lib/api'
-import type { Supplier, SupplierBalance, SupplierLedger, SupplierSummary } from '@/types'
-import { formatCurrency, formatDate } from '@/lib/format'
+import type { PurchaseInvoiceDetail, Supplier, SupplierBalance, SupplierLedger, SupplierPurchases, SupplierViewPayment, SupplierViewPurchaseLine, SupplierViewReturnLine, SupplierSummary } from '@/types'
+import { exportCsv } from '@/lib/export'
+import { exportHtmlPdf } from '@/lib/printTemplate'
+import { formatCurrency, formatDate, formatWeight } from '@/lib/format'
 import { initials } from '@/lib/utils'
 
 type Panel = 'entry' | 'list' | 'ledger' | 'summary'
@@ -504,9 +508,16 @@ function LedgerPanel() {
 }
 
 function SummaryPanel() {
+  const { hasPagePermission } = useAuth()
+  const canPay = hasPagePermission('/suppliers/summary', 'edit')
   const [data, setData] = useState<SupplierSummary | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [supplierId, setSupplierId] = useState('')
+  const [viewFor, setViewFor] = useState<SupplierBalance | null>(null)
+  const [viewData, setViewData] = useState<SupplierPurchases | null>(null)
+  const [viewLoading, setViewLoading] = useState(false)
+  const [viewError, setViewError] = useState('')
 
   useEffect(() => {
     let cancelled = false
@@ -523,6 +534,28 @@ function SummaryPanel() {
     return () => { cancelled = true }
   }, [])
 
+  const selected = useMemo(
+    () => (supplierId ? data?.suppliers.find((row) => row.id === supplierId) ?? null : null),
+    [data, supplierId],
+  )
+  const rows = selected ? [selected] : (data?.suppliers ?? [])
+
+  const openView = useCallback(async (supplier: SupplierBalance) => {
+    setViewFor(supplier)
+    setViewData(null)
+    setViewError('')
+    setViewLoading(true)
+    try {
+      setViewData(await dbApi.getSupplierPurchases(supplier.id))
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not load supplier bills'
+      setViewError(message)
+      toast.error(message)
+    } finally {
+      setViewLoading(false)
+    }
+  }, [])
+
   const columns = useMemo<ColumnDef<SupplierBalance>[]>(() => [
     { accessorKey: 'name', header: 'Supplier' },
     { accessorKey: 'invoiceCount', header: 'Bills', meta: { align: 'right' as const } },
@@ -531,25 +564,576 @@ function SummaryPanel() {
     { accessorKey: 'credits', header: 'Returns', meta: { align: 'right' as const }, cell: ({ row }) => <span className="tabular-nums">{formatCurrency(row.original.credits)}</span> },
     { accessorKey: 'outstanding', header: 'Outstanding', meta: { align: 'right' as const }, cell: ({ row }) => <span className="font-semibold tabular-nums">{formatCurrency(row.original.outstanding)}</span> },
     { id: 'status', header: 'Status', cell: ({ row }) => <Badge variant={row.original.status === 'active' ? 'success' : 'muted'} dot>{row.original.status}</Badge> },
-  ], [])
+    {
+      id: 'view',
+      header: 'View',
+      meta: { align: 'right' as const },
+      cell: ({ row }) => (
+        <Button variant="outline" size="sm" onClick={() => void openView(row.original)}>
+          <Eye className="h-3.5 w-3.5" /> View
+        </Button>
+      ),
+    },
+  ], [openView])
+
+  const supplierOptions = useMemo(
+    () => (data?.suppliers ?? []).map((row) => ({
+      value: row.id,
+      label: row.name,
+      keywords: `${row.contact} ${row.phone} ${row.city} ${row.gstin ?? ''}`,
+    })),
+    [data],
+  )
 
   return (
     <>
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-        <MiniCard icon={Building2} label="Suppliers" value={String(data?.supplierCount ?? 0)} tint="bg-primary-50 text-primary-700" />
-        <MiniCard icon={Building2} label="Active" value={String(data?.activeCount ?? 0)} tint="bg-success-50 text-success-700" />
-        <MiniCard icon={Building2} label="Purchase" value={formatCurrency(data?.invoicedTotal ?? 0)} tint="bg-primary-50 text-primary-700" />
-        <MiniCard icon={Building2} label="Paid" value={formatCurrency(data?.paid ?? 0)} tint="bg-success-50 text-success-700" />
-        <MiniCard icon={Building2} label="Returns" value={formatCurrency(data?.credits ?? 0)} tint="bg-info-50 text-info-700" />
-        <MiniCard icon={Building2} label="Outstanding" value={formatCurrency(data?.outstanding ?? 0)} tint="bg-warning-50 text-warning-700" />
+        <MiniCard icon={Building2} label={selected ? 'Bills' : 'Suppliers'} value={String(selected ? selected.invoiceCount : (data?.supplierCount ?? 0))} tint="bg-primary-50 text-primary-700" />
+        <MiniCard icon={Building2} label={selected ? 'Status' : 'Active'} value={selected ? selected.status : String(data?.activeCount ?? 0)} tint="bg-success-50 text-success-700" />
+        <MiniCard icon={Building2} label="Purchase" value={formatCurrency(selected ? selected.invoicedTotal : (data?.invoicedTotal ?? 0))} tint="bg-primary-50 text-primary-700" />
+        <MiniCard icon={Building2} label="Paid" value={formatCurrency(selected ? selected.paid : (data?.paid ?? 0))} tint="bg-success-50 text-success-700" />
+        <MiniCard icon={Building2} label="Returns" value={formatCurrency(selected ? selected.credits : (data?.credits ?? 0))} tint="bg-info-50 text-info-700" />
+        <MiniCard icon={Building2} label="Outstanding" value={formatCurrency(selected ? selected.outstanding : (data?.outstanding ?? 0))} tint="bg-warning-50 text-warning-700" />
       </div>
       <Card>
         <CardContent className="space-y-4 p-4 sm:p-5">
+          <div className="flex flex-col gap-2 sm:max-w-md">
+            <Label className="text-xs text-muted-foreground">Supplier</Label>
+            <SearchableSelect
+              options={supplierOptions}
+              value={supplierId}
+              onValueChange={setSupplierId}
+              placeholder="Search or select a supplier"
+              searchPlaceholder="Type a supplier name…"
+              emptyText="No supplier with that name"
+            />
+            {supplierId ? (
+              <Button variant="ghost" size="sm" className="self-start px-0" onClick={() => setSupplierId('')}>
+                Show all suppliers
+              </Button>
+            ) : null}
+          </div>
           {error ? <p className="text-sm text-red-600 dark:text-red-400">{error}</p> : null}
-          <DataTable columns={columns} data={data?.suppliers ?? []} loading={loading} stickyHeader emptyMessage="No suppliers found" />
+          <DataTable columns={columns} data={rows} loading={loading} stickyHeader emptyMessage="No suppliers found" />
         </CardContent>
       </Card>
+      <SupplierViewDialog
+        open={viewFor !== null}
+        supplierName={viewFor?.name ?? ''}
+        data={viewData}
+        loading={viewLoading}
+        error={viewError}
+        canPay={canPay}
+        onOpenChange={(open) => { if (!open) setViewFor(null) }}
+        onPaid={async () => {
+          if (!viewFor) return
+          const [summary, detail] = await Promise.all([
+            dbApi.getSupplierSummary(),
+            dbApi.getSupplierPurchases(viewFor.id),
+          ])
+          setData(summary)
+          setViewData(detail)
+        }}
+      />
     </>
+  )
+}
+
+function money(value: number) {
+  return formatCurrency(value, { decimals: true })
+}
+
+function gstText(line: SupplierViewPurchaseLine) {
+  if (line.igst > 0) return `IGST ${money(line.igst)}`
+  if (line.cgst > 0 || line.sgst > 0) return `CGST ${money(line.cgst)} + SGST ${money(line.sgst)}`
+  return '—'
+}
+
+function inDateRange(value: string | null, from: string, to: string) {
+  if (!from && !to) return true
+  const day = (value ?? '').slice(0, 10)
+  if (!day) return false
+  if (from && day < from) return false
+  if (to && day > to) return false
+  return true
+}
+
+function includesQuery(query: string, parts: Array<string | null | undefined>) {
+  const q = query.trim().toLowerCase()
+  if (!q) return true
+  return parts.join(' ').toLowerCase().includes(q)
+}
+
+function htmlEscape(value: string) {
+  return value.replace(/[&<>]/g, (char) => (char === '&' ? '&amp;' : char === '<' ? '&lt;' : '&gt;'))
+}
+
+function SupplierViewDialog({
+  open,
+  supplierName,
+  data,
+  loading,
+  error,
+  canPay,
+  onOpenChange,
+  onPaid,
+}: {
+  open: boolean
+  supplierName: string
+  data: SupplierPurchases | null
+  loading: boolean
+  error: string
+  canPay: boolean
+  onOpenChange: (open: boolean) => void
+  onPaid: () => Promise<void>
+}) {
+  const [tab, setTab] = useState('all')
+  const [query, setQuery] = useState('')
+  const [from, setFrom] = useState('')
+  const [to, setTo] = useState('')
+  const [payFor, setPayFor] = useState<SupplierViewPurchaseLine | null>(null)
+  const [payAmount, setPayAmount] = useState('')
+  const [payMethod, setPayMethod] = useState('bank-transfer')
+  const [paying, setPaying] = useState(false)
+  const [bill, setBill] = useState<PurchaseInvoiceDetail | null>(null)
+  const [billLoading, setBillLoading] = useState(false)
+  const [billError, setBillError] = useState('')
+
+  const purchases = useMemo(() => (data?.purchases ?? []).filter((line) => (
+    inDateRange(line.date, from, to) && includesQuery(query, [line.billNo, line.sku, line.product])
+  )), [data, from, to, query])
+  const returns = useMemo(() => (data?.returns ?? []).filter((line) => (
+    inDateRange(line.date, from, to) && includesQuery(query, [line.returnNo, line.invoiceNumber, line.sku, line.product])
+  )), [data, from, to, query])
+  const payments = useMemo(() => (data?.payments ?? []).filter((line) => (
+    inDateRange(line.date, from, to) && includesQuery(query, [line.invoiceNumber, line.reference, line.mode])
+  )), [data, from, to, query])
+
+  const openBill = async (invoiceId: string) => {
+    setBill(null)
+    setBillError('')
+    setBillLoading(true)
+    try {
+      setBill(await dbApi.getPurchaseInvoiceWithItems(invoiceId))
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Could not open the bill'
+      setBillError(message)
+      toast.error(message)
+    } finally {
+      setBillLoading(false)
+    }
+  }
+
+  const submitPayment = async () => {
+    if (!data || !payFor || paying) return
+    const amount = Number(payAmount)
+    if (!Number.isFinite(amount) || amount <= 0) {
+      toast.error('Enter a valid amount')
+      return
+    }
+    if (amount > payFor.balance + 0.01) {
+      toast.error(`This bill only has ${money(payFor.balance)} left`)
+      return
+    }
+    setPaying(true)
+    try {
+      const res = await dbApi.recordSupplierPayment({
+        supplier: data.supplier.name,
+        amount,
+        method: payMethod,
+        allocate: [payFor.invoiceId],
+      })
+      toast.success(`Payment ${res.ref} recorded. Outstanding ${formatCurrency(res.outstanding)}`)
+      setPayFor(null)
+      await onPaid()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Payment failed')
+    } finally {
+      setPaying(false)
+    }
+  }
+
+  const exportRows = () => {
+    const name = (data?.supplier.name || supplierName || 'supplier').replace(/\s+/g, '-').toLowerCase()
+    if (tab === 'returns') {
+      exportCsv(`${name}-returns.csv`, returns.map((line) => ({
+        'Return no': line.returnNo,
+        Date: line.date ? formatDate(line.date) : '',
+        Invoice: line.invoiceNumber,
+        Product: line.product,
+        SKU: line.sku,
+        Qty: line.qty,
+        Weight: line.weight,
+        Reason: '',
+        Amount: line.amount,
+        Status: line.status,
+      })))
+      return
+    }
+    if (tab === 'payments') {
+      exportCsv(`${name}-payments.csv`, payments.map((line) => ({
+        Date: line.date ? formatDate(line.date) : '',
+        Invoice: line.invoiceNumber,
+        Mode: line.mode,
+        Reference: line.reference,
+        Amount: line.amount,
+      })))
+      return
+    }
+    exportCsv(`${name}-purchases.csv`, purchases.map((line) => ({
+      'Bill no': line.billNo,
+      Date: line.date ? formatDate(line.date) : '',
+      Product: line.product,
+      SKU: line.sku,
+      Qty: line.qty,
+      'Rate/gm': line.rate,
+      Taxable: line.taxable,
+      GST: gstText(line),
+      Total: line.total,
+      'Returned qty': line.returnedQty,
+      Paid: line.paid,
+      Balance: line.balance,
+      Status: line.status,
+    })))
+  }
+
+  const exportPdf = () => {
+    if (!data) return
+    const summary = data.summary
+    const due = summary.supplierCredit
+      ? `Supplier credit ${money(Math.abs(summary.outstanding))}`
+      : `Outstanding ${money(summary.outstanding)}`
+    const body = tab === 'returns'
+      ? tableHtml(['Return no', 'Date', 'Invoice', 'Product', 'Qty', 'Weight', 'Amount'], returns.map((line) => [
+        line.returnNo, line.date ? formatDate(line.date) : '', line.invoiceNumber, line.product, String(line.qty), String(line.weight), money(line.amount),
+      ]))
+      : tab === 'payments'
+        ? tableHtml(['Date', 'Invoice', 'Mode', 'Reference', 'Amount'], payments.map((line) => [
+          line.date ? formatDate(line.date) : '', line.invoiceNumber, line.mode, line.reference, money(line.amount),
+        ]))
+        : tableHtml(['Bill', 'Product', 'Qty', 'Rate/gm', 'Taxable', 'GST', 'Total', 'Paid', 'Balance'], purchases.map((line) => [
+          line.billNo, line.product, String(line.qty), String(line.rate), money(line.taxable), gstText(line), money(line.total), money(line.paid), money(line.balance),
+        ]))
+    const html = `<!doctype html><html><head><meta charset="utf-8"><title>${htmlEscape(data.supplier.name)}</title>
+      <style>body{font-family:sans-serif;font-size:12px;color:#111}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:4px 6px;text-align:left}th{background:#f3f3f3}</style></head>
+      <body><h1>${htmlEscape(data.supplier.name)}</h1>
+      <p>${htmlEscape(data.supplier.phone || '—')} · ${htmlEscape(data.supplier.gstin || 'No GSTIN')}<br>${htmlEscape(data.supplier.address || '—')}</p>
+      <p>Purchase ${money(summary.totalPurchase)} · Return ${money(summary.totalReturn)} · Net ${money(summary.netPurchase)} · Paid ${money(summary.totalPaid)} · ${htmlEscape(due)}</p>
+      ${body}</body></html>`
+    void exportHtmlPdf(html, `${data.supplier.name} statement`)
+  }
+
+  const summary = data?.summary
+  const firstBillRow = useMemo(() => {
+    const first = new Map<string, number>()
+    purchases.forEach((line, index) => {
+      if (!first.has(line.invoiceId)) first.set(line.invoiceId, index)
+    })
+    return first
+  }, [purchases])
+
+  return (
+    <>
+      <AppDialog
+        open={open}
+        onOpenChange={onOpenChange}
+        size="xl"
+        className="max-w-[min(95vw,123.75rem)]"
+        title={data?.supplier.name || supplierName || 'Supplier'}
+        description={summary ? `${summary.purchasedQty} pcs · ${formatWeight(summary.purchasedWeight)} bought` : undefined}
+        headerActions={data ? (
+          <div className="flex gap-2">
+            <Button variant="outline" size="sm" onClick={exportRows}>Excel</Button>
+            <Button variant="outline" size="sm" onClick={exportPdf}>PDF</Button>
+          </div>
+        ) : null}
+      >
+        {loading ? (
+          <div className="flex items-center gap-2 py-8 text-sm text-muted-foreground">
+            <Loader2 className="h-4 w-4 animate-spin" /> Loading supplier…
+          </div>
+        ) : error ? (
+          <p className="py-6 text-sm text-red-600 dark:text-red-400">{error}</p>
+        ) : data && summary ? (
+          <div className="space-y-4">
+            <div className="grid gap-1 text-sm text-muted-foreground sm:grid-cols-3">
+              <p><span className="text-foreground">Phone</span> {data.supplier.phone || '—'}</p>
+              <p><span className="text-foreground">GSTIN</span> {data.supplier.gstin || '—'}</p>
+              <p><span className="text-foreground">Address</span> {data.supplier.address || '—'}</p>
+            </div>
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+              <Stat label="Total purchase" value={money(summary.totalPurchase)} />
+              <Stat label="Total return" value={money(summary.totalReturn)} />
+              <Stat label="Net purchase" value={money(summary.netPurchase)} />
+              <Stat label="Total paid" value={money(summary.totalPaid)} />
+              <Stat
+                label={summary.supplierCredit ? 'Supplier credit' : 'Outstanding'}
+                value={money(Math.abs(summary.outstanding))}
+              />
+            </div>
+            <p className="text-xs text-muted-foreground">
+              Bought {summary.purchasedQty} pcs, {summary.purchasedWeight ? formatWeight(summary.purchasedWeight) : '0.00 gm'}. Returned {summary.returnedQty} pcs, {summary.returnedWeight ? formatWeight(summary.returnedWeight) : '0.00 gm'}.
+              Purity, making charge and return reason are not stored on the bill.
+            </p>
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+              <Field label="From"><Input type="date" value={from} onChange={(event) => setFrom(event.target.value)} /></Field>
+              <Field label="To"><Input type="date" value={to} onChange={(event) => setTo(event.target.value)} /></Field>
+              <Field label="Invoice or SKU">
+                <Input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Bill no, return no, SKU" />
+              </Field>
+            </div>
+            {payFor ? (
+              <div className="grid gap-2 rounded-md border p-3 sm:grid-cols-[1fr_140px_160px_auto] sm:items-end">
+                <Field label={`Pay ${payFor.billNo}`}>
+                  <Input value={payAmount} onChange={(event) => setPayAmount(event.target.value)} inputMode="decimal" />
+                </Field>
+                <Field label="Mode">
+                  <Select
+                    value={payMethod}
+                    onValueChange={setPayMethod}
+                    options={[
+                      { value: 'cash', label: 'Cash' },
+                      { value: 'upi', label: 'UPI' },
+                      { value: 'bank-transfer', label: 'Bank' },
+                    ]}
+                  />
+                </Field>
+                <div className="flex gap-2">
+                  <Button size="sm" onClick={() => void submitPayment()} disabled={paying}>
+                    {paying ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null} Record
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => setPayFor(null)}>Cancel</Button>
+                </div>
+              </div>
+            ) : null}
+            <Tabs value={tab} onValueChange={setTab}>
+              <TabsList>
+                <TabsTrigger value="all">All</TabsTrigger>
+                <TabsTrigger value="purchase">Purchase</TabsTrigger>
+                <TabsTrigger value="returns">Returns</TabsTrigger>
+                <TabsTrigger value="payments">Payments</TabsTrigger>
+              </TabsList>
+              <TabsContent value="all" className="space-y-4">
+                <PurchaseTable lines={purchases} canPay={canPay} firstRow={firstBillRow} onOpen={openBill} onPay={(line) => { setPayFor(line); setPayAmount(String(line.balance)); setPayMethod('bank-transfer') }} />
+                <ReturnTable lines={returns} />
+                <PaymentTable lines={payments} />
+              </TabsContent>
+              <TabsContent value="purchase">
+                <PurchaseTable lines={purchases} canPay={canPay} firstRow={firstBillRow} onOpen={openBill} onPay={(line) => { setPayFor(line); setPayAmount(String(line.balance)); setPayMethod('bank-transfer') }} />
+              </TabsContent>
+              <TabsContent value="returns"><ReturnTable lines={returns} /></TabsContent>
+              <TabsContent value="payments"><PaymentTable lines={payments} /></TabsContent>
+            </Tabs>
+          </div>
+        ) : null}
+      </AppDialog>
+      <AppDialog
+        open={billLoading || bill !== null || billError !== ''}
+        onOpenChange={(next) => { if (!next) { setBill(null); setBillError('') } }}
+        size="lg"
+        title={bill ? bill.number : 'Bill'}
+        description={bill ? `${bill.supplier ?? ''} · ${bill.date ? formatDate(bill.date) : ''}` : undefined}
+      >
+        {billLoading ? <p className="py-6 text-sm text-muted-foreground">Loading bill…</p> : null}
+        {billError ? <p className="py-6 text-sm text-red-600 dark:text-red-400">{billError}</p> : null}
+        {bill ? (
+          <div className="space-y-3 text-sm">
+            <div className="flex justify-between"><span className="text-muted-foreground">Status</span><span className="capitalize">{bill.status}</span></div>
+            <div className="overflow-auto rounded-md border">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b bg-muted text-left text-[10.5px] uppercase text-muted-foreground">
+                    <th className="px-3 py-2">Product</th>
+                    <th className="px-3 py-2 text-right">Qty</th>
+                    <th className="px-3 py-2 text-right">Weight</th>
+                    <th className="px-3 py-2 text-right">Rate</th>
+                    <th className="px-3 py-2 text-right">GST</th>
+                    <th className="px-3 py-2 text-right">Amount</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {bill.lines.map((line, index) => (
+                    <tr key={`${line.sku}-${index}`} className="border-t">
+                      <td className="px-3 py-2">{line.product || '—'}<span className="block font-mono text-[11px] text-muted-foreground">{line.sku}</span></td>
+                      <td className="px-3 py-2 text-right tabular-nums">{line.qty}</td>
+                      <td className="px-3 py-2 text-right tabular-nums">{line.weight > 0 ? formatWeight(line.weight) : '—'}</td>
+                      <td className="px-3 py-2 text-right tabular-nums">{money(line.rate)}</td>
+                      <td className="px-3 py-2 text-right tabular-nums">{money(line.tax)}</td>
+                      <td className="px-3 py-2 text-right tabular-nums">{money(line.amount)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="space-y-1">
+              <div className="flex justify-between"><span className="text-muted-foreground">GST</span><span>{bill.igst > 0 ? `IGST ${money(bill.igst)}` : `CGST ${money(bill.cgst)} + SGST ${money(bill.sgst)}`}</span></div>
+              <div className="flex justify-between font-medium"><span>Total</span><span>{money(bill.total)}</span></div>
+              <div className="flex justify-between"><span className="text-muted-foreground">Paid</span><span>{money(bill.paidAmount)}</span></div>
+              <div className="flex justify-between"><span className="text-muted-foreground">Balance</span><span>{money(bill.balance)}</span></div>
+            </div>
+          </div>
+        ) : null}
+      </AppDialog>
+    </>
+  )
+}
+
+function tableHtml(headers: string[], rows: string[][]) {
+  const head = headers.map((cell) => `<th>${htmlEscape(cell)}</th>`).join('')
+  const body = rows.map((row) => `<tr>${row.map((cell) => `<td>${htmlEscape(cell)}</td>`).join('')}</tr>`).join('')
+  return `<table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`
+}
+
+function Stat({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="rounded-md border px-3 py-2">
+      <p className="text-[10.5px] uppercase tracking-wide text-muted-foreground">{label}</p>
+      <p className="text-sm font-semibold tabular-nums">{value}</p>
+    </div>
+  )
+}
+
+const PURCHASE_HEAD: Array<{ label: string; align: 'left' | 'right' }> = [
+  { label: 'Bill no', align: 'left' },
+  { label: 'Product', align: 'left' },
+  { label: 'Qty', align: 'right' },
+  { label: 'Purity', align: 'right' },
+  { label: 'Rate/gm', align: 'right' },
+  { label: 'Making', align: 'right' },
+  { label: 'Taxable', align: 'right' },
+  { label: 'GST', align: 'left' },
+  { label: 'Total', align: 'right' },
+  { label: 'Returned', align: 'right' },
+  { label: 'Paid', align: 'right' },
+  { label: 'Balance', align: 'right' },
+  { label: 'Status', align: 'left' },
+  { label: '', align: 'left' },
+]
+
+function headClass(align: 'left' | 'right') {
+  return `sticky top-0 z-10 bg-muted px-2 py-2 font-medium whitespace-nowrap ${align === 'right' ? 'text-right' : 'text-left'}`
+}
+
+function PurchaseTable({
+  lines,
+  canPay,
+  firstRow,
+  onOpen,
+  onPay,
+}: {
+  lines: SupplierViewPurchaseLine[]
+  canPay: boolean
+  firstRow: Map<string, number>
+  onOpen: (invoiceId: string) => void
+  onPay: (line: SupplierViewPurchaseLine) => void
+}) {
+  if (lines.length === 0) return <p className="py-4 text-sm text-muted-foreground">No purchase bills in this filter.</p>
+  return (
+    <div className="max-h-[17rem] overflow-auto rounded-md border">
+      <table className="w-full min-w-[980px] border-separate border-spacing-0 text-xs">
+        <thead>
+          <tr className="uppercase tracking-wide text-muted-foreground">
+            {PURCHASE_HEAD.map((col) => (
+              <th key={col.label || 'act'} className={headClass(col.align)}>{col.label}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {lines.map((line, index) => {
+            const first = firstRow.get(line.invoiceId) === index
+            const payable = first && canPay && line.balance > 0.01 && !['cancelled', 'void', 'draft', 'refunded', 'paid'].includes(line.status)
+            return (
+              <tr key={`${line.invoiceId}-${line.sku}-${index}`}>
+                <td className="border-t px-2 py-2 align-top whitespace-nowrap">
+                  <button type="button" className="font-medium text-primary-700 underline-offset-2 hover:underline" onClick={() => onOpen(line.invoiceId)}>{line.billNo || '—'}</button>
+                  <span className="block text-[11px] text-muted-foreground">{line.date ? formatDate(line.date) : '—'}</span>
+                </td>
+                <td className="border-t px-2 py-2 align-top">
+                  <span className="block max-w-[10rem] truncate">{line.product || '—'}</span>
+                  <span className="block font-mono text-[11px] text-muted-foreground">{line.sku}</span>
+                </td>
+                <td className="border-t px-2 py-2 text-right align-top tabular-nums whitespace-nowrap">{line.qty || '—'}</td>
+                <td className="border-t px-2 py-2 text-right align-top text-muted-foreground whitespace-nowrap" title="Not stored on the bill">—</td>
+                <td className="border-t px-2 py-2 text-right align-top tabular-nums whitespace-nowrap">{line.rate ? money(line.rate) : '—'}</td>
+                <td className="border-t px-2 py-2 text-right align-top text-muted-foreground whitespace-nowrap" title="Not stored on the bill">—</td>
+                <td className="border-t px-2 py-2 text-right align-top tabular-nums whitespace-nowrap">{money(line.taxable)}</td>
+                <td className="border-t px-2 py-2 align-top whitespace-nowrap">{gstText(line)}</td>
+                <td className="border-t px-2 py-2 text-right align-top tabular-nums whitespace-nowrap">{money(line.total)}</td>
+                <td className="border-t px-2 py-2 text-right align-top tabular-nums whitespace-nowrap">{line.returnedQty || '—'}</td>
+                <td className="border-t px-2 py-2 text-right align-top tabular-nums whitespace-nowrap">{first ? money(line.paid) : '—'}</td>
+                <td className="border-t px-2 py-2 text-right align-top tabular-nums whitespace-nowrap">{first ? money(line.balance) : '—'}</td>
+                <td className="border-t px-2 py-2 align-top capitalize whitespace-nowrap">{first ? line.status || '—' : ''}</td>
+                <td className="border-t px-2 py-2 align-top whitespace-nowrap">{payable ? <Button size="sm" variant="outline" onClick={() => onPay(line)}>Pay</Button> : null}</td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+function ReturnTable({ lines }: { lines: SupplierViewReturnLine[] }) {
+  if (lines.length === 0) return <p className="py-4 text-sm text-muted-foreground">No returns in this filter.</p>
+  return (
+    <div className="max-h-[17rem] overflow-auto rounded-md border">
+      <table className="w-full min-w-[760px] border-separate border-spacing-0 text-xs">
+        <thead>
+          <tr className="uppercase tracking-wide text-muted-foreground">
+            {(['Return no', 'Date', 'Invoice', 'Product'] as const).map((label) => (
+              <th key={label} className={headClass('left')}>{label}</th>
+            ))}
+            <th className={headClass('right')}>Qty</th>
+            <th className={headClass('right')}>Weight</th>
+            <th className={headClass('left')}>Reason</th>
+            <th className={headClass('right')}>Amount</th>
+          </tr>
+        </thead>
+        <tbody>
+          {lines.map((line, index) => (
+            <tr key={`${line.returnId}-${line.sku}-${index}`}>
+              <td className="border-t px-2 py-2 align-top font-medium whitespace-nowrap">{line.returnNo || '—'}{!line.counts ? <span className="block text-[11px] capitalize text-muted-foreground">{line.status || 'pending'} — not in the total</span> : null}</td>
+              <td className="border-t px-2 py-2 align-top whitespace-nowrap">{line.date ? formatDate(line.date) : '—'}</td>
+              <td className="border-t px-2 py-2 align-top whitespace-nowrap">{line.invoiceNumber || '—'}</td>
+              <td className="border-t px-2 py-2 align-top">{line.product || '—'}<span className="block font-mono text-[11px] text-muted-foreground">{line.sku}</span></td>
+              <td className="border-t px-2 py-2 text-right align-top tabular-nums whitespace-nowrap">{line.qty || '—'}</td>
+              <td className="border-t px-2 py-2 text-right align-top tabular-nums whitespace-nowrap">{line.weight > 0 ? formatWeight(line.weight) : '—'}</td>
+              <td className="border-t px-2 py-2 align-top text-muted-foreground whitespace-nowrap" title="Not stored on the return">—</td>
+              <td className="border-t px-2 py-2 text-right align-top tabular-nums whitespace-nowrap">{money(line.amount)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+function PaymentTable({ lines }: { lines: SupplierViewPayment[] }) {
+  if (lines.length === 0) return <p className="py-4 text-sm text-muted-foreground">No payments in this filter.</p>
+  return (
+    <div className="max-h-[17rem] overflow-auto rounded-md border">
+      <table className="w-full min-w-[640px] border-separate border-spacing-0 text-xs">
+        <thead>
+          <tr className="uppercase tracking-wide text-muted-foreground">
+            {(['Date', 'Invoice', 'Mode', 'Reference'] as const).map((label) => (
+              <th key={label} className={headClass('left')}>{label}</th>
+            ))}
+            <th className={headClass('right')}>Amount</th>
+          </tr>
+        </thead>
+        <tbody>
+          {lines.map((line, index) => (
+            <tr key={`${line.paymentId}-${line.invoiceNumber}-${index}`}>
+              <td className="border-t px-2 py-2 whitespace-nowrap">{line.date ? formatDate(line.date) : '—'}</td>
+              <td className="border-t px-2 py-2 whitespace-nowrap">{line.invoiceNumber || '—'}</td>
+              <td className="border-t px-2 py-2 whitespace-nowrap">{line.mode || '—'}</td>
+              <td className="border-t px-2 py-2 whitespace-nowrap">{line.reference || '—'}</td>
+              <td className="border-t px-2 py-2 text-right font-medium tabular-nums whitespace-nowrap">{money(line.amount)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   )
 }
 

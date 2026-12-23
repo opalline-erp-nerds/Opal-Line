@@ -198,24 +198,30 @@ test('a SKU-only return resolves to its unique variant line, including legacy st
   )
 })
 
-// A credit note reverses what the customer actually owes, not just the ex-GST
-// line value. These pins keep the return, the journal and the dues in step.
+// A credit note reverses the customer's RECEIVABLE, not just the ex-GST line
+// value: `grandTotal + tdsAmount` is the figure postings.ts debits to Receivable
+// for the sale and outstanding.ts counts as the invoice total. These pins keep
+// the return, the journal and the dues in step.
 const invoice = {
   subtotal: 1000, discount: 100, gst: 3, gstAmount: 30,
   grandTotal: 930, tdsAmount: 10,
 }
 
-test('a full return credits grandTotal minus TDS and reverses every paisa of GST', () => {
+test('a full return credits the whole receivable (grandTotal + TDS), never grandTotal − TDS', () => {
   const credit = returnTotals(1000, invoice)
-  assert.deepEqual(credit, { taxable: 1000, gst: 30, discount: 100, tds: 10, amount: 920 })
-  assert.equal(credit.amount, invoice.grandTotal - invoice.tdsAmount)
+  assert.deepEqual(credit, { taxable: 1000, gst: 30, discount: 100, tds: 10, amount: 940 })
+  assert.equal(credit.amount, invoice.grandTotal + invoice.tdsAmount, 'the canonical receivable')
+  assert.equal(credit.amount, 930 + 10)
 })
 
 test('a partial return reverses GST and discount/TDS on the same pro-rata basis', () => {
   const credit = returnTotals(250, invoice)
-  assert.deepEqual(credit, { taxable: 250, gst: 7.5, discount: 25, tds: 2.5, amount: 230 })
+  assert.deepEqual(credit, { taxable: 250, gst: 7.5, discount: 25, tds: 2.5, amount: 235 })
+  // amount/base equals taxable/subtotal (250/1000), so the journal's
+  // GST/TDS/revenue portions land on exactly the same pro-rata split.
   const journal = returnJournalAmounts(credit.amount, invoice)
-  assert.deepEqual(journal, { amount: 230, gst: 7.5, tds: 2.5, revenue: 225 })
+  assert.deepEqual(journal, { amount: 235, gst: 7.5, tds: 2.5, revenue: 225 })
+  assert.equal(journal.revenue, 250 - 25, 'revenue reverses the ex-GST, post-discount slice')
 })
 
 test('a legacy invoice with no stored GST still reverses GST at its rate', () => {
@@ -223,11 +229,12 @@ test('a legacy invoice with no stored GST still reverses GST at its rate', () =>
   assert.deepEqual(returnTotals(1000, legacy), { taxable: 1000, gst: 50, discount: 0, tds: 0, amount: 1050 })
 })
 
-test('a full-return journal balances Dr Revenue + Dr GST against Cr Receivable + Cr TDS', () => {
-  const j = returnJournalAmounts(920, invoice)
-  assert.deepEqual(j, { amount: 920, gst: 30, tds: 10, revenue: 900 })
-  assert.equal(j.revenue + j.gst, j.amount + j.tds, 'journal debits equal credits')
-  // The invoice posted Cr Revenue 900 (1000 − 100), Cr GST 30, Dr TDS 10 and
-  // Dr Receivable 920 — so every account returns to its pre-sale balance.
+test('a full-return journal balances Dr Revenue + Dr GST + Dr TDS against Cr Receivable', () => {
+  const j = returnJournalAmounts(940, invoice)
+  assert.deepEqual(j, { amount: 940, gst: 30, tds: 10, revenue: 900 })
+  assert.equal(j.revenue + j.gst + j.tds, j.amount, 'journal debits equal credits')
+  // The invoice posted Cr Revenue 900 (1000 − 100), Cr GST 30, Cr TDS 10 and
+  // Dr Receivable 940 — so every account returns to its pre-sale balance.
   assert.equal(j.revenue, 1000 - 100)
+  assert.equal(j.amount, 930 + 10, 'mirrors the sale receivable exactly')
 })

@@ -10,6 +10,7 @@ import {
   resetWebhookDedupe,
   REPLAY_WINDOW_MS,
   verifyShopifyWebhook,
+  verifyRazorpayWebhook,
   WEBHOOK_BODY_PATHS,
 } from './webhooks'
 
@@ -153,5 +154,92 @@ describe('shopify webhook HMAC', () => {
       captureWebhookRawBody(req, {}, Buffer.from(payload, 'utf8'))
       assert.equal(req.rawBody?.toString('utf8'), payload, path)
     }
+  })
+})
+
+/**
+ * Razorpay signs hex HMAC-SHA256 over the exact bytes it sent. The verifier is
+ * exercised directly so signature failures are covered without a live gateway.
+ */
+describe('razorpay webhook HMAC', () => {
+  const SECRET = 'test-razorpay-webhook-secret'
+
+  const sign = (body: string) => createHmac('sha256', SECRET).update(body, 'utf8').digest('hex')
+
+  const run = async (rawBody: string | null, signature: string | null, secret: string | null = SECRET) => {
+    const headers: Record<string, string> = {}
+    if (signature !== null) headers['x-razorpay-signature'] = signature
+    headers['x-razorpay-event-id'] = 'evt_test_1'
+    const req = {
+      headers,
+      ...(rawBody === null ? {} : { rawBody: Buffer.from(rawBody, 'utf8') }),
+    } as unknown as Request
+    let status = 200
+    let passed = false
+    const res = {
+      status(code: number) {
+        status = code
+        return this
+      },
+      json() {
+        return this
+      },
+    } as unknown as Response
+    await verifyRazorpayWebhook(req, res, (() => {
+      passed = true
+    }) as NextFunction, async () => secret)
+    return { status, passed, req }
+  }
+
+  test('a correctly signed delivery passes and exposes the event id', async () => {
+    const body = JSON.stringify({ event: 'payment.captured' })
+    const { status, passed, req } = await run(body, sign(body))
+    assert.equal(status, 200)
+    assert.equal(passed, true)
+    assert.equal(req.razorpayWebhook?.eventId, 'evt_test_1')
+  })
+
+  test('a valid signature over non-canonical JSON whitespace passes unchanged', async () => {
+    // Re-stringifying req.body would change these bytes and reject a genuine
+    // delivery, so the verifier must use the captured raw buffer.
+    const body = '{\n  "event": "payment_link.paid",  "amount": 12345\n}'
+    assert.notEqual(body, JSON.stringify(JSON.parse(body)))
+    const { status, passed } = await run(body, sign(body))
+    assert.equal(status, 200)
+    assert.equal(passed, true)
+  })
+
+  test('a tampered body is rejected', async () => {
+    const body = JSON.stringify({ event: 'payment.captured', amount: 100 })
+    const { status, passed } = await run(`${body} `, sign(body))
+    assert.equal(status, 401)
+    assert.equal(passed, false)
+  })
+
+  test('an invalid signature is rejected', async () => {
+    const body = JSON.stringify({ event: 'payment.captured' })
+    const { status, passed } = await run(body, sign('a different body'))
+    assert.equal(status, 401)
+    assert.equal(passed, false)
+  })
+
+  test('a malformed non-hex signature is rejected', async () => {
+    const body = JSON.stringify({ event: 'payment.captured' })
+    const { status, passed } = await run(body, 'not-a-hex-digest')
+    assert.equal(status, 401)
+    assert.equal(passed, false)
+  })
+
+  test('a missing signature is rejected', async () => {
+    const { status, passed } = await run(JSON.stringify({ event: 'payment.captured' }), null)
+    assert.equal(status, 401)
+    assert.equal(passed, false)
+  })
+
+  test('no configured secret fails closed', async () => {
+    const body = JSON.stringify({ event: 'payment.captured' })
+    const { status, passed } = await run(body, sign(body), null)
+    assert.equal(status, 503)
+    assert.equal(passed, false)
   })
 })

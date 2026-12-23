@@ -1,6 +1,8 @@
 import { eq, inArray } from 'drizzle-orm'
 import { db, schema } from '../db/client'
 import { upsertJournalEntry, removeJournalEntry, toIsoDate, ACCOUNT_CODES } from './journal'
+import { logger } from '../logger'
+import { toShopCurrencyAmount } from '../shopifyMoney'
 
 const n = (value: unknown) => Number(value ?? 0) || 0
 const round2 = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100
@@ -391,6 +393,11 @@ export async function postSalesReturnJournal(returnId: string, createdBy?: strin
       : await db.select().from(schema.salesInvoices).where(eq(schema.salesInvoices.number, orderKey)).limit(1)
     invoice = byOrder[0] ?? byNumber[0] ?? null
   }
+  // The receivable this return has to cancel: exactly the `grandTotal +
+  // tdsAmount` that the invoice journal debited (above) and outstanding.ts
+  // counts as the invoice total. `returnTotals()` credits that figure on a full
+  // return, so the pro-rata below reverses 100% of GST, TDS and revenue with
+  // no residue — a full credit note lands every account back at zero.
   const base = invoice ? Math.max(amount, 0.01, round2(n(invoice.grandTotal) + n(invoice.tdsAmount))) : amount
   const gstTotal = invoice ? invoiceGstAmount(invoice) : 0
   const gstPortion = invoice ? round2(Math.min(gstTotal, (amount / base) * gstTotal)) : 0
@@ -465,13 +472,64 @@ export async function postPurchaseReturnJournal(returnId: string, createdBy?: st
   })
 }
 
+/**
+ * Shop currency of the order a refund belongs to — the currency every journal
+ * line for that money must be expressed in.
+ */
+async function refundOrderCurrency(refund: { orderId?: string | null; shopifyOrder?: string | null }): Promise<string | null> {
+  if (!db) return null
+  try {
+    if (refund.orderId) {
+      const [row] = await db
+        .select({ currency: schema.salesOrders.currency })
+        .from(schema.salesOrders)
+        .where(eq(schema.salesOrders.id, refund.orderId))
+        .limit(1)
+      if (row?.currency) return row.currency
+    }
+    if (refund.shopifyOrder) {
+      const [row] = await db
+        .select({ currency: schema.salesOrders.currency })
+        .from(schema.salesOrders)
+        .where(eq(schema.salesOrders.shopifyId, refund.shopifyOrder))
+        .limit(1)
+      if (row?.currency) return row.currency
+    }
+  } catch (err) {
+    logger.warn({ err, refundId: refund.orderId }, 'could not read the refund order currency')
+  }
+  return null
+}
+
 export async function postRefundJournal(refundId: string, createdBy?: string | null) {
   if (!db) return null
   const [refund] = await db.select().from(schema.refunds).where(eq(schema.refunds.id, refundId)).limit(1)
   if (!refund) return null
-  const amount = round2(n(refund.refundedAmount ?? refund.amount))
   const status = String(refund.status ?? '').toLowerCase()
-  if (status !== 'completed' || amount <= 0) {
+  if (status !== 'completed') {
+    await removeJournalEntry('refund', refundId, createdBy ?? null).catch(() => undefined)
+    return null
+  }
+  // The ledger is denominated in the shop currency. A refund can carry the
+  // presentment figure (a CAD refund of a USD order), so normalise it to the
+  // order's currency BEFORE any number reaches the journal; a figure we cannot
+  // convert is never posted raw.
+  const orderCurrency = await refundOrderCurrency(refund)
+  const converted = await toShopCurrencyAmount({
+    amount: refund.refundedAmount ?? refund.amount,
+    currency: refund.currency,
+    orderCurrency,
+  })
+  if (!converted.converted) {
+    logger.warn(
+      { refundId, refundNumber: refund.number, currency: refund.currency, orderCurrency },
+      'refund journal skipped: no exchange rate for the refund currency — add it under Settings → Currencies',
+    )
+    await removeJournalEntry('refund', refundId, createdBy ?? null).catch(() => undefined)
+    return null
+  }
+  const amount = converted.amount
+  if (amount <= 0) {
     await removeJournalEntry('refund', refundId, createdBy ?? null).catch(() => undefined)
     return null
   }

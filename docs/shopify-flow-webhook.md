@@ -15,8 +15,9 @@ because Flow runs inside Shopify with full data access.
 - **Auth:** HMAC-verified via `SHOPIFY_WEBHOOK_SECRET` (unauthenticated to
   browsers on purpose — Shopify servers call it with no session)
 - **Effect:** updates the matching order (`customer`, `billingAddress`,
-  `shippingAddress`) and upserts the customer record (matched by email/phone —
-  never by name)
+  `shippingAddress`) and upserts the customer record (matched by email →
+  phone → name, under a deterministic `C-flow-…` id so a retried delivery
+  never duplicates the row)
 
 ## One-time setup in Shopify
 
@@ -32,11 +33,13 @@ because Flow runs inside Shopify with full data access.
      `ngrok http 47191` → `https://xxxx.ngrok.app/api/v1/shopify/flow-webhook`)
    - Headers:
      - `Content-Type: application/json`
-     - `X-Shopify-Hmac-Sha256`: Flow cannot compute HMACs, so either leave the
-       secret unset in the ERP for local testing (the request is then accepted
-       with a logged warning) **or** put the shared secret in a custom header
-       and verify at your tunnel/proxy. Real deployments should terminate TLS
-       behind a proxy that verifies the signature.
+     - `X-Shopify-Hmac-Sha256`: Flow cannot compute HMACs. **The endpoint is
+       fail-closed**: with `SHOPIFY_WEBHOOK_SECRET` unset it answers **503**
+       and accepts nothing — no "logged warning" path exists. For local
+       testing set a secret and send the matching header (or put a shared
+       secret in a custom header and verify it at your tunnel/proxy).
+       Real deployments should terminate TLS behind a proxy that verifies the
+       signature.
    - Body (JSON — Flow template variables):
 
 ```json
@@ -61,10 +64,10 @@ because Flow runs inside Shopify with full data access.
 }
 ```
 
-4. **Set the secret in the ERP** (recommended for always-on deployments):
-   `SHOPIFY_WEBHOOK_SECRET=<random hex>` in the backend `.env`. When set, the
-   endpoint **requires** a valid HMAC header; when unset it logs a warning and
-   accepts the payload (dev-friendly, not for production).
+4. **Set the secret in the ERP** (required — the endpoint is fail-closed):
+   `SHOPIFY_WEBHOOK_SECRET=<random hex>` in the backend `.env`. The endpoint
+   **requires** a valid HMAC header on every delivery; with the secret unset
+   it answers `503` and drops the payload (no fail-open path exists).
 
 5. **Test:** place a test order on the store. Within seconds the ERP log shows
    `Flow webhook processed`, and the Sales Orders page shows the real customer

@@ -68,6 +68,8 @@ export interface SellableItem {
   stock: number | null
   /** Per-store stock for THIS item — empty until the caller supplies it. */
   stores: SellableStoreStock[]
+  /** Catalogue HUID / batch, when the product has one. Typed per piece at sale. */
+  huid?: string | null
 }
 
 /** Availability cache keyed by `${productId}|${variantId}` (Bookings' own key). */
@@ -132,6 +134,7 @@ function parentSellable(product: Product): SellableItem {
     fixedPieceRate,
     stock: product.stock ?? null,
     stores: [],
+    huid: product.huid?.trim() || null,
   }
 }
 
@@ -168,6 +171,7 @@ function variantSellable(product: Product, variant: ProductVariant): SellableIte
     fixedPieceRate: independent ? null : fixedPieceRate,
     stock: variant.stock ?? product.stock ?? null,
     stores: [],
+    huid: product.huid?.trim() || null,
   }
 }
 
@@ -322,12 +326,14 @@ export function findSellableBySku(items: SellableItem[], sku: string): SellableI
 /**
  * The price a freshly picked line should open at, honouring the pricing mode:
  *
- *  - **Piece Rate** — the fixed ₹/pc plus the variant's add-on. It must NEVER
- *    fall through to `netWeight × (silverRate + making)`, which is exactly how
- *    a ₹2,000 piece arrived as a weight-based figure on the billing screens.
- *  - **Weight-Based** — the managed silver rate calculation plus the add-on,
- *    falling back to the catalogue BASE price when the rate or weight is not
- *    known yet. The add-on is GST-inclusive, like the base selling price.
+ *  - **Piece Rate** — the fixed ₹/pc plus the variant's GST-inclusive add-on.
+ *    It must NEVER fall through to `netWeight × (silverRate + making)`, which
+ *    is exactly how a ₹2,000 piece arrived as a weight-based figure on the
+ *    billing screens.
+ *  - **Weight-Based** — the managed silver rate calculation plus the
+ *    GST-inclusive add-on, falling back to the catalogue BASE price when the
+ *    rate or weight is not known yet. The add-on itself is EX-GST, so the
+ *    per-unit GST-inclusive price adds `addOn × 1.03`.
  *
  * Both stay editable: this only decides what the field opens with.
  */
@@ -336,11 +342,12 @@ export function sellableItemPrice(
   opts: { silverRate: number | null | undefined },
 ): number | undefined {
   const addOn = item.priceAdjustment ?? 0
+  const gstInclusiveAddOn = round2(addOn * 1.03)
   if (item.pricingType === 'piece_rate') {
-    // `basePrice` is the fixed ₹/pc; `price` already includes the add-on, so
-    // using it as the base here would add ₹200 twice.
+    // `basePrice` is the fixed ₹/pc (already GST-inclusive); `price` already
+    // includes the add-on, so using it as the base here would add ₹200 twice.
     const fixed = item.basePrice ?? item.fixedPieceRate ?? item.price
-    return fixed == null ? undefined : round2(fixed + addOn)
+    return fixed == null ? undefined : round2(fixed + gstInclusiveAddOn)
   }
   const base = perUnitLinePrice({
     silverRate: opts.silverRate,
@@ -348,5 +355,5 @@ export function sellableItemPrice(
     makingCharge: item.makingCharge,
     fallback: item.basePrice,
   })
-  return base == null ? undefined : round2(base + addOn)
+  return base == null ? undefined : round2(base + gstInclusiveAddOn)
 }

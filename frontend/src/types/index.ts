@@ -1109,6 +1109,8 @@ export interface Invoice {
   paymentMethod: string
   paymentStatus: 'paid' | 'partial' | 'pending' | 'failed' | 'refunded'
   paymentId?: string
+  /** Latest Razorpay payment link for this invoice (null on legacy rows). */
+  paymentLinkId?: string | null
   // 'partially_returned' / 'fully_returned' are derived by the backend return
   // endpoint from per-line returned quantities — never set manually.
   status: 'paid' | 'draft' | 'issued' | 'overdue' | 'cancelled' | 'refunded' | 'partially_returned' | 'fully_returned'
@@ -1123,6 +1125,12 @@ export interface Invoice {
   businessAddress?: string
   businessPhone?: string
   businessEmail?: string
+  /** Random token for the public invoice link. Absent on older invoices. */
+  publicToken?: string | null
+  salesperson?: string | null
+  billType?: 'tax' | 'estimate' | string | null
+  oldSilverValue?: number | null
+  paidAmount?: number | null
 }
 
 export interface InvoiceItem {
@@ -1137,6 +1145,10 @@ export interface InvoiceItem {
   makingCharge: number
   tax: number
   amount: number
+  /** Rupee discount on this line. The header discount already includes it. */
+  discount?: number | null
+  /** Hallmark HUID captured when the invoice was raised. */
+  huid?: string | null
   /**
    * The store this line's units were fulfilled from (Phase 4). Present on new
    * invoices that moved stock — a booking line split across stores becomes one
@@ -1285,6 +1297,8 @@ export interface SalesOrder {
    * converted bookings, and on history the ledger never recorded. Phase 5.1.
    */
   advanceRefundable?: number | null
+  /** Latest Razorpay payment link for this booking (null on legacy rows). */
+  paymentLinkId?: string | null
   /** Booking-form fields (nullable on rows that predate them). */
   note?: string | null
   /** When the customer expects the booking delivered (date-only). */
@@ -1493,6 +1507,80 @@ export interface SupplierSummary {
   suppliers: SupplierBalance[]
 }
 
+/** One saved product line on a supplier bill. Purity and making charge are not stored. */
+export interface SupplierViewPurchaseLine {
+  invoiceId: string
+  billNo: string
+  date: string | null
+  status: string
+  product: string
+  sku: string
+  qty: number
+  weight: number
+  purity: null
+  rate: number
+  makingCharge: null
+  taxable: number
+  cgst: number
+  sgst: number
+  igst: number
+  gstType: 'IGST' | 'CGST + SGST' | ''
+  total: number
+  returnedQty: number
+  paid: number
+  balance: number
+}
+
+export interface SupplierViewReturnLine {
+  returnId: string
+  returnNo: string
+  date: string | null
+  status: string
+  counts: boolean
+  invoiceNumber: string
+  product: string
+  sku: string
+  qty: number
+  weight: number
+  reason: null
+  amount: number
+}
+
+export interface SupplierViewPayment {
+  paymentId: string
+  date: string | null
+  invoiceNumber: string
+  mode: string
+  reference: string
+  amount: number
+}
+
+export interface SupplierPurchases {
+  supplier: {
+    id: string
+    name: string
+    phone: string
+    gstin: string | null
+    address: string
+    status: 'active' | 'inactive'
+  }
+  purchases: SupplierViewPurchaseLine[]
+  returns: SupplierViewReturnLine[]
+  payments: SupplierViewPayment[]
+  summary: {
+    totalPurchase: number
+    totalReturn: number
+    netPurchase: number
+    totalPaid: number
+    outstanding: number
+    supplierCredit: boolean
+    purchasedQty: number
+    purchasedWeight: number
+    returnedQty: number
+    returnedWeight: number
+  }
+}
+
 export interface SupplierLedgerLine {
   date: string | null
   kind: 'opening' | 'invoice' | 'payment' | 'return'
@@ -1584,6 +1672,14 @@ export interface PurchaseInvoiceInput {
   /** Amount already paid. Pending is 0, paid is the full payable, partial is in between. */
   paidAmount?: number
   supplierGstin?: string | null
+  /** Cash, Card, UPI, or Bank. */
+  paymentMethod?: string | null
+  /** Card number, UPI transaction id, or bank account number. */
+  paymentDetail?: string | null
+  /** Bank IFSC when the method is Bank. */
+  paymentIfsc?: string | null
+  /** Supplier invoice number, kept apart from our bill number. */
+  invoiceNumber?: string | null
   /** 0 disables TCS; otherwise a percentage of the pre-tax value. */
   tcsRate?: number
   /** The store the goods were received into; absent = the main store. */

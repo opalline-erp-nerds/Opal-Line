@@ -111,9 +111,10 @@ test('orderLinesTotal guards non-finite inputs the way the dialog subtotal did',
 })
 
 test('a variant add-on is shown in the breakdown and the total matches the stored line total', () => {
-  // 10 g/unit at ₹100/g, no making, ₹103 add-on/unit (incl. 3% GST), qty 2.
-  // Base = ₹2000 + ₹60 GST; the add-on contributes ₹200 taxable + ₹6 GST.
-  const unitPrice = perUnitLinePrice({ silverRate: 100, netWeight: 10, makingCharge: 0, fallback: null })! + 103
+  // 10 g/unit at ₹100/g, no making, ₹103 ex-GST add-on/unit, qty 2.
+  // Base = ₹2000 taxable + ₹60 GST; the add-on contributes ₹206 taxable + ₹6.18 GST.
+  const gstInclusiveAddOn = Math.round(103 * 1.03 * 100) / 100
+  const unitPrice = perUnitLinePrice({ silverRate: 100, netWeight: 10, makingCharge: 0, fallback: null })! + gstInclusiveAddOn
   const parts = orderLinePriceBreakdown({
     silverRate: 100,
     grams: 20,
@@ -124,12 +125,30 @@ test('a variant add-on is shown in the breakdown and the total matches the store
   })
   assert.equal(parts.silver, 2000)
   assert.equal(parts.making, 0)
-  assert.equal(parts.addOn, 206, 'the GST-inclusive add-on is shown for the whole line')
-  assert.equal(parts.taxableAddOn, 200, 'only its ex-GST share enters the taxable subtotal')
-  assert.equal(parts.taxable, 2200)
-  assert.equal(parts.gst, 66)
+  assert.equal(parts.addOn, 206, 'the ex-GST add-on is shown for the whole line')
+  assert.equal(parts.taxableAddOn, 206, 'the add-on enters the taxable subtotal directly')
+  assert.equal(parts.taxable, 2206)
+  assert.equal(parts.gst, 66.18)
   assert.equal(parts.total, unitPrice * 2)
   assert.equal(parts.total, orderLinesTotal([{ price: unitPrice, qty: 2 }]))
+})
+
+test('the verification example: 5g × ₹306 + 5g × ₹20 + ₹200 add-on @ 3%', () => {
+  const parts = orderLinePriceBreakdown({
+    silverRate: 306,
+    grams: 5,
+    makingCharge: 20,
+    priceAdjustment: 200,
+    qty: 1,
+    gstRate: 3,
+  })
+  assert.equal(parts.silver, 1530)
+  assert.equal(parts.making, 100)
+  assert.equal(parts.addOn, 200)
+  assert.equal(parts.taxableAddOn, 200)
+  assert.equal(parts.taxable, 1830)
+  assert.equal(parts.gst, 54.9)
+  assert.equal(parts.total, 1884.9)
 })
 
 test('the breakdown stays balanced when a manually overridden price rounds to the paisa', () => {
@@ -142,7 +161,7 @@ test('the breakdown stays balanced when a manually overridden price rounds to th
     unitPrice: 700.01,
   })
   assert.equal(parts.addOn, 92.7)
-  assert.equal(parts.taxable, round(1800 + 150 + 90))
+  assert.equal(parts.taxable, round(1800 + 150 + 92.7))
   assert.equal(parts.total, 2100.03)
   assert.equal(round(parts.taxable + parts.gst), parts.total, 'GST row absorbs the override rounding')
 })
