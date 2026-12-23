@@ -57,11 +57,13 @@ test('other categories map explicitly, then fall back to their first three lette
   assert.equal(categoryCode(''), 'GEN')
 })
 
-test('sequences run independently per category', () => {
+test('one running number is shared across all categories', () => {
   const existing = ['OL-RNG-001', 'OL-RNG-002', 'OL-CHN-001']
   assert.equal(generateSku(existing, 'Rings'), 'OL-RNG-003')
-  assert.equal(generateSku(existing, 'Chains'), 'OL-CHN-002')
-  assert.equal(generateSku(existing, 'Earrings'), 'OL-EAR-001')
+  assert.equal(generateSku(existing, 'Chains'), 'OL-CHN-003')
+  assert.equal(generateSku(existing, 'Earrings'), 'OL-EAR-003')
+  // Highest number used by any product + 1, regardless of category.
+  assert.equal(generateSku(['OL-ANK-001', 'OL-BNG-002', 'OL-ANK-005', 'OL-CHN-006'], 'Anklets'), 'OL-ANK-007')
 })
 
 test('generation never collides with an existing code', () => {
@@ -101,11 +103,12 @@ test('configured prefix, suffix and sequence length drive the format', () => {
   assert.equal(renderSku({ skuSeqLength: 1 }, 'Rings', 7), 'OL-RNG-007')
 })
 
-test('variant SKUs join the parent SKU with per-value codes and de-duplicate', () => {
-  assert.equal(generateVariantSku('OL-RNG-001', ['Small', 'Red'], []), 'OL-RNG-001-SMA-RED')
+test('variant SKUs join the parent SKU with upper-case option values and de-duplicate', () => {
+  assert.equal(generateVariantSku('OL-ANK-005', ['S'], []), 'OL-ANK-005-S')
+  assert.equal(generateVariantSku('OL-RNG-001', ['Small', 'Red'], []), 'OL-RNG-001-SMALL-RED')
   // Duplicate of an existing code bumps a numeric tail.
   assert.equal(
-    generateVariantSku('OL-RNG-001', ['Small', 'Red'], ['OL-RNG-001-SMA-RED']),
-    'OL-RNG-001-SMA-RED-2',
+    generateVariantSku('OL-RNG-001', ['Small', 'Red'], ['OL-RNG-001-SMALL-RED']),
+    'OL-RNG-001-SMALL-RED-2',
   )
 })

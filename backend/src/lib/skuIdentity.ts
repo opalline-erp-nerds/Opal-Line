@@ -14,7 +14,7 @@
  */
 import { sql } from 'drizzle-orm'
 import { schema as s } from '../db/client'
-import { categoryCode, generateSku, type ProductCodeSettings } from './productCodes'
+import { generateSku, type ProductCodeSettings } from './productCodes'
 
 /**
  * Settings → Product codes, read inside the caller's transaction so the code
@@ -54,13 +54,29 @@ export async function generateUniqueSku(
    */
   prefix?: string | null,
 ): Promise<string> {
-  const code = categoryCode(category)
-  const lockCode = String(prefix ?? '').replace(/[^a-zA-Z]/g, '').toUpperCase() || code
-  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'sku:gen:' + lockCode}))`)
+  // One counter for every category: serialise all mints on one lock.
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('sku:gen'))`)
   const rows = await tx.select({ sku: s.products.sku }).from(s.products)
   const variantRows = await tx.select({ sku: s.productVariants.sku }).from(s.productVariants)
+  // Numbers stay used after a delete: read SKUs from history rows too.
+  const historyRows = await tx.execute(sql`
+    SELECT sku FROM booking_allocations WHERE sku IS NOT NULL
+    UNION ALL SELECT sku FROM sales_invoice_items WHERE sku IS NOT NULL
+    UNION ALL SELECT sku FROM purchase_invoice_items WHERE sku IS NOT NULL
+    UNION ALL SELECT sku FROM purchase_order_items WHERE sku IS NOT NULL
+    UNION ALL SELECT sku FROM refund_line_items WHERE sku IS NOT NULL
+    UNION ALL SELECT sku FROM purchase_return_items WHERE sku IS NOT NULL
+    UNION ALL SELECT sku FROM stock_transfers WHERE sku IS NOT NULL
+    UNION ALL SELECT sku FROM stock_movements WHERE sku IS NOT NULL
+    UNION ALL SELECT sku FROM quotation_items WHERE sku IS NOT NULL
+    UNION ALL SELECT details FROM activity_logs WHERE action = 'SKU retired' AND details IS NOT NULL
+  `)
   return generateSku(
-    [...rows.map((r: { sku: string | null }) => r.sku), ...variantRows.map((r: { sku: string | null }) => r.sku)],
+    [
+      ...rows.map((r: { sku: string | null }) => r.sku),
+      ...variantRows.map((r: { sku: string | null }) => r.sku),
+      ...(historyRows as unknown as Array<{ sku: string | null }>).map((r) => r.sku),
+    ],
     category,
     settings ?? undefined,
     prefix,

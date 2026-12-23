@@ -4,7 +4,7 @@ import {
   appDialogSizeClass,
   shouldConfirmDiscard,
   type AppDialogSize,
-} from './app-dialog'
+} from './app-dialog-utils'
 
 // AppDialog is the app's single dialog wrapper. Radix renders <DialogContent>
 // through a portal, which has no DOM under renderToStaticMarkup, so the markup

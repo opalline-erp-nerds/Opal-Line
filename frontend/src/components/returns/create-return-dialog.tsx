@@ -48,20 +48,24 @@ export function CreateReturnDialog({
   useEffect(() => {
     if (!open) return
     idempotencyKey.current = crypto.randomUUID()
-    setQuery('')
-    setResults([])
-    setOrderId('')
-    setOrderStatus(null)
-    setQty({})
-    setReason('damaged')
-    setNotes('')
-    setError(null)
+    queueMicrotask(() => {
+      setQuery('')
+      setResults([])
+      setOrderId('')
+      setOrderStatus(null)
+      setQty({})
+      setReason('damaged')
+      setNotes('')
+      setError(null)
+    })
   }, [open])
 
   useEffect(() => {
     if (!open) return
     let cancelled = false
-    setSearching(true)
+    queueMicrotask(() => {
+      if (!cancelled) setSearching(true)
+    })
     const timer = window.setTimeout(() => {
       returnsApi
         .searchOrders(query, 20)
@@ -82,12 +86,18 @@ export function CreateReturnDialog({
   }, [open, query])
 
   useEffect(() => {
-    if (!orderId) {
-      setOrderStatus(null)
-      return
-    }
     let cancelled = false
-    setLoadingOrder(true)
+    if (!orderId) {
+      queueMicrotask(() => {
+        if (!cancelled) setOrderStatus(null)
+      })
+      return () => {
+        cancelled = true
+      }
+    }
+    queueMicrotask(() => {
+      if (!cancelled) setLoadingOrder(true)
+    })
     returnsApi
       .orderStatus(orderId)
       .then((res) => {

@@ -2265,6 +2265,8 @@ async function loadOrderProductData(codes: Array<string | null | undefined>): Pr
       optionValues: schema.productVariants.optionValues,
       priceAdjustment: schema.productVariants.priceAdjustment,
       sellingPrice: schema.productVariants.sellingPrice,
+      grossWeight: schema.productVariants.grossWeight,
+      makingCharge: schema.productVariants.makingCharge,
     })
     .from(schema.productVariants)
     .where(inArray(schema.productVariants.sku, skus))
@@ -2303,10 +2305,16 @@ async function loadOrderProductData(codes: Array<string | null | undefined>): Pr
     // only the variant SKU) still prices at base + add-on.
     if (parent) {
       const legacyAddOn = isDefaultVariantRow(v.title, v.optionValues) ? 0 : v.sellingPrice
+      // Independently priced variants bill from their OWN weight and making
+      // charge at the rate, with no parent add-on. Legacy rows keep the add-on.
+      const independent = v.makingCharge != null && !isDefaultVariantRow(v.title, v.optionValues)
       out.push({
         ...toRow(parent),
         sku: v.sku,
-        priceAdjustment: v.priceAdjustment ?? legacyAddOn,
+        netWeight: independent ? (v.grossWeight ?? parent.netWeight) : parent.netWeight,
+        makingCharge: independent ? (v.makingCharge ?? parent.makingCharge) : parent.makingCharge,
+        sellingPrice: independent ? (v.sellingPrice ?? parent.sellingPrice) : parent.sellingPrice,
+        priceAdjustment: independent ? 0 : (v.priceAdjustment ?? legacyAddOn),
       })
     }
   }

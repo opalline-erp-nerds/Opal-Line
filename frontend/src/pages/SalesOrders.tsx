@@ -2607,7 +2607,7 @@ function Customer360Card({ customer }: { customer: string }) {
 
   useEffect(() => {
     if (!open || !customer || state !== 'idle') return
-    load()
+    queueMicrotask(load)
   }, [open, customer, state, load])
 
   if (!customer) return null

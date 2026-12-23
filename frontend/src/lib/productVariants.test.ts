@@ -122,8 +122,8 @@ test('variant options feed the modal dropdown', () => {
   ])
 })
 
-test('scan resolution matches product SKU then variant SKU — never a barcode', () => {
-  const plain = flatProduct({ id: 'p-2', sku: 'BANGLE-1' })
+test('scan resolution matches product barcode, variant barcode, then SKUs — in any case', () => {
+  const plain = flatProduct({ id: 'p-2', sku: 'BANGLE-1', barcode: 'OLPLAINBAR01' })
   const withVars = variantProduct()
 
   const byProductSku = matchProductByCode([withVars, plain], 'ring-42')
@@ -134,10 +134,15 @@ test('scan resolution matches product SKU then variant SKU — never a barcode',
   assert.equal(byVariantSku?.product.id, 'p-1')
   assert.equal(byVariantSku?.variant?.id, 'v-1')
 
-  // Labels carry a QR encoding ONLY the SKU: legacy barcode values (on the
-  // product or its variants) must never resolve to a product.
-  assert.equal(matchProductByCode([plain, withVars], '8900000000017'), null)
-  assert.equal(matchProductByCode([plain, withVars], '8900000000117'), null)
+  // Generated barcodes resolve to the exact product or variant (case-insensitive).
+  const byProductBarcode = matchProductByCode([withVars, plain], 'olplainbar01')
+  assert.equal(byProductBarcode?.product.id, 'p-2')
+  assert.equal(byProductBarcode?.variant, null)
+
+  const byVariantBarcode = matchProductByCode([plain, withVars], '8900000000117')
+  assert.equal(byVariantBarcode?.product.id, 'p-1')
+  assert.equal(byVariantBarcode?.variant?.id, 'v-2')
+
   assert.equal(matchProductByCode([plain], 'nope'), null)
   assert.equal(matchProductByCode([plain], ''), null)
 })

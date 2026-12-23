@@ -4,6 +4,7 @@ import {
   productVariants,
   variantAddOn,
   variantEffectivePrice,
+  variantHasOwnPricing,
   variantLabel,
 } from '@/lib/productVariants'
 import { perUnitLinePrice } from '@/lib/orderPricing'
@@ -40,6 +41,8 @@ export interface SellableItem {
   variantId: string | null
   /** The variant's own SKU when there is one, else the parent product's. */
   sku: string
+  /** Generated Code 128 barcode for this product/variant (scan + search). */
+  barcode?: string | null
   /** `{product.name} - {variant.name} ({variant.sku})`, or `{name} ({sku})`. */
   label: string
   productName: string
@@ -118,6 +121,7 @@ function parentSellable(product: Product): SellableItem {
     productId: product.id,
     variantId: null,
     sku: product.sku ?? '',
+    barcode: product.barcode?.trim() || null,
     label: product.sku ? `${product.name} (${product.sku})` : product.name,
     productName: product.name,
     variantName: null,
@@ -139,11 +143,16 @@ function variantSellable(product: Product, variant: ProductVariant): SellableIte
   const fixedPieceRate =
     product.pieceRateProduct === true ? (positive(product.fixedPieceRate) ?? positive(product.sellingPrice)) : null
   const pricingType: SellablePricingType = fixedPieceRate != null ? 'piece_rate' : 'weight_based'
-  const base = fixedPieceRate ?? (Number(product.sellingPrice) || null)
+  const independent = variantHasOwnPricing(variant)
+  // An independently priced variant bills from its OWN weight and making
+  // charge and carries no parent add-on. Legacy rows keep the parent inputs.
+  const effectivePrice = variantEffectivePrice(product.sellingPrice, variant)
+  const base = independent ? effectivePrice : (fixedPieceRate ?? (Number(product.sellingPrice) || null))
   return {
     productId: product.id,
     variantId: variant.id,
     sku: variant.sku ?? '',
+    barcode: variant.barcode?.trim() || null,
     label: variant.sku
       ? `${product.name} - ${variantLabel(variant)} (${variant.sku})`
       : `${product.name} - ${variantLabel(variant)}`,
@@ -152,12 +161,14 @@ function variantSellable(product: Product, variant: ProductVariant): SellableIte
     // The delta is kept apart from the effective price so a live-rate reprice
     // can rebuild the line without ever re-adding the add-on.
     basePrice: base,
-    priceAdjustment: variantAddOn(variant),
-    price: variantEffectivePrice(base, variant),
-    netWeight: positive(product.netWeight),
-    makingCharge: product.makingCharge != null ? Number(product.makingCharge) : null,
+    priceAdjustment: independent ? 0 : variantAddOn(variant),
+    price: effectivePrice,
+    netWeight: independent ? (positive(variant.grossWeight) ?? positive(product.netWeight)) : positive(product.netWeight),
+    makingCharge: independent
+      ? (variant.makingCharge != null ? Number(variant.makingCharge) : null)
+      : product.makingCharge != null ? Number(product.makingCharge) : null,
     pricingType,
-    fixedPieceRate,
+    fixedPieceRate: independent ? null : fixedPieceRate,
     stock: variant.stock ?? product.stock ?? null,
     stores: [],
     huid: product.huid?.trim() || null,
@@ -236,6 +247,7 @@ export function searchSellableItems(items: SellableItem[], query: string): Sella
   return items.filter(
     (item) =>
       item.sku.toLowerCase().includes(q) ||
+      (item.barcode ?? '').toLowerCase().includes(q) ||
       (item.variantName ?? '').toLowerCase().includes(q) ||
       item.productName.toLowerCase().includes(q) ||
       item.label.toLowerCase().includes(q),
@@ -256,6 +268,10 @@ export function resolveSellableByCode(items: SellableItem[], rawCode: string): S
   const code = rawCode.trim()
   if (!code) return null
   const wanted = code.toLowerCase()
+  // A printed label carries the generated barcode; match it first, then fall
+  // back to the SKU / name so legacy SKU labels still resolve.
+  const byBarcode = items.find((item) => (item.barcode ?? '').trim().toLowerCase() === wanted)
+  if (byBarcode) return byBarcode
   const bySku = items.find((item) => item.sku.trim().toLowerCase() === wanted)
   if (bySku) return bySku
   const byName = items.filter(
@@ -277,7 +293,7 @@ export function sellableItemOptions(
     // The label carries a variant's code already; the parent row still wants
     // its SKU on the second line, exactly as it always did.
     subtitle: item.variantId ? undefined : item.sku || undefined,
-    keywords: [item.productName, item.sku, item.variantName ?? ''].filter(Boolean).join(' '),
+    keywords: [item.productName, item.sku, item.barcode ?? '', item.variantName ?? ''].filter(Boolean).join(' '),
   }))
 }
 
@@ -296,7 +312,7 @@ export function purchasableItemOptions(
     value: item.sku,
     label: item.label,
     subtitle: item.variantId ? undefined : item.sku || undefined,
-    keywords: [item.productName, item.sku, item.variantName ?? ''].filter(Boolean).join(' '),
+    keywords: [item.productName, item.sku, item.barcode ?? '', item.variantName ?? ''].filter(Boolean).join(' '),
   }))
 }
 
