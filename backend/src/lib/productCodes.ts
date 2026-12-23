@@ -181,7 +181,8 @@ export function generateSku(
 ): string {
   const cfg = normalizedCodeSettings(settings)
   const taken = new Set(existing.map((s) => (s ?? '').trim().toUpperCase()).filter(Boolean))
-  let n = maxSequence([...taken], cfg, category, prefix) + 1
+  // One running number across all categories: highest number used anywhere + 1.
+  let n = maxSequence([...taken], cfg) + 1
   let sku = renderSku(cfg, category, n, prefix)
   while (taken.has(sku.toUpperCase())) {
     n += 1
@@ -196,7 +197,7 @@ export function generateSku(
  */
 export function generateVariantSku(parentSku: string, optionValues: string[], taken: Iterable<string>): string {
   const base = parentSku.trim().toUpperCase()
-  const codes = optionValues.map((v) => v.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 3) || 'VAR')
+  const codes = optionValues.map((v) => v.trim().toUpperCase()).filter(Boolean)
   const candidateBase = [base, ...codes].filter(Boolean).join('-')
   const used = new Set([...taken].map((s) => (s ?? '').trim().toUpperCase()))
   let candidate = candidateBase

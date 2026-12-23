@@ -30,7 +30,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { ProductDialog } from '@/components/product-dialog'
 import { productImageGallery } from '@/lib/product-image'
 import { sanitizeProductDescription } from '@/lib/sanitizeHtml'
-import { variantEffectivePrice } from '@/lib/productVariants'
+import { independentVariantPrice, variantEffectivePrice, variantHasOwnPricing } from '@/lib/productVariants'
 import { rowLocationLabel } from '@/lib/locations'
 import { dbApi, shopifyApi } from '@/lib/api'
 import { describeSyncResult } from '@/lib/syncResult'
@@ -48,6 +48,7 @@ export default function ProductDetailPage() {
   const [notice, setNotice] = useState('')
   const [syncing, setSyncing] = useState(false)
   const [galleryIdx, setGalleryIdx] = useState(0)
+  const [variantsOpen, setVariantsOpen] = useState(true)
   // Shopify-style variant rows (loaded only when the product has options).
   const [variants, setVariants] = useState<ProductVariant[]>([])
 
@@ -234,42 +235,72 @@ export default function ProductDetailPage() {
 
       {variants.length > 0 ? (
         <Card>
-          <CardHeader>
-            <CardTitle className="text-sm">Variants</CardTitle>
-            <CardDescription>
-              {product.options?.map((o) => o.name).join(' × ') ?? 'Options'} — {variants.length} combination
-              {variants.length === 1 ? '' : 's'}, each with its own SKU, price and stock.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <div className="overflow-x-auto rounded-lg border">
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Variant</TableHead>
-                    <TableHead>SKU</TableHead>
-                    <TableHead className="text-right">Price</TableHead>
-                    <TableHead className="text-right">Stock</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {variants.map((v) => (
-                    <TableRow key={v.id}>
-                      <TableCell className="font-medium text-foreground">{v.title}</TableCell>
-                      <TableCell className="font-mono text-xs">{v.sku}</TableCell>
-                      <TableCell className="text-right tabular-nums">
-                        {/* Base selling price + the durable add-on — the same
-                            number the push sends to Shopify. A Default-Title
-                            mirror row shows the base alone. */}
-                        {formatCurrency(variantEffectivePrice(product.sellingPrice, v))}
-                      </TableCell>
-                      <TableCell className="text-right tabular-nums">{Math.floor(Number(v.stock) || 0)} pcs</TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
+          <CardHeader className="flex-row items-start justify-between gap-3">
+            <div className="space-y-1">
+              <CardTitle className="text-sm">Variants</CardTitle>
+              <CardDescription>
+                {product.options?.map((o) => o.name).join(' × ') ?? 'Options'} — {variants.length} combination
+                {variants.length === 1 ? '' : 's'}, each with its own size, weight, making charge, SKU, barcode, stock
+                and selling price.
+              </CardDescription>
             </div>
-          </CardContent>
+            <Button
+              variant="outline"
+              size="sm"
+              aria-expanded={variantsOpen}
+              onClick={() => setVariantsOpen((open) => !open)}
+            >
+              <ChevronRight className={cn('h-3.5 w-3.5 transition-transform', variantsOpen && 'rotate-90')} />
+              {variantsOpen ? 'Hide variants' : 'Show variants'}
+            </Button>
+          </CardHeader>
+          {variantsOpen ? (
+            <CardContent>
+              <div className="overflow-x-auto rounded-lg border">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Variant</TableHead>
+                      <TableHead>SKU</TableHead>
+                      <TableHead className="text-right">Price</TableHead>
+                      <TableHead className="text-right">Stock</TableHead>
+                      <TableHead className="text-right">Weight</TableHead>
+                      <TableHead className="text-right">Making charge</TableHead>
+                      <TableHead>Barcode</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {variants.map((v) => {
+                      const own = variantHasOwnPricing(v)
+                      const computed = own
+                        ? independentVariantPrice(v.grossWeight, v.makingCharge, rate, product.gst ?? 3)
+                        : null
+                      const price = own ? (v.sellingPrice ?? computed ?? 0) : variantEffectivePrice(product.sellingPrice, v)
+                      return (
+                        <TableRow key={v.id}>
+                          <TableCell className="font-medium text-foreground">{v.title}</TableCell>
+                          <TableCell className="font-mono text-xs">{v.sku}</TableCell>
+                          <TableCell className="text-right tabular-nums">
+                            {/* Independently priced rows show their own final
+                                price; legacy rows show base + add-on. */}
+                            {formatCurrency(price)}
+                          </TableCell>
+                          <TableCell className="text-right tabular-nums">{Math.floor(Number(v.stock) || 0)} pcs</TableCell>
+                          <TableCell className="text-right tabular-nums">
+                            {v.grossWeight != null ? formatWeight(v.grossWeight) : '—'}
+                          </TableCell>
+                          <TableCell className="text-right tabular-nums">
+                            {v.makingCharge != null ? `₹${Number(v.makingCharge)}/g` : '—'}
+                          </TableCell>
+                          <TableCell className="font-mono text-xs">{v.barcode ?? '—'}</TableCell>
+                        </TableRow>
+                      )
+                    })}
+                  </TableBody>
+                </Table>
+              </div>
+            </CardContent>
+          ) : null}
         </Card>
       ) : null}
 

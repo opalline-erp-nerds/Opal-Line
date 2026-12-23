@@ -2063,6 +2063,7 @@ export function variantPushPrice(
     optionValues?: unknown
     sellingPrice?: unknown
     priceAdjustment?: unknown
+    makingCharge?: unknown
   },
 ): number {
   const base = Number(basePrice)
@@ -2074,6 +2075,11 @@ export function variantPushPrice(
   const a = Number.isFinite(additional) ? additional : 0
   if (isDefaultVariantRow(variant.title, variant.optionValues)) {
     if (b > 0) return Math.round(b * 100) / 100
+    return stored > 0 ? Math.round(stored * 100) / 100 : 0
+  }
+  // Independently priced rows (own weight + making charge) store their final
+  // selling price directly — never re-add the parent base to it.
+  if (variant.makingCharge != null && Number.isFinite(legacy) && variant.sellingPrice != null) {
     return stored > 0 ? Math.round(stored * 100) / 100 : 0
   }
   return finalVariantPrice(b, a)
@@ -2333,6 +2339,9 @@ export interface LocalVariantForPush {
   sellingPrice: number | null
   /** Durable "Add to price (₹)" delta; absent on legacy rows. */
   priceAdjustment?: number | null
+  /** Non-null on independently priced rows (own weight/making formula). */
+  makingCharge?: number | null
+  grossWeight?: number | null
   compareAtPrice: number | null
   stock: number | null
 }
@@ -2954,6 +2963,8 @@ export async function pushProductsToShopify(ids?: string[]): Promise<ShopifyPush
           barcode: v.barcode,
           sellingPrice: v.sellingPrice,
           priceAdjustment: v.priceAdjustment,
+          makingCharge: v.makingCharge,
+          grossWeight: v.grossWeight,
           compareAtPrice: v.compareAtPrice,
           stock: v.stock,
         })
@@ -3744,7 +3755,7 @@ export async function applySilverRate(
   let recomputed = 0
   try {
     const rows = await db
-      .select({ id: schema.products.id, netWeight: schema.products.netWeight, makingCharge: schema.products.makingCharge, sellingPrice: schema.products.sellingPrice, pieceRateProduct: schema.products.pieceRateProduct })
+      .select({ id: schema.products.id, netWeight: schema.products.netWeight, makingCharge: schema.products.makingCharge, sellingPrice: schema.products.sellingPrice, pieceRateProduct: schema.products.pieceRateProduct, gst: schema.products.gst })
       .from(schema.products)
     // Variants keep their own add-on across a rate change. Fetch them once for
     // the whole batch so their EFFECTIVE prices can be rebuilt from the NEW
@@ -3758,6 +3769,8 @@ export async function applySilverRate(
             optionValues: schema.productVariants.optionValues,
             sellingPrice: schema.productVariants.sellingPrice,
             priceAdjustment: schema.productVariants.priceAdjustment,
+            makingCharge: schema.productVariants.makingCharge,
+            grossWeight: schema.productVariants.grossWeight,
           })
           .from(schema.productVariants)
           .where(inArray(schema.productVariants.productId, rows.map((r) => r.id)))
@@ -3793,13 +3806,33 @@ export async function applySilverRate(
       const newBase = computeSellingPrice(rate, netWeight, makingCharge)
       await db.update(schema.products).set({ sellingPrice: newBase, silverRate: rate }).where(eq(schema.products.id, row.id))
       const variants = variantsByProduct.get(row.id) ?? []
+      const gstRate = Number(row.gst ?? 3) || 3
       for (const v of variants) {
-        // The add-on is durable in priceAdjustment; legacy rows still have it
-        // in selling_price. Re-derive the effective price on the NEW base and
-        // never add again: base 700 + add-on 200 = ₹900, not 818 + 700.
-        const addOn = isDefaultVariantRow(v.title, v.optionValues)
-          ? 0
-          : round2(Number(v.priceAdjustment ?? v.sellingPrice ?? 0) || 0)
+        if (isDefaultVariantRow(v.title, v.optionValues)) {
+          await db
+            .update(schema.productVariants)
+            .set({ priceAdjustment: 0, sellingPrice: newBase })
+            .where(eq(schema.productVariants.id, v.id))
+          continue
+        }
+        // Independently priced rows rebuild from their OWN weight and making
+        // charge at the new silver rate (with the product's GST rate).
+        if (v.makingCharge != null) {
+          const weight = Number(v.grossWeight ?? 0)
+          const making = Number(v.makingCharge ?? 0)
+          const effective =
+            weight > 0
+              ? round2((rate + making) * weight * (1 + gstRate / 100))
+              : round2(Number(v.sellingPrice ?? 0) || 0)
+          const addOn = Math.max(0, round2(effective - newBase))
+          await db
+            .update(schema.productVariants)
+            .set({ priceAdjustment: addOn, sellingPrice: effective })
+            .where(eq(schema.productVariants.id, v.id))
+          continue
+        }
+        // Legacy add-on rows: base + durable add-on, never re-adding the base.
+        const addOn = round2(Number(v.priceAdjustment ?? v.sellingPrice ?? 0) || 0)
         await db
           .update(schema.productVariants)
           .set({ priceAdjustment: addOn, sellingPrice: round2(newBase + addOn) })

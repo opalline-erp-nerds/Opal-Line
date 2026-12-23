@@ -169,8 +169,11 @@ export const updateInvoiceSchema = createInvoiceSchema.partial()
 export const createProductSchema = z.object({
   name: z.string().min(1, 'Product name is required').max(255),
   sku: z.string().min(1, 'SKU is required').max(100),
+  huid: z.string().max(100).nullable().optional().or(z.literal('')),
   category: z.string().min(1, 'Category is required').max(100),
-  collection: z.string().max(100).optional().or(z.literal('')),
+  collection: z.string().max(100).nullable().optional().or(z.literal('')),
+  collectionId: z.string().max(100).nullable().optional().or(z.literal('')),
+  categoryId: z.string().max(100).nullable().optional().or(z.literal('')),
   purity: z.number().min(0).max(100).optional(),
   grossWeight: z.number().min(0).optional(),
   stoneWeight: z.number().min(0).optional(),
@@ -179,18 +182,33 @@ export const createProductSchema = z.object({
   gst: z.number().min(0).max(100).optional(),
   hsn: z.string().max(50).optional().or(z.literal('')),
   supplier: z.string().max(255).optional().or(z.literal('')),
+  supplierId: z.string().max(100).nullable().optional().or(z.literal('')),
   silverRate: z.number().min(0).optional(),
   sellingPrice: z.number().min(0).optional(),
-  compareAtPrice: z.number().min(0).optional(),
+  pieceRateProduct: z.boolean().optional(),
+  fixedPieceRate: z.number().min(0).nullable().optional(),
+  compareAtPrice: z.number().min(0).nullable().optional(),
+  costPrice: z.number().min(0).nullable().optional(),
   stock: z.number().int().min(0).optional(),
   reorderLevel: z.number().int().min(0).optional(),
   shopifyId: z.string().max(100).optional().or(z.literal('')),
+  shopifyStatus: z.string().max(50).optional().or(z.literal('')),
   status: z.string().max(50).optional().or(z.literal('')),
-  image: z.string().url().max(500).optional().or(z.literal('')),
+  // Image may be an absolute URL, a data URL or a local /uploads path.
+  image: z.string().max(2000).nullable().optional().or(z.literal('')),
+  images: z.array(z.string().max(2000)).max(20).nullable().optional(),
   vendor: z.string().max(255).optional().or(z.literal('')),
+  description: z.string().max(20000).nullable().optional().or(z.literal('')),
   productType: z.string().max(100).optional().or(z.literal('')),
   tags: z.string().max(500).optional().or(z.literal('')),
   trackInventory: z.boolean().optional(),
+  chargeOnTax: z.boolean().optional(),
+  options: z.array(z.object({
+    name: z.string().min(1).max(100),
+    values: z.array(z.string().min(1).max(100)).min(1),
+  })).nullable().optional(),
+  setup: z.record(z.string(), z.unknown()).nullable().optional(),
+  createdAt: z.string().max(64).optional(),
 })
 
 export const updateProductSchema = createProductSchema.partial()
@@ -200,13 +218,13 @@ export const updateProductSchema = createProductSchema.partial()
 // and one validated row per option-value combination.
 export const productOptionSchema = z.object({
   name: z.string().min(1, 'Option name is required').max(100),
-  values: z.array(z.string().min(1).max(100)).min(1, 'At least one value is required').max(50),
+  values: z.array(z.string().min(1).max(100)).min(1, 'At least one value is required'),
 })
 
 export const productVariantSchema = z.object({
   id: z.string().max(64).optional(),
   title: z.string().min(1, 'Variant title is required').max(255),
-  optionValues: z.array(z.string().min(1).max(100)).min(1).max(3),
+  optionValues: z.array(z.string().min(1).max(100)).min(1),
   sku: z.string().min(1, 'Variant SKU is required').max(100),
   /** Effective price (base + add-on). Recomputed server-side on save. */
   sellingPrice: z.number().min(0).optional(),
@@ -215,14 +233,16 @@ export const productVariantSchema = z.object({
   compareAtPrice: z.number().min(0).optional(),
   costPrice: z.number().min(0).optional(),
   grossWeight: z.number().min(0).optional(),
+  /** Per-variant making charge (₹/g); present on independently priced rows. */
+  makingCharge: z.number().min(0).optional(),
   stock: z.number().int().min(0),
   reorderLevel: z.number().int().min(0).optional(),
   status: z.string().max(50).optional(),
 })
 
 export const saveProductVariantsSchema = z.object({
-  options: z.array(productOptionSchema).min(1, 'At least one option is required').max(3),
-  variants: z.array(productVariantSchema).min(1, 'At least one variant is required').max(200),
+  options: z.array(productOptionSchema).min(1, 'At least one option is required'),
+  variants: z.array(productVariantSchema).min(1, 'At least one variant is required'),
 })
 
 export const createCustomerSchema = z.object({

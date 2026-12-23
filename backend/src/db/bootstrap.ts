@@ -260,6 +260,7 @@ const STOCK_LEDGER_DDL: string[] = [
     compare_at_price numeric,
     cost_price numeric,
     gross_weight numeric,
+    making_charge numeric,
     stock integer NOT NULL DEFAULT 0,
     reorder_level integer,
     status text,
@@ -278,6 +279,7 @@ const STOCK_LEDGER_DDL: string[] = [
   `ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS compare_at_price numeric`,
   `ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS cost_price numeric`,
   `ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS gross_weight numeric`,
+  `ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS making_charge numeric`,
   `ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS reorder_level integer`,
   // Carry the legacy colour/price data forward. The column checks keep this
   // safe on fresh installs, where those columns do not exist.
@@ -330,9 +332,32 @@ const STOCK_LEDGER_DDL: string[] = [
             IS DISTINCT FROM v.selling_price;
    END $$`,
   `CREATE UNIQUE INDEX IF NOT EXISTS product_variants_sku_idx ON product_variants (sku)`,
+  `ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS barcode text`,
   `ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS shopify_variant_id text`,
   `CREATE UNIQUE INDEX IF NOT EXISTS product_variants_shopify_variant_id_idx ON product_variants (shopify_variant_id) WHERE shopify_variant_id IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS product_variants_product_id_idx ON product_variants (product_id)`,
+  // Barcode identity: one barcode identifies exactly one product or variant.
+  // Partial unique indexes (empty/NULL exempt) are the database backstop;
+  // generation/claiming runs under an advisory lock in src/lib/barcodeIdentity.ts.
+  // The DO block keeps an existing install with legacy duplicate values from
+  // failing to boot: the index is simply retried on the next boot once the
+  // duplicates are resolved, and the application still prevents new duplicates.
+  `CREATE INDEX IF NOT EXISTS products_barcode_idx ON products (barcode) WHERE barcode IS NOT NULL AND barcode <> ''`,
+  `DO $$ BEGIN
+     BEGIN
+       CREATE UNIQUE INDEX IF NOT EXISTS products_barcode_unique_idx ON products (barcode) WHERE barcode IS NOT NULL AND barcode <> '';
+     EXCEPTION WHEN unique_violation THEN
+       RAISE NOTICE 'products: duplicate legacy barcodes exist; unique barcode index deferred';
+     END;
+   END $$`,
+  `CREATE INDEX IF NOT EXISTS product_variants_barcode_idx ON product_variants (barcode) WHERE barcode IS NOT NULL AND barcode <> ''`,
+  `DO $$ BEGIN
+     BEGIN
+       CREATE UNIQUE INDEX IF NOT EXISTS product_variants_barcode_unique_idx ON product_variants (barcode) WHERE barcode IS NOT NULL AND barcode <> '';
+     EXCEPTION WHEN unique_violation THEN
+       RAISE NOTICE 'product_variants: duplicate legacy barcodes exist; unique barcode index deferred';
+     END;
+   END $$`,
 ]
 
 /**
