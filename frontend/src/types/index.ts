@@ -1004,7 +1004,7 @@ export interface Product {
   compareAtPrice?: number | null
   stock: number
   reorderLevel: number
-  shopifyStatus: 'synced' | 'pending' | 'not-listed' | 'error' | null
+  shopifyStatus: 'synced' | 'pending' | 'not-listed' | 'error' | 'deleted_on_shopify' | null
   shopifyId?: string
   status: 'active' | 'inactive' | 'draft' | null
   image?: string | null
