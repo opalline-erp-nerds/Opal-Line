@@ -120,7 +120,7 @@ export default function ProductDetailPage() {
 
   if (loading) {
     return (
-      <div className="flex h-full min-h-0 flex-col gap-3 overflow-hidden px-3 py-3">
+      <div className="product-view-page flex h-full min-h-0 flex-col gap-3 overflow-hidden px-3 py-3">
         <Skeleton className="h-8 w-72" />
         <Skeleton className="h-16 w-full" />
         <Skeleton className="min-h-0 flex-1 rounded-lg" />
@@ -130,7 +130,7 @@ export default function ProductDetailPage() {
 
   if (error) {
     return (
-      <div className="flex h-full min-h-0 flex-col items-start gap-3 overflow-hidden px-3 py-4">
+      <div className="product-view-page flex h-full min-h-0 flex-col items-start gap-3 overflow-hidden px-3 py-4">
         <p className="text-sm text-red-600 dark:text-red-400">{error}</p>
         <Button variant="outline" size="sm" onClick={reload}>Try again</Button>
       </div>
@@ -139,9 +139,9 @@ export default function ProductDetailPage() {
 
   if (!product) {
     return (
-      <div className="flex h-full min-h-0 flex-col gap-2 overflow-hidden px-3 py-4">
+      <div className="product-view-page flex h-full min-h-0 flex-col gap-2 overflow-hidden px-3 py-4">
         <p className="text-sm text-muted-foreground">Product not found.</p>
-        <Link to="/products" className="text-sm text-primary-700 hover:underline">Back to products</Link>
+        <Link to="/products" className="text-sm text-primary-700">Back to products</Link>
       </div>
     )
   }
@@ -181,7 +181,7 @@ export default function ProductDetailPage() {
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col gap-2 overflow-hidden px-3 py-2">
+    <div className="product-view-page flex h-full min-h-0 flex-col gap-2 overflow-hidden px-3 py-2">
       <div className="flex shrink-0 flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
@@ -272,7 +272,7 @@ export default function ProductDetailPage() {
                 {variantRows.map((row) => (
                   <tr
                     key={row.variant.id}
-                    className={cn('cursor-pointer border-t hover:bg-muted/40', selectedVariant?.id === row.variant.id && 'bg-primary-50/50')}
+                    className={cn('cursor-pointer border-t', selectedVariant?.id === row.variant.id && 'bg-primary-50/50')}
                     onClick={() => selectVariant(row.variant.id)}
                   >
                     <td className="px-3 py-1.5 font-medium">{row.variant.title || row.variant.name || row.variant.sku}</td>
@@ -292,7 +292,7 @@ export default function ProductDetailPage() {
                         </span>
                         <button
                           type="button"
-                          className="rounded p-0.5 text-muted-foreground hover:text-foreground"
+                          className="rounded p-0.5 text-muted-foreground"
                           title="Print labels"
                           onClick={(e) => {
                             e.stopPropagation()
@@ -312,12 +312,12 @@ export default function ProductDetailPage() {
       ) : null}
 
       <Tabs value={tab} onValueChange={(value) => setTab(value as TabId)} className="flex min-h-0 flex-1 flex-col">
-        <TabsList className="h-auto w-full shrink-0 justify-start gap-1 overflow-x-auto rounded-none bg-transparent p-0 shadow-none">
+        <TabsList className="product-view-tabs h-auto w-full shrink-0 justify-start gap-1 overflow-x-auto rounded-none bg-transparent p-0 shadow-none">
           {TABS.map((item) => (
             <TabsTrigger
               key={item.v}
               value={item.v}
-              className="rounded-md border border-border px-3 py-1.5 text-xs data-[state=active]:border-foreground data-[state=active]:bg-card"
+              className="product-view-tab rounded-md border border-border bg-card px-3 py-1.5 text-xs text-foreground data-[state=active]:border-transparent"
             >
               {item.v === 'overview' ? <Gem className="h-3.5 w-3.5" /> : null}
               {item.label}
