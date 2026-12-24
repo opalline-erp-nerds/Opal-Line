@@ -204,7 +204,9 @@ test.describe('invoice mutations round-trip', () => {
   test('product created through the dialog appears and deletes cleanly', async ({ page }) => {
     const stamp = Date.now()
     const name = `E2E Product ${stamp}`
-    const sku = `E2E-PRD-${stamp}`
+    // The form mints the SKU itself (there is no manual SKU input any more),
+    // so it is captured from the read-only SKU chip once a category is chosen.
+    let sku = ''
 
     const apiClient = await api()
     try {
@@ -216,26 +218,25 @@ test.describe('invoice mutations round-trip', () => {
       const dialog = page.getByRole('dialog')
       await expect(dialog).toBeVisible({ timeout: 10000 })
       await dialog.getByPlaceholder('e.g. Silver Classic Ring').fill(name)
-      // The category picks the pricing group and the collection picks the
-      // product grouping, which determines the auto-generated SKU prefix; a
-      // manually typed SKU stays possible on a new product.
-      await dialog.getByLabel('Category').selectOption('Silver Jewels')
-      await dialog.getByRole('button', { name: 'Select a collection…' }).click()
-      await page.getByRole('button', { name: 'Rings', exact: true }).click()
-      await dialog.getByLabel('Product SKU').fill(sku)
-      // The dialog refuses to save without a priceable product: a valid silver
-      // rate is mandatory and net weight drives the auto-computed selling price.
-      // These pricing inputs have no placeholder or accessible name (the Field
-      // label isn't associated), so address them structurally: each field is a
-      // wrapper div whose second child is the input. Tailwind's `space-y-1.5`
-      // class can't be used in a CSS selector without escaping, so target divs
-      // generically and disambiguate by the label text inside the wrapper.
-      const field = (label: string) =>
-        dialog
-          .locator('div:has(> label)', { hasText: label })
-          .locator('input')
-      await field('Net weight (g)').fill('5')
-      await field('Silver rate (₹/g) *').fill('90')
+      // The category picks the pricing group AND the product grouping that
+      // determines the auto-generated SKU prefix. The redesign replaced the old
+      // Category + "Select a collection…" pair with one Category select whose
+      // options are the catalogue categories (value is the stable category id).
+      // There is no manual SKU field any more — the form mints the SKU as soon
+      // as a category is chosen, so the test reads it back from the read-only
+      // SKU chip instead of typing one.
+      await dialog.getByLabel('Category', { exact: true }).selectOption('CAT-RNG')
+      // Wait for a REAL SKU: the chip shows `—` before a category is chosen and
+      // `…` while `getNextSku` is in flight, so only an other token counts.
+      const skuChip = dialog.getByText(/^SKU: /)
+      await expect(skuChip).not.toHaveText(/^SKU: (?:—|\.\.\.|…)$/, { timeout: 10000 })
+      const sku = (await skuChip.innerText()).replace(/^SKU:\s*/, '').trim()
+      expect(sku, 'the form must mint a SKU once a grouping is chosen').not.toBe('—')
+      // Net weight drives the auto-computed selling price (a valid silver rate
+      // is mandatory). Both fields carry an aria-label in the redesign, so they
+      // no longer need the structural wrapper-div workaround.
+      await dialog.getByLabel('Net weight').fill('5')
+      await dialog.getByLabel('Silver rate').fill('90')
       await dialog.getByRole('button', { name: 'Save' }).click()
 
       // The new product must land in the table (dialog closes on save).
@@ -259,9 +260,13 @@ test.describe('invoice mutations round-trip', () => {
       await page.reload()
       await expect(page.locator('table tbody tr', { hasText: sku })).toHaveCount(0, { timeout: 20000 })
     } finally {
-      // Belt and braces: if the assertion above failed mid-flight, still remove the fixture.
+      // Belt and braces: if the assertion above failed mid-flight, still remove
+      // the fixture. The SKU is minted by the form, so key the sweep on the
+      // fixture's product NAME (its prefix is fixed by this test).
       const list = await (await apiClient.get('/api/v1/db/products?limit=200')).json()
-      const doomed = (list.data as Array<{ id: string; sku: string }>).filter((r) => r.sku.startsWith('E2E-PRD-'))
+      const doomed = (list.data as Array<{ id: string; name: string }>).filter(
+        (r) => typeof r.name === 'string' && r.name.startsWith('E2E Product'),
+      )
       for (const r of doomed) await apiClient.del(`/api/v1/db/products/${r.id}`)
       await apiClient.dispose()
     }
