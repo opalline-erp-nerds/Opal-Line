@@ -996,7 +996,16 @@ export default function ProductFormPage() {
           // variant inputs, so a refresh/re-open shows the same price.
           const effective =
             total != null ? total : Math.round((sellingPrice + fallbackAddOn) * 100) / 100
-          const addOn = Math.max(0, Math.round((effective - sellingPrice) * 100) / 100)
+          // `priceAdjustment` is the EX-GST "Add to price (₹)" every consumer
+          // reads (`variantEffectivePrice` rebuilds the GST-inclusive price as
+          // `base + addOn × 1.03`). `effective` and `sellingPrice` are both
+          // GST-inclusive, so strip the GST off the delta; the legacy `v.price`
+          // path already carries an EX-GST add-on. The variant-save endpoint
+          // recomputes this for independently priced rows anyway — sending the
+          // right unit keeps the two in step.
+          const addOn = total != null
+            ? Math.max(0, Math.round(((total - sellingPrice) / (1 + tax / 100)) * 100) / 100)
+            : Math.max(0, fallbackAddOn)
           return {
             id: v.id,
             title: v.title,
@@ -1216,10 +1225,22 @@ export default function ProductFormPage() {
   const barcodePreview = barcode ? code128Svg(barcode) : null
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/45 p-4">
+    // The product form renders as a full-screen popup overlay rather than a
+    // routed page body, so it carries the dialog semantics that overlay
+    // implies: role="dialog" + aria-modal, labelled by its own title. The title
+    // is the page's single <h1>, matching every other ERP route (e2e/ui.spec.ts
+    // asserts one visible level-1 heading per route).
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="product-form-title"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/45 p-4"
+    >
       <div className="relative flex max-h-[90vh] w-[80vw] min-h-0 flex-col overflow-hidden rounded-xl bg-[#f7faf8] text-[#1d2b27] shadow-2xl">
         <div className="flex shrink-0 items-center justify-between border-b border-[#dbe5e2] bg-[#f4f8f7] px-6 py-3">
-          <h2 className="text-[16px] font-semibold text-[#1d2b27]">{editing ? 'Edit product' : 'Add product'}</h2>
+          <h1 id="product-form-title" className="text-[16px] font-semibold text-[#1d2b27]">
+            {editing ? 'Edit product' : 'Add product'}
+          </h1>
           <button
             type="button"
             onClick={close}

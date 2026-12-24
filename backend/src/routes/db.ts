@@ -7838,8 +7838,12 @@ dbRouter.put('/products/:id/variants', requireAnyPermission(['products', 'invent
             : null
         effectivePrice = roundMoney(Number(computed ?? v.sellingPrice ?? previousPrice ?? basePrice) || 0)
         // Kept for older readers only; billing and Shopify read the effective
-        // price of an independently priced row.
-        addOn = Math.max(0, roundMoney(effectivePrice - basePrice))
+        // price of an independently priced row. Store it EX-GST like every
+        // other row: `selling_price` is documented as `base + priceAdjustment
+        // × 1.03` (db/schema.ts) and `variantEffectivePrice`, the Shopify
+        // reprice and the product detail all rebuild the price that way, so a
+        // GST-inclusive delta here inflated each of them by the GST rate.
+        addOn = Math.max(0, roundMoney((effectivePrice - basePrice) / (1 + SALES_GST_RATE / 100)))
       } else {
         // The dialog now sends BOTH fields. The explicit delta always wins;
         // rows saved before the column existed fall back to the stored add-on.
