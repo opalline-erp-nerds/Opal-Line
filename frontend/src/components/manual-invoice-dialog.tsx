@@ -13,6 +13,7 @@ import { useSilverRate } from '@/lib/silver-rate-context'
 import { lineAmount, invoiceDiscountTotal, invoiceTotalsPreview } from '@/lib/invoicePricing'
 import { applyInvoiceScan, emptyInvoiceLine, invoiceStockError, lineFromSellable, type InvoiceDraftLine } from '@/lib/invoiceScan'
 import { flattenSellableItems, resolveSellableByCode, searchSellableItems, sellableItemValue, type SellableItem } from '@/lib/sellableItems'
+import { productDropdownVisible } from '@/lib/productPicker'
 import type { Invoice, Product } from '@/types'
 
 /** Sentinel: the line's product is typed by hand, not picked from the catalogue. */
@@ -105,6 +106,13 @@ export function ManualInvoiceDialog({
   // Tracks the query whose results are in hits, so the spinner is
   // derived (not set synchronously in the search effect).
   const [resolvedProductQuery, setResolvedProductQuery] = useState('')
+  /**
+   * The ONE line row whose product input owns the search. Every row renders
+   * the same picker, so without this a single shared query opened the
+   * suggestion list under every row at once (typing in line #3 used to drop
+   * the list under #1, #2 and #3 together).
+   */
+  const [activeProductRow, setActiveProductRow] = useState<number | null>(null)
   const [form, setForm] = useState<DraftForm>(emptyForm)
   const [lines, setLines] = useState<DraftLine[]>([emptyLine()])
   const [scanCode, setScanCode] = useState('')
@@ -125,6 +133,7 @@ export function ManualInvoiceDialog({
       setProductQuery('')
       setHits([])
       setServerHits([])
+      setActiveProductRow(null)
       setScanCode('')
       setScanNote('')
       setForm({ ...emptyForm(), customer: initialCustomer ?? '', customerPhone: initialCustomerPhone ?? '' })
@@ -190,8 +199,12 @@ export function ManualInvoiceDialog({
   const setLine = (index: number, patch: Partial<DraftLine>) =>
     setLines((prev) => prev.map((l, i) => (i === index ? { ...l, ...patch } : l)))
 
-  const removeLine = (index: number) =>
+  const removeLine = (index: number) => {
+    // Dropping a row must not leave its dropdown pointing at a row index that
+    // no longer exists.
+    setActiveProductRow(null)
     setLines((prev) => (prev.length === 1 ? [emptyLine()] : prev.filter((_, i) => i !== index)))
+  }
 
   /**
    * Picking a row prefills its identity and the numbers that drive the price,
@@ -451,61 +464,95 @@ export function ManualInvoiceDialog({
                   return (
                     <tr key={index} className="border-b border-border/40 last:border-0">
                       <td className="px-2 py-1.5">
-                        <Input
-                          value={line.sku ? `${line.product} (${line.sku})` : line.product}
-                          onChange={(e) => {
-                            const v = e.target.value
-                            // Typing clears the picked row (back to a hand line)
-                            // and re-runs the product search.
-                            setLine(index, {
-                              product: v,
-                              sku: '',
-                              productId: '',
-                              variantId: '',
-                              netWeight: '',
-                              makingCharge: '',
-                              pieceRate: '',
-                              priceAdjustment: '',
-                              stock: null,
-                              discount: '',
-                              huid: '',
-                            })
-                            setProductQuery(v)
-                          }}
-                          placeholder="Search name or SKU…"
-                          className="h-8 text-xs"
-                          aria-label="Search products"
-                        />
-                        {productQuery.trim() !== '' && (hits.length > 0 || searchingProducts) ? (
-                          <div className="mt-1 max-h-32 overflow-auto rounded-md border border-border/60 bg-card p-1">
-                            {searchingProducts && hits.length === 0 ? (
-                              <p className="flex items-center gap-2 px-2 py-1 text-[11px] text-muted-foreground">
-                                <Loader2 className="h-3 w-3 animate-spin" /> Searching…
-                              </p>
-                            ) : (
-                              hits.map((item) => (
-                                <button
-                                  key={sellableItemValue(item)}
-                                  type="button"
-                                  onClick={() => {
-                                    pickProduct(index, sellableItemValue(item))
-                                    setProductQuery('')
-                                  }}
-                                  className="flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left text-[11px] transition-colors hover:bg-muted"
-                                >
-                                  {/* The label already carries the variant's
-                                      code — `silver toy - red (OL-GIF-001-RED)`. */}
-                                  <span className="truncate">{item.label}</span>
-                                  {item.pricingType === 'piece_rate' && item.fixedPieceRate != null ? (
-                                    <span className="shrink-0 rounded bg-emerald-100 px-1 text-[9px] font-semibold text-emerald-700">
-                                      fixed ₹{item.fixedPieceRate}/pc
-                                    </span>
-                                  ) : null}
-                                </button>
-                              ))
-                            )}
-                          </div>
-                        ) : null}
+                        {/* ONE row owns the picker: `activeProductRow` decides
+                            whose list is open, so typing here can never open
+                            its neighbours'. The list is rendered IN FLOW under
+                            this row's input — as an `absolute` overlay it was
+                            clipped by the table's `overflow-x-auto` wrapper
+                            (which computes `overflow-y: auto`) and never
+                            appeared, while still growing only this row. */}
+                        <div className="relative">
+                          <Input
+                            value={line.sku ? `${line.product} (${line.sku})` : line.product}
+                            onChange={(e) => {
+                              const v = e.target.value
+                              // Typing clears the picked row (back to a hand line)
+                              // and re-runs the product search.
+                              setLine(index, {
+                                product: v,
+                                sku: '',
+                                productId: '',
+                                variantId: '',
+                                netWeight: '',
+                                makingCharge: '',
+                                pieceRate: '',
+                                priceAdjustment: '',
+                                stock: null,
+                                discount: '',
+                                huid: '',
+                              })
+                              setActiveProductRow(index)
+                              setProductQuery(v)
+                            }}
+                            onFocus={() => {
+                              // Moving to another row hands it the search — and
+                              // drops the previous row's query, so its results
+                              // can never be listed under this input.
+                              if (activeProductRow !== index) setProductQuery('')
+                              setActiveProductRow(index)
+                            }}
+                            onBlur={() => setActiveProductRow(null)}
+                            onKeyDown={(e) => {
+                              if (e.key !== 'Escape') return
+                              e.preventDefault()
+                              setProductQuery('')
+                              setActiveProductRow(null)
+                            }}
+                            placeholder="Search name or SKU…"
+                            className="h-8 text-xs"
+                            aria-label="Search products"
+                          />
+                          {productDropdownVisible({
+                            activeRow: activeProductRow,
+                            rowIndex: index,
+                            query: productQuery,
+                            hasHits: hits.length > 0,
+                            searching: searchingProducts,
+                          }) ? (
+                            <div className="relative z-10 mt-1 max-h-32 w-full overflow-auto rounded-md border border-border/60 bg-card p-1 shadow-md">
+                              {searchingProducts && hits.length === 0 ? (
+                                <p className="flex items-center gap-2 px-2 py-1 text-[11px] text-muted-foreground">
+                                  <Loader2 className="h-3 w-3 animate-spin" /> Searching…
+                                </p>
+                              ) : (
+                                hits.map((item) => (
+                                  <button
+                                    key={sellableItemValue(item)}
+                                    type="button"
+                                    // Keep focus on the input so `onBlur` cannot
+                                    // close the list before this click lands.
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={() => {
+                                      pickProduct(index, sellableItemValue(item))
+                                      setProductQuery('')
+                                      setActiveProductRow(null)
+                                    }}
+                                    className="flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left text-[11px] transition-colors hover:bg-muted"
+                                  >
+                                    {/* The label already carries the variant's
+                                        code — `silver toy - red (OL-GIF-001-RED)`. */}
+                                    <span className="truncate">{item.label}</span>
+                                    {item.pricingType === 'piece_rate' && item.fixedPieceRate != null ? (
+                                      <span className="shrink-0 rounded bg-emerald-100 px-1 text-[9px] font-semibold text-emerald-700">
+                                        fixed ₹{item.fixedPieceRate}/pc
+                                      </span>
+                                    ) : null}
+                                  </button>
+                                ))
+                              )}
+                            </div>
+                          ) : null}
+                        </div>
                       </td>
                       <td className="px-2 py-1.5">
                         <Input value={line.huid} onChange={(e) => setLine(index, { huid: e.target.value })} aria-label={`HUID for line ${index + 1}`} placeholder="HUID" className="h-8 text-xs" maxLength={32} />

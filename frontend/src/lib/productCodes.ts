@@ -12,7 +12,7 @@ import type { AppSettings, Product } from '@/types'
  *   {SEQ}      zero-padded running sequence (minimum three digits, e.g. 001)
  *   {SUFFIX}   settings suffix (default empty)
  * The default template `{PREFIX}-{CATEGORY}-{SEQ}` renders the house style
- * OL-RNG-001: category-based, sequences independent per category code.
+ * OL-RNG-001: category-based, with one running sequence across all categories.
  *
  * No barcodes are generated anywhere: printed labels carry a QR code that
  * encodes only the SKU.
@@ -150,8 +150,9 @@ export function maxSequence(
 }
 
 /**
- * Next free SKU for the category under the configured format: that category's
- * max sequence + 1, bumped while the candidate is already taken.
+ * Next free SKU under the configured format: the highest sequence used by any
+ * product + 1, bumped while the candidate is already taken. One running
+ * number is shared across all categories.
  */
 export function generateSku(
   existing: Array<Product | string | null>,
@@ -166,7 +167,7 @@ export function generateSku(
       .map((s) => s.trim().toUpperCase())
       .filter(Boolean),
   )
-  let n = maxSequence([...taken], cfg, category, prefix) + 1
+  let n = maxSequence([...taken], cfg) + 1
   let sku = renderSku(cfg, category, n, prefix)
   while (taken.has(sku.toUpperCase())) {
     n += 1
@@ -224,7 +225,7 @@ export function combineOptions(options: Array<{ name: string; values: string[] }
  */
 export function generateVariantSku(parentSku: string, optionValues: string[], taken: Iterable<string>): string {
   const base = parentSku.trim().toUpperCase()
-  const codes = optionValues.map((v) => v.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 3) || 'VAR')
+  const codes = optionValues.map((v) => v.trim().toUpperCase()).filter(Boolean)
   const candidateBase = [base, ...codes].filter(Boolean).join('-')
   const used = new Set([...taken].map((s) => (s ?? '').trim().toUpperCase()))
   let candidate = candidateBase

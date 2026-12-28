@@ -81,6 +81,7 @@ function toLabelProduct(p: Product): LabelProduct {
     id: p.id,
     name: p.name,
     sku: p.sku,
+    barcode: p.barcode ?? undefined,
     price: p.sellingPrice ?? 0,
     weight: p.netWeight || undefined,
     purity: p.purity,
@@ -263,7 +264,7 @@ export default function BarcodeLabelsPage() {
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
     return products.filter((p) => {
-      if (q && !(`${p.name} ${p.sku}`.toLowerCase().includes(q))) return false
+      if (q && !(`${p.name} ${p.sku} ${p.barcode ?? ''}`.toLowerCase().includes(q))) return false
       if (category !== 'all' && p.category !== category) return false
       if (stockFilter === 'in' && !(p.stock > 0)) return false
       if (stockFilter === 'out' && p.stock !== 0) return false

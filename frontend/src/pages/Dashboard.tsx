@@ -180,6 +180,7 @@ export default function DashboardPage() {
   const [kpisError, setKpisError] = useState<string | null>(null)
   const [dbError, setDbError] = useState<string | null>(null)
   const [refreshTick, setRefreshTick] = useState(0)
+  const [generatedAtLabel] = useState(() => new Date().toLocaleString('en-IN'))
 
   // Persist the page-wide range in sessionStorage: it survives in-app
   // navigation and a reload, and clears when the app closes.
@@ -327,7 +328,9 @@ export default function DashboardPage() {
     let cancelled = false
     // A new range replaces every figure in these cards, so show the skeleton
     // instead of last range's totals while the request is in flight.
-    setSalesInsightsLoading(true)
+    queueMicrotask(() => {
+      if (!cancelled) setSalesInsightsLoading(true)
+    })
     dbApi
       .getSalesInsights(rangeToQuery(period, customRange))
       .then((data) => {
@@ -354,7 +357,9 @@ export default function DashboardPage() {
     // Rankings belong to one platform and one range. Clearing the loading flag
     // keeps the previous selection's best sellers off the screen while the new
     // ranking is fetched, so a Shopify card can never show ERP numbers.
-    setTopProductsLoading(true)
+    queueMicrotask(() => {
+      if (!cancelled) setTopProductsLoading(true)
+    })
     dbApi
       .getTopProducts(rangeToQuery(period, customRange), salesSource)
       .then((data) => {
@@ -379,7 +384,9 @@ export default function DashboardPage() {
   // its own effect so switching a source refetches just this card.
   useEffect(() => {
     let cancelled = false
-    setPaymentStatusLoading(true)
+    queueMicrotask(() => {
+      if (!cancelled) setPaymentStatusLoading(true)
+    })
     dbApi
       .getPaymentStatus(rangeToQuery(period, customRange), salesSource)
       .then((data) => {
@@ -446,7 +453,7 @@ export default function DashboardPage() {
       <div className="hidden print:block">
         <h1 className="text-lg font-bold text-foreground">Opal Line Billing — Dashboard</h1>
         <p className="text-xs text-muted-foreground">
-          Generated {new Date().toLocaleString('en-IN')} · {resolveClientRange(period, customRange).rangeText}
+          Generated {generatedAtLabel} · {resolveClientRange(period, customRange).rangeText}
         </p>
       </div>
 
@@ -1054,6 +1061,7 @@ function PeriodSelect({
   const [open, setOpen] = useState(false)
   const [customMode, setCustomMode] = useState(false)
   const [draft, setDraft] = useState<DateRange>(range ?? defaultRange())
+  const [todayIso] = useState(() => toISODate(new Date()))
 
   const selected = PERIODS.find((p) => p.key === value) ?? PERIODS[1]
   const display =
@@ -1124,7 +1132,7 @@ function PeriodSelect({
                 <input
                   type="date"
                   value={draft.end}
-                  max={toISODate(new Date())}
+                  max={todayIso}
                   onChange={(e) => setDraft((d) => ({ ...d, end: e.target.value }))}
                   className="h-7 w-full rounded-md border bg-card px-2 text-xs text-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
                 />

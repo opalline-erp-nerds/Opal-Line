@@ -12,6 +12,7 @@ import {
   generateLabelQrBuffer,
   generateLabelsPDF,
   labelCode,
+  labelScanPayload,
   qrQuietMm,
   qrTopMm,
   resolveLabelPreset,
@@ -194,6 +195,13 @@ test('resolveLabelPreset honours a legacy businessName override', () => {
 })
 
 // 11/12. Content, long names, missing optional fields -------------------------
+
+test('labelScanPayload prefers the generated barcode and falls back to the SKU', () => {
+  assert.equal(labelScanPayload({ sku: 'OL-RNG-001', barcode: 'OL7F3K9M2QXAB' }), 'OL7F3K9M2QXAB')
+  assert.equal(labelScanPayload({ sku: 'OL-RNG-001', barcode: '  ' }), 'OL-RNG-001')
+  assert.equal(labelScanPayload({ sku: 'OL-RNG-001' }), 'OL-RNG-001')
+  assert.equal(labelScanPayload({ sku: '', barcode: '' }), '')
+})
 
 test('labelCode always returns the SKU — the single scannable identity', () => {
   assert.equal(labelCode({ sku: 'OL-RNG-001' }), 'OL-RNG-001')

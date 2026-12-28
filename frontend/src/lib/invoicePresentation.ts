@@ -148,3 +148,55 @@ export function lineMoney(item: Pick<InvoiceItem, 'amount' | 'tax'>): {
 export function displayInvoiceLines(invoice: Pick<Invoice, 'items' | 'gstAmount'>): InvoiceItem[] {
   return reconcileInvoiceLines(invoice.items ?? [], Number(invoice.gstAmount) || 0)
 }
+
+/** The subset of a `payments` row the invoice dues rule reads. */
+export interface InvoicePaymentRow {
+  invoice?: string | null
+  amount?: number | null
+  status?: string | null
+  gateway?: string | null
+}
+
+/**
+ * Money actually collected against ONE invoice.
+ *
+ * Mirrors the backend dues rule the Detail screen already uses for payment
+ * links: settled/success/paid credits count, and a negative row produced by a
+ * gateway RETURN is subtracted. Rows belong to another invoice, are still
+ * pending, or failed, so they never reduce this bill.
+ */
+export function invoiceCollectedAmount(
+  invoice: Pick<Invoice, 'number'>,
+  payments: readonly InvoicePaymentRow[] | null | undefined,
+): number {
+  if (!payments || payments.length === 0) return 0
+  const collected = payments
+    .filter((p) => p.invoice === invoice.number)
+    .reduce((sum, p) => {
+      const amount = Number(p.amount ?? 0)
+      const status = String(p.status ?? '').toLowerCase()
+      const gateway = String(p.gateway ?? '').toLowerCase()
+      return (amount > 0 && ['success', 'settled', 'paid'].includes(status)) || (amount < 0 && gateway === 'return')
+        ? sum + amount
+        : sum
+    }, 0)
+  return round2(collected)
+}
+
+/**
+ * What is still owed, derived so `paid + balance` is ALWAYS the grand total —
+ * an over-collection can never print a balance below zero next to a paid
+ * figure that no longer adds up.
+ */
+export function invoiceBalanceDue(
+  invoice: Pick<Invoice, 'number' | 'grandTotal' | 'paymentStatus' | 'status'>,
+  payments: readonly InvoicePaymentRow[] | null | undefined,
+): number {
+  const grandTotal = round2(Number(invoice.grandTotal) || 0)
+  // A settled bill is settled: legacy rows carry `paid` with no payments row
+  // behind them, and reporting the full amount as outstanding would contradict
+  // the badge printed right beside it.
+  if (invoicePaymentState(invoice) === 'paid') return 0
+  const collected = invoiceCollectedAmount(invoice, payments)
+  return Math.max(0, round2(grandTotal - collected))
+}

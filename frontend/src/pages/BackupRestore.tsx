@@ -13,6 +13,10 @@ import { backupApi, dbApi, shopifyApi, type BackupDiffResult, type BackupFileInf
 import { formatDateTime } from '@/lib/format'
 import type { ActivityLogEntry } from '@/types'
 
+function currentDate(): Date {
+  return new Date()
+}
+
 export default function BackupRestorePage() {
   return (
     <RequireModule module="system">
@@ -176,7 +180,7 @@ function BackupRestoreContent() {
     setBusy(tag); setMessage(null)
     try {
       const result = encrypted ? await backupApi.exportEncrypted(scope.key) : await backupApi.exportBackup(scope.key)
-      const at = formatDateTime(result.exportedAt ?? new Date())
+      const at = formatDateTime(result.exportedAt ?? currentDate())
       const enc = encrypted ? ' (encrypted)' : ''
       const fileNote = result.fileName ? ` saved as ${result.fileName}.` : '.'
       showMsg(true, `${scope.label}${enc} backup exported at ${at}${fileNote}`)
@@ -190,7 +194,7 @@ function BackupRestoreContent() {
     const sync = result.shopifySync
     const syncNote = sync ? sync.ok ? ` Shopify synced (${sync.prices?.updated ?? 0} prices, ${sync.inventory?.updated ?? 0} stock).` : ` Shopify sync issue: ${sync.errors?.[0] ?? 'unknown'}.` : ''
     const safety = result.safetyBackup ? ' Safety backup created.' : ''
-    showMsg(true, `${label}: restored ${result.restored ?? 0} records across ${result.tables ?? 0} tables at ${formatDateTime(result.restoredAt ?? new Date())}.${silverNote}${syncNote}${safety}`)
+    showMsg(true, `${label}: restored ${result.restored ?? 0} records across ${result.tables ?? 0} tables at ${formatDateTime(result.restoredAt ?? currentDate())}.${silverNote}${syncNote}${safety}`)
     reloadHistory(); reloadFiles()
   }
 
@@ -198,7 +202,7 @@ function BackupRestoreContent() {
     setEverythingBusy(true); setMessage(null)
     try {
       const result = encrypted ? await backupApi.backupEverythingEncrypted() : await backupApi.backupEverything()
-      const at = formatDateTime(result.exportedAt ?? new Date())
+      const at = formatDateTime(result.exportedAt ?? currentDate())
       const fileNote = result.fileName ? ` saved as ${result.fileName}.` : '.'
       showMsg(true, `Full backup exported at ${at}${fileNote}`)
       reloadHistory(); reloadFiles()

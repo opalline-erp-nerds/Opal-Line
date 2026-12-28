@@ -60,6 +60,7 @@ export default function PrintDesignerPage() {
   const [currentId, setCurrentId] = useState<string | null>(null)
   const [savedList, setSavedList] = useState<Array<{ id: string; name: string; isDefault: boolean }>>([])
   const [sample, setSample] = useState<PrintDoc | null>(null)
+  const [labelGeneratedAt] = useState(() => new Date().toISOString())
   const [saving, setSaving] = useState(false)
   const iframeRef = useRef<HTMLIFrameElement>(null)
 
@@ -158,7 +159,7 @@ export default function PrintDesignerPage() {
         discount: 0,
         subtotal: 0,
         grandTotal: 0,
-        date: new Date().toISOString(),
+        date: labelGeneratedAt,
         items: [
           {
             product: labelEdit.productName,
@@ -183,7 +184,7 @@ export default function PrintDesignerPage() {
       notes: 'notes' in sample && typeof sample.notes === 'string' ? sample.notes : undefined,
     }
     return buildPrintHtml(sample, config, extras)
-  }, [sample, config, docType, isLabel, labelEdit])
+  }, [sample, config, docType, isLabel, labelEdit, labelGeneratedAt])
 
   // Live preview: write the built HTML into a sandboxed iframe on every change.
   useEffect(() => {

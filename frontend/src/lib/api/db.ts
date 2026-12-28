@@ -667,8 +667,9 @@ export const dbApi = {
   getProductDuplicates: () => request<{ data: Array<{ sku: string; cnt: number; products: string }> }>('/db/products/duplicates'),
   getCustomerDuplicateEmails: () => request<{ data: Array<{ email: string; cnt: number; customers: string }> }>('/db/customers/duplicate-emails'),
   /**
-   * Resolve a scanned label by its EXACT SKU — printed labels carry a QR code
-   * encoding only the SKU (e.g. `OL-RNG-001`), never a barcode.
+   * Resolve a scanned Code 128 barcode (product or variant) or a legacy SKU.
+   * The reply carries the actual catalogue details and the variant identity
+   * when the code belongs to one variant.
    */
   scanProduct: (code: string) =>
     request<{
@@ -676,14 +677,29 @@ export const dbApi = {
         id: string
         name: string
         sku: string
+        barcode?: string | null
         stock: number | null
         category: string | null
-        /** Set when the scanned LABEL belonged to one variant of the product. */
+        sellingPrice?: number | null
+        netWeight?: number | null
+        makingCharge?: number | null
+        pieceRateProduct?: boolean | null
+        fixedPieceRate?: number | null
+        /** Set when the scanned code belonged to one variant of the product. */
         variantId?: string | null
         variantTitle?: string | null
         variantSku?: string | null
+        variantBarcode?: string | null
+        variantSellingPrice?: number | null
+        variantStock?: number | null
       }
     }>(`/db/products/scan?code=${encodeURIComponent(code)}`),
+  /**
+   * Fresh backend-generated barcode proposal for the Add Product form. The
+   * create route claims it (or mints a new one) on save.
+   */
+  getNextBarcode: () =>
+    request<{ barcode: string }>(`/db/products/next-barcode?t=${Date.now()}`, { cache: 'no-store' }),
   /**
    * Apply a counted stock sheet at ONE location. The backend reads that
    * location's balance as the baseline and adjusts it, so a count never

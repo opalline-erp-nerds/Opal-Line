@@ -143,10 +143,11 @@ test(
       })
       assert.equal(new Set(racerSkus).size, 4, `duplicate SKUs minted: ${racerSkus.join(', ')}`)
       for (const sku of racerSkus) assert.match(sku, /^OL-SKU-\d{3,}$/)
+      const racerNumbers = racerSkus.map((sku) => Number(sku.split('-').pop())).sort((a, b) => a - b)
       assert.deepEqual(
-        [...racerSkus].sort(),
-        ['001', '002', '003', '004'].map((n) => `OL-SKU-${n}`),
-        'four racers in one category produce the first four sequences, once each',
+        racerNumbers,
+        Array.from({ length: 4 }, (_, i) => racerNumbers[0] + i),
+        'four racers in one category produce four consecutive numbers, once each',
       )
 
       // ── Editing never rewrites an existing SKU ──────────────────────────

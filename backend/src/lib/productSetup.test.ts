@@ -35,6 +35,14 @@ test('a submitted setup is typed, trimmed and keeps the defaults it omits', () =
   assert.equal(result.setup.billType, 'P')
 })
 
+test('negative margins are accepted (selling below cost is valid data)', () => {
+  const result = normalizeProductSetup({ salesMargin: -12.62, mrpMargin: -28.75 })
+  assert.equal(result.ok, true)
+  if (!result.ok) return
+  assert.equal(result.setup.salesMargin, -12.62)
+  assert.equal(result.setup.mrpMargin, -28.75)
+})
+
 test('unknown keys are dropped rather than stored', () => {
   const result = normalizeProductSetup({ localLanguage: 'Tamil', injected: 'nope' })
   assert.equal(result.ok, true)

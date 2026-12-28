@@ -514,7 +514,11 @@ test('the ZPL stream reproduces the sample ^FT/^A0N/^BQ grid', () => {
     // The QR carries the sample's command, magnification and anchor.
     assert.match(
       zpl,
-      new RegExp(`\\^FT${Math.round(design.qr.x * DOTS)},${Math.round(design.qr.bottom * DOTS)}\\^BQN,2,${design.qr.magnification}`),
+      new RegExp(`\\^FT${Math.round(design.qr.x * DOTS)},${Math.round(design.qr.bottom * DOTS)}\\^BCN,\\d+,Y,N,N`),
+    )
+    assert.ok(
+      zpl.includes(`^FH\\^FD${sample.product.barcode}^FS`),
+      `${sample.label} Code 128 carries the product barcode`,
     )
 
     if (sample.nameWidth != null) {
@@ -533,6 +537,6 @@ test('the ZPL stream never contains the sample placeholders for real products', 
   }
   assert.ok(zpl.includes('^FDCode: SKU-1^FS'))
   assert.ok(zpl.includes('^FDRate: 1234.50/-^FS'))
-  // The QR encodes exactly the SKU — the product's single identity.
-  assert.ok(zpl.includes('^FDLA,SKU-1^FS'))
+  // The Code 128 symbol falls back to the SKU when the row has no barcode.
+  assert.ok(zpl.includes('^FH\\^FDSKU-1^FS'))
 })

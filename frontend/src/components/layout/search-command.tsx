@@ -117,7 +117,7 @@ export function SearchCommand({ open, onOpenChange }: SearchCommandProps) {
         module: 'products',
         path: (id: string) => `/products/${id}`,
         results: results.products
-          .filter((p) => match(p.name, p.sku))
+          .filter((p) => match(p.name, p.sku, p.barcode ?? ''))
           .slice(0, 4)
           .map((p) => ({
             id: p.id,

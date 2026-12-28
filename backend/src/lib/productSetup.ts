@@ -131,10 +131,12 @@ const TEXT_FIELDS: Array<[keyof ProductSetup, string, number]> = [
 const NUMBER_FIELDS: Array<[keyof ProductSetup, string, number, number]> = [
   ['cess', 'Cess %', 0, 100],
   ['additionalCessAmount', 'Adl.Cs.Amt', 0, 1_000_000_000],
-  ['mrpMargin', 'M.R.P margin %', 0, 1000],
+  // Margins may be negative when a product sells below cost — a valid business
+  // price that the form warns about instead of refusing to save.
+  ['mrpMargin', 'M.R.P margin %', -1_000_000, 1_000_000],
   ['mrp', 'M.R.P', 0, 1_000_000_000],
-  ['salesMargin', 'Sales margin %', 0, 1000],
-  ['wholesaleMargin', 'Wh.Sale margin %', 0, 1000],
+  ['salesMargin', 'Sales margin %', -1_000_000, 1_000_000],
+  ['wholesaleMargin', 'Wh.Sale margin %', -1_000_000, 1_000_000],
   ['wholesaleRate', 'Wh sales rate', 0, 1_000_000_000],
   ['conversionBig', 'Conversion factor big', 0.0001, 1_000_000],
   ['conversionMiddle', 'Conversion factor mid', 0.0001, 1_000_000],

@@ -97,8 +97,12 @@ export function OrderSummaryCard() {
 
   useEffect(() => {
     let cancelled = false
-    setLoading(true)
-    setError(null)
+    queueMicrotask(() => {
+      if (!cancelled) {
+        setLoading(true)
+        setError(null)
+      }
+    })
     dbApi
       .getOrderSummary(grain, month)
       .then((res) => {
@@ -208,8 +212,12 @@ export function SupplierPaymentsCard({ range }: { range: RangeQuery }) {
 
   useEffect(() => {
     let cancelled = false
-    setLoading(true)
-    setError(null)
+    queueMicrotask(() => {
+      if (!cancelled) {
+        setLoading(true)
+        setError(null)
+      }
+    })
     dbApi
       .getSupplierPayments({ period, start, end }, { q: query, status })
       .then((res) => {
@@ -335,8 +343,12 @@ export function PurchaseOrdersCard({ range }: { range: RangeQuery }) {
 
   useEffect(() => {
     let cancelled = false
-    setLoading(true)
-    setError(null)
+    queueMicrotask(() => {
+      if (!cancelled) {
+        setLoading(true)
+        setError(null)
+      }
+    })
     dbApi
       .getPurchaseOrdersWidget({ period, start, end })
       .then((res) => {
@@ -440,8 +452,12 @@ export function CustomerPaymentsCard({ range }: { range: RangeQuery }) {
 
   useEffect(() => {
     let cancelled = false
-    setLoading(true)
-    setError(null)
+    queueMicrotask(() => {
+      if (!cancelled) {
+        setLoading(true)
+        setError(null)
+      }
+    })
     dbApi
       .getCustomerPayments({ period, start, end }, { q: query, status })
       .then((res) => {
@@ -562,8 +578,12 @@ export function SalesOrdersCard({ range }: { range: RangeQuery }) {
 
   useEffect(() => {
     let cancelled = false
-    setLoading(true)
-    setError(null)
+    queueMicrotask(() => {
+      if (!cancelled) {
+        setLoading(true)
+        setError(null)
+      }
+    })
     dbApi
       .getSalesOrdersWidget({ period, start, end })
       .then((res) => {
@@ -659,8 +679,12 @@ export function RecentInvoicesCard({ range, source }: { range: RangeQuery; sourc
 
   useEffect(() => {
     let cancelled = false
-    setLoading(true)
-    setError(null)
+    queueMicrotask(() => {
+      if (!cancelled) {
+        setLoading(true)
+        setError(null)
+      }
+    })
     dbApi
       .getRecentInvoices({ period, start, end }, source)
       .then((res) => {

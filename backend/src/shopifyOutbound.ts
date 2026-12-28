@@ -546,7 +546,7 @@ async function runJob(job: JobRow): Promise<JobOutcome & { sku?: string | null }
   const kind = job.kind as OutboundKind
   const result =
     kind === 'product'
-      ? await shopify.pushProductsToShopify([row.id])
+      ? await shopify.pushProductsToShopify([row.id], { persistSyncLog: false })
       : kind === 'price'
         ? await shopify.pushProductPriceToShopify(row.id)
         : await shopify.pushInventoryToShopify([row.id])

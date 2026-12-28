@@ -42,9 +42,10 @@ test('planning regenerates generic codes as category-based OL-{CODE}-{SEQ}', () 
   const byId = new Map(plan.map((c) => [c.id, c]))
   assert.equal(plan.length, 3)
   assert.equal(byId.get('a')?.oldSku, 'SLV-GEN-001')
-  assert.equal(byId.get('a')?.newSku, 'OL-RNG-001')
-  assert.equal(byId.get('b')?.newSku, 'OL-CHN-001')
-  assert.equal(byId.get('c')?.newSku, 'OL-EAR-001')
+  // One running number across all categories continues from the highest used (3).
+  assert.equal(byId.get('a')?.newSku, 'OL-RNG-004')
+  assert.equal(byId.get('b')?.newSku, 'OL-CHN-005')
+  assert.equal(byId.get('c')?.newSku, 'OL-EAR-006')
   assert.equal(byId.get('a')?.name, 'Product a')
 })
 

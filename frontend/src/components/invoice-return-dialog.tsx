@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Undo2 } from 'lucide-react'
 import { AppDialog } from '@/components/ui/app-dialog'
 import { DialogFooter } from '@/components/ui/dialog'
@@ -40,20 +40,7 @@ export function InvoiceReturnDialog({
   const [loadingLines, setLoadingLines] = useState(false)
   const [lines, setLines] = useState<Array<{ sku: string; product: string; sold: number; returned: number; remaining: number }>>([])
 
-  // Programmatic opens (both parent pages call setReturnOpen(true) from a
-  // button) never fire onOpenChange, so the load must key off `open` itself.
-  // Deferred: React warns on synchronous setState inside an effect body.
-  useEffect(() => {
-    if (!open) return
-    let cancelled = false
-    queueMicrotask(() => {
-      if (!cancelled) openReturnDialog()
-    })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    return () => { cancelled = true }
-  }, [open])
-
-  const openReturnDialog = (): void => {
+  const openReturnDialog = useCallback((): void => {
     if (!invoice) return
     setQty({})
     setRestock(true)
@@ -75,7 +62,19 @@ export function InvoiceReturnDialog({
         toast.error('Could not load previous returns — checking sold quantities only')
       })
       .finally(() => setLoadingLines(false))
-  }
+  }, [invoice])
+
+  // Programmatic opens (both parent pages call setReturnOpen(true) from a
+  // button) never fire onOpenChange, so the load must key off `open` itself.
+  // Deferred: React warns on synchronous setState inside an effect body.
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    queueMicrotask(() => {
+      if (!cancelled) openReturnDialog()
+    })
+    return () => { cancelled = true }
+  }, [open, openReturnDialog])
 
   const anyReturnable = lines.some((l) => l.remaining > 0)
   const dirty = Object.values(qty).some((q) => q > 0)

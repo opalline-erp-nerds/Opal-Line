@@ -122,6 +122,7 @@ export function SilverRateHistoryBody({
   onSetRate: () => void
 }) {
   const [draft, setDraft] = useState<SilverHistoryRange>(customRange ?? defaultCustomRange())
+  const [today] = useState(() => toISODay(new Date()))
 
   if (points.length === 0 && days !== 'custom') {
     return (
@@ -139,7 +140,6 @@ export function SilverRateHistoryBody({
     )
   }
 
-  const today = toISODay(new Date())
   const from = parseISODay(draft.from)
   const to = parseISODay(draft.to)
   const draftDays = rangeDays(draft)

@@ -1,4 +1,5 @@
 import * as React from 'react'
+import { Link } from 'react-router-dom'
 import { Check, ChevronDown, Plus, Search } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Input } from '@/components/ui/input'
@@ -22,6 +23,10 @@ export interface SupplierPickerProps {
   className?: string
   disabled?: boolean
   onCreateSupplier?: (supplier: Supplier) => void
+  loading?: boolean
+  loadError?: string | null
+  onRetryLoad?: () => void
+  suppliersHref?: string
 }
 
 export function SupplierPicker({
@@ -34,6 +39,10 @@ export function SupplierPicker({
   className,
   disabled,
   onCreateSupplier,
+  loading,
+  loadError,
+  onRetryLoad,
+  suppliersHref = '/suppliers/list',
 }: SupplierPickerProps) {
   const [open, setOpen] = React.useState(false)
   const [query, setQuery] = React.useState('')
@@ -120,7 +129,7 @@ export function SupplierPicker({
             side="bottom"
             avoidCollisions={false}
             sideOffset={4}
-            className="z-50 w-[var(--radix-dropdown-menu-trigger-width)] min-w-[16rem] p-0"
+            className="z-[70] w-[var(--radix-dropdown-menu-trigger-width)] min-w-[16rem] p-0"
           >
             <div className="border-b p-2">
               <div className="relative">
@@ -135,9 +144,37 @@ export function SupplierPicker({
               </div>
             </div>
             <div className="max-h-64 overflow-auto p-1">
-              {filtered.length === 0 ? (
+              {loading ? (
+                <p className="px-2 py-4 text-center text-xs text-muted-foreground">Loading suppliers…</p>
+              ) : loadError ? (
                 <div className="space-y-2 p-2">
-                  <p className="px-2 py-4 text-center text-xs text-muted-foreground">{emptyText}</p>
+                  <p role="alert" className="px-2 py-2 text-center text-xs text-red-600 dark:text-red-400">
+                    Could not load suppliers. {loadError}
+                  </p>
+                  {onRetryLoad ? (
+                    <button
+                      type="button"
+                      onClick={onRetryLoad}
+                      className="flex w-full items-center justify-center gap-2 rounded-md px-2 py-1.5 text-sm transition-colors hover:bg-muted"
+                    >
+                      Try again
+                    </button>
+                  ) : null}
+                </div>
+              ) : filtered.length === 0 ? (
+                <div className="space-y-2 p-2">
+                  <p className="px-2 py-4 text-center text-xs text-muted-foreground">
+                    {suppliers.length === 0 ? 'No suppliers yet' : emptyText}
+                  </p>
+                  {suppliers.length === 0 ? (
+                    <Link
+                      to={suppliersHref}
+                      onClick={() => setOpen(false)}
+                      className="block rounded-md px-2 py-1.5 text-center text-sm text-primary transition-colors hover:bg-muted"
+                    >
+                      Go to Suppliers
+                    </Link>
+                  ) : null}
                   <button
                     type="button"
                     onClick={() => {

@@ -30,11 +30,11 @@ test('scan codes are capped so an over-long paste cannot be used as input', () =
 })
 
 test('auto-generated category SKUs scan back unchanged', () => {
-  // Labels encode the generated SKU (OL-CHN-001) in their QR code; a scanner's
+  // Labels encode the generated SKU (OL-CHN-002) in their QR code; a scanner's
   // CR/LF padding must normalise to exactly that code, so a scan resolves the
   // product the label was printed for.
   const sku = generateSku(['OL-RNG-001'], 'Chains')
-  assert.equal(sku, 'OL-CHN-001')
+  assert.equal(sku, 'OL-CHN-002')
   assert.equal(normalizeScanCode(`${sku}\r\n`), sku)
   assert.equal(scanCodeError(sku), null)
 })

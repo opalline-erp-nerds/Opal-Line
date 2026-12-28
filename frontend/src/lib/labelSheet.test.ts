@@ -35,13 +35,15 @@ const product: LabelProduct = {
   huid: 'HUID123',
 }
 
-test('the QR payload is ONLY the SKU — never the name, price or weight', () => {
-  assert.equal(qrPayload(product), 'OL-RNG-001')
+test('the QR payload prefers the generated barcode and never carries name, price or weight', () => {
+  assert.equal(qrPayload(product), 'OL-RNG-001', 'legacy row without a barcode falls back to the SKU')
   const payload = qrPayload({ ...product, name: 'Ghost Ring', price: 12345 })
   assert.equal(payload, 'OL-RNG-001')
   assert.ok(!payload.includes('Ghost Ring'))
   assert.ok(!payload.includes('12345'))
   assert.equal(qrPayload({ ...product, sku: '  OL-CHN-042 ' }), 'OL-CHN-042')
+  assert.equal(qrPayload({ ...product, barcode: '  OL7F3K9M2QXAB ' }), 'OL7F3K9M2QXAB')
+  assert.equal(qrPayload({ ...product, barcode: 'OL7F3K9M2QXAB', name: 'Ghost', price: 9 }), 'OL7F3K9M2QXAB')
 })
 
 test('rendered label sheets carry a QR symbol and no linear barcode', () => {
@@ -443,12 +445,19 @@ for (const [key, w, h] of POST_COMPACT_PRESETS) {
   })
 }
 
-test('the rendered QR symbol is exactly the encoder output for the SKU', () => {
+test('the rendered QR symbol encodes the barcode when present, else the SKU', () => {
   const { html } = buildLabelSheet([product], configFromPreset('label-50x40'))
   const expected = qrSvg(qrPayload(product))
   assert.ok(expected, 'encoder produced a symbol')
   assert.ok(html.includes(expected!), 'the printed symbol encodes the SKU and nothing else')
   assert.equal(html.split('<svg').length - 1, 1, 'one label, one symbol')
+
+  const withBarcode: LabelProduct = { ...product, barcode: 'OL7F3K9M2QXAB' }
+  const coded = buildLabelSheet([withBarcode], configFromPreset('label-50x40')).html
+  const codedExpected = qrSvg('OL7F3K9M2QXAB')
+  assert.ok(codedExpected, 'encoder produced a symbol for the barcode')
+  assert.ok(coded.includes(codedExpected!), 'the printed symbol encodes the generated barcode')
+  assert.ok(!coded.includes(expected!), 'the old SKU symbol is not printed when a barcode exists')
 })
 
 test('content toggles hide the same lines the PDF hides', () => {

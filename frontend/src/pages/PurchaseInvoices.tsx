@@ -399,7 +399,7 @@ export default function PurchaseInvoicesPage() {
     }
   }
 
-  const deleteInvoice = async (invoice: PurchaseInvoice) => {
+  const deleteInvoice = useCallback(async (invoice: PurchaseInvoice) => {
     if (
       !(await confirmDialog({
         title: `Permanently delete ${invoice.number}?`,
@@ -418,7 +418,7 @@ export default function PurchaseInvoicesPage() {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Could not delete the invoice')
     }
-  }
+  }, [load])
 
   // Cancel the invoice (reverses its stock) and raise a fresh copy with the
   // same lines under a new supplier invoice number.

@@ -54,7 +54,37 @@ export function normalizeVariant(raw: unknown): ProductVariant | null {
     stock: asNumber(v.stock) ?? asNumber(v.inventoryQuantity),
     barcode: asText(v.barcode),
     shopifyVariantId: asNumber(v.shopifyVariantId) ?? asNumber(v.variantId) ?? asNumber(v.id),
+    ...(asNumber(v.makingCharge) != null ? { makingCharge: asNumber(v.makingCharge) } : {}),
+    ...(asNumber(v.grossWeight) != null ? { grossWeight: asNumber(v.grossWeight) } : {}),
   }
+}
+
+/**
+ * True when a variant carries its OWN pricing inputs (weight + making charge)
+ * and was therefore priced independently from the parent base. Rows saved
+ * before that column existed keep the legacy base + add-on pricing.
+ */
+export function variantHasOwnPricing(v: { makingCharge?: number | string | null } | null | undefined): boolean {
+  return v?.makingCharge != null && Number.isFinite(Number(v.makingCharge))
+}
+
+/**
+ * Independent variant price: (silver rate + making charge) × own weight, plus
+ * GST. This is the same rule the backend save and reprice apply, so a variant
+ * is never charged the parent product's price.
+ */
+export function independentVariantPrice(
+  weight: number | null | undefined,
+  makingCharge: number | null | undefined,
+  silverRate: number | null | undefined,
+  gstRate: number | null | undefined,
+): number | null {
+  const w = Number(weight)
+  const m = Number(makingCharge ?? 0)
+  const r = Number(silverRate)
+  const g = Number(gstRate ?? 0)
+  if (![w, m, r, g].every(Number.isFinite) || w <= 0 || r <= 0) return null
+  return Math.round((r + m) * w * (1 + g / 100) * 100) / 100
 }
 
 /** The product's variants, normalized; empty when the product is flat. */
@@ -93,6 +123,9 @@ export interface VariantPriceFields {
   sellingPrice?: number | string | null
   /** The canonical "Add to price (₹)" delta (0 = base price). */
   priceAdjustment?: number | string | null
+  /** Per-variant making charge; non-null on independently priced rows. */
+  makingCharge?: number | string | null
+  grossWeight?: number | string | null
 }
 
 /**
@@ -196,16 +229,21 @@ export interface ProductCodeMatch {
 }
 
 /**
- * Scan resolution, in the order the counter expects: product SKU → variant
- * SKU. Labels carry a QR code encoding ONLY the SKU, so an exact SKU match is
- * the single scannable identity — there is no barcode lookup any more. A
- * variant match returns the parent product plus the variant so callers can
- * fill the line with the variant's SKU, price and stock.
+ * Scan resolution: exact barcode first (product barcode, then variant
+ * barcodes), then product SKU, then variant SKU. A variant match returns the
+ * parent product plus the variant so callers can fill the line with the
+ * variant's SKU, price and stock.
  */
 export function matchProductByCode(products: Product[], rawCode: string): ProductCodeMatch | null {
   const code = rawCode.trim()
   if (!code) return null
   const wanted = code.toLowerCase()
+  const byBarcode = products.find((p) => (p.barcode ?? '').trim().toLowerCase() === wanted)
+  if (byBarcode) return { product: byBarcode, variant: null }
+  for (const p of products) {
+    const v = variantRows(p).find((row) => (row.barcode ?? '').trim().toLowerCase() === wanted)
+    if (v) return { product: p, variant: v }
+  }
   const bySku = products.find((p) => (p.sku ?? '').trim().toLowerCase() === wanted)
   if (bySku) return { product: bySku, variant: null }
   for (const p of products) {
@@ -213,4 +251,9 @@ export function matchProductByCode(products: Product[], rawCode: string): Produc
     if (v) return { product: p, variant: v }
   }
   return null
+}
+
+/** Normalized variant rows (defensive read for raw and normalized shapes). */
+function variantRows(product: Pick<Product, 'variants'> | null | undefined): ProductVariant[] {
+  return productVariants(product)
 }
