@@ -1,4 +1,5 @@
 import type { LocationStockAvailability, Product, ProductVariant } from '@/types'
+import { productPurBaseCost } from '@/lib/purchaseCost'
 import {
   isDefaultVariantName,
   productVariants,
@@ -70,6 +71,8 @@ export interface SellableItem {
   stores: SellableStoreStock[]
   /** Catalogue HUID / batch, when the product has one. Typed per piece at sale. */
   huid?: string | null
+  /** Pre-tax Pur base cost used to fill a purchase line. */
+  purBaseCost?: number | null
 }
 
 /** Availability cache keyed by `${productId}|${variantId}` (Bookings' own key). */
@@ -135,6 +138,7 @@ function parentSellable(product: Product): SellableItem {
     stock: product.stock ?? null,
     stores: [],
     huid: product.huid?.trim() || null,
+    purBaseCost: productPurBaseCost(product),
   }
 }
 
@@ -172,6 +176,7 @@ function variantSellable(product: Product, variant: ProductVariant): SellableIte
     stock: variant.stock ?? product.stock ?? null,
     stores: [],
     huid: product.huid?.trim() || null,
+    purBaseCost: productPurBaseCost(product),
   }
 }
 

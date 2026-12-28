@@ -98,7 +98,7 @@ function catalogueIds(item: Record<string, unknown>): { productId: string | null
   const variantId = String(item.variantId ?? item.variant_id ?? '').trim()
   return { productId: productId || null, variantId: variantId || null }
 }
-/** Normalise + total a set of purchase lines. Cost is rate × weight. */
+/** Normalise + total a set of purchase lines. A supplied line cost wins; otherwise cost is rate × weight. */
 export function normalizePurchaseItems(raw: unknown): PurchaseItemInput[] {
   if (!Array.isArray(raw)) return []
   const items = raw
@@ -107,8 +107,9 @@ export function normalizePurchaseItems(raw: unknown): PurchaseItemInput[] {
       const weight = Number(item.weight ?? 0) || 0
       const rate = Number(item.rate ?? 0) || 0
       const qty = Math.max(1, Math.floor(Number(item.qty ?? 1) || 1))
+      const supplied = Number(item.cost ?? item.amount ?? 0) || 0
       const cost =
-        weight > 0 && rate > 0 ? round2(weight * rate) : round2(Number(item.cost ?? item.amount ?? 0) || 0)
+        supplied > 0 ? round2(supplied) : weight > 0 && rate > 0 ? round2(weight * rate) : 0
       const tax = round2(Number(item.tax ?? 0) || 0)
       return {
         product: String(item.product ?? item.title ?? '').trim(),

@@ -33,6 +33,7 @@ const weightItem: SellableItem = {
   fixedPieceRate: null,
   stock: 4,
   stores: [],
+  purBaseCost: 2000,
 }
 
 const pieceItem: SellableItem = {
@@ -51,6 +52,7 @@ const pieceItem: SellableItem = {
   fixedPieceRate: 500,
   stock: 2,
   stores: [],
+  purBaseCost: 500,
 }
 
 function line(over: Partial<PurchaseEntryLine> = {}): PurchaseEntryLine {
@@ -63,7 +65,8 @@ function line(over: Partial<PurchaseEntryLine> = {}): PurchaseEntryLine {
     price: '',
     qty: '1',
     weight: '25',
-    rate: '2000',
+    rate: '',
+    cost: '2000',
     cgstPercent: '1.5',
     sgstPercent: '1.5',
     ...over,
@@ -72,22 +75,21 @@ function line(over: Partial<PurchaseEntryLine> = {}): PurchaseEntryLine {
 
 const catalogue = [weightItem, pieceItem]
 
-test('weight line totals are weight × rate plus GST, with the server split', () => {
-  const totals = purchaseEntryTotals([line(), line({ product: '', sku: '', weight: '9', rate: '100' })], catalogue, true)
-  // The blank line is ignored. 25 × 2000 = 50,000. GST 3% = 1,500.
-  assert.equal(purchaseEntryLineCost(line(), catalogue), 50000)
-  assert.equal(totals.items, 1)
-  assert.equal(totals.weight, 25)
-  assert.equal(totals.value, 50000)
+test('line amount is quantity times cost, plus GST in the totals', () => {
+  const totals = purchaseEntryTotals([line({ qty: '2' }), line({ product: '', sku: '', cost: '100' })], catalogue, true)
+  // The blank line is ignored. 2 × 2000 = 4,000. GST 3% = 120.
+  assert.equal(purchaseEntryLineCost(line({ qty: '2' }), catalogue), 4000)
+  assert.equal(totals.items, 2)
+  assert.equal(totals.value, 4000)
   assert.equal(totals.discount, 0)
-  assert.equal(totals.tax, 1500)
-  assert.equal(totals.cgst, 750)
-  assert.equal(totals.sgst, 750)
+  assert.equal(totals.tax, 120)
+  assert.equal(totals.cgst, 60)
+  assert.equal(totals.sgst, 60)
   assert.equal(totals.igst, 0)
-  assert.equal(totals.grandTotal, 51500)
+  assert.equal(totals.grandTotal, 4120)
 })
 
-test('inter-state tax is stored as IGST and a piece-rate line ignores grams', () => {
+test('inter-state tax is stored as IGST', () => {
   assert.equal(purchaseIsIntraState('29ABCDE1234F1Z5', '33AAAAA0000A1Z5'), false)
   assert.equal(purchaseIsIntraState('', '33AAAAA0000A1Z5'), true)
   const piece = line({
@@ -98,14 +100,12 @@ test('inter-state tax is stored as IGST and a piece-rate line ignores grams', ()
     pricingType: 'piece_rate',
     price: '500',
     qty: '2',
-    weight: '40',
-    rate: '2000',
+    cost: '500',
     cgstPercent: '1.5',
     sgstPercent: '1.5',
   })
   const totals = purchaseEntryTotals([piece], catalogue, false)
   assert.equal(totals.value, 1000)
-  assert.equal(totals.weight, 0)
   assert.equal(totals.tax, 30)
   assert.equal(totals.cgst, 0)
   assert.equal(totals.sgst, 0)
@@ -114,7 +114,7 @@ test('inter-state tax is stored as IGST and a piece-rate line ignores grams', ()
   assert.equal(totals.items, 2)
 })
 
-test('invoice payload matches the create endpoint and leaves unsaved fields out', () => {
+test('invoice payload stores qty times cost and qty times net weight', () => {
   const built = buildPurchaseInvoicePayload({
     number: ' P-2026-001 ',
     supplier: ' Sri Lakshmi Silver Traders ',
@@ -123,7 +123,7 @@ test('invoice payload matches the create endpoint and leaves unsaved fields out'
     status: 'pending',
     paidAmount: '',
     lines: [
-      line(),
+      line({ qty: '2', cost: '1800' }),
       line({
         product: 'Silver Coin - plain',
         sku: 'COIN-1',
@@ -132,8 +132,7 @@ test('invoice payload matches the create endpoint and leaves unsaved fields out'
         pricingType: 'piece_rate',
         price: '500',
         qty: '2',
-        weight: '40',
-        rate: '2000',
+        cost: '500',
         cgstPercent: '0',
         sgstPercent: '0',
       }),
@@ -159,11 +158,11 @@ test('invoice payload matches the create endpoint and leaves unsaved fields out'
         sku: '100001',
         productId: 'p-ring',
         variantId: null,
-        qty: 1,
-        weight: 25,
-        rate: 2000,
-        cost: 50000,
-        tax: 1500,
+        qty: 2,
+        weight: 50,
+        rate: 0,
+        cost: 3600,
+        tax: 108,
       },
       {
         product: 'Silver Coin - plain',
@@ -171,7 +170,7 @@ test('invoice payload matches the create endpoint and leaves unsaved fields out'
         productId: 'p-coin',
         variantId: 'v-coin',
         qty: 2,
-        weight: 0,
+        weight: 20,
         rate: 0,
         cost: 1000,
         tax: 0,
@@ -216,7 +215,7 @@ test('return payload uses the existing route and status received', () => {
     supplier: 'Sri Lakshmi Silver Traders',
     date: '2026-12-10',
     invoiceId: ' inv-1 ',
-    lines: [line({ qty: '3', weight: '10', rate: '100', cgstPercent: '3', sgstPercent: '3' })],
+    lines: [line({ qty: '3', cost: '100', cgstPercent: '3', sgstPercent: '3' })],
     sellables: catalogue,
   })
   assert.equal(built.ok, true)
@@ -230,9 +229,9 @@ test('return payload uses the existing route and status received', () => {
       productId: 'p-ring',
       variantId: null,
       qty: 3,
-      weight: 10,
-      rate: 100,
-      amount: 1000,
+      weight: 75,
+      rate: 0,
+      amount: 300,
     },
   ])
   assert.equal(JSON.stringify(built.payload).includes('reason'), false)
@@ -250,16 +249,17 @@ test('opening payment follows paid, partial and pending', () => {
     date: '2026-12-10',
     supplierGstin: '',
     status: 'partial',
-    paidAmount: '200',
-    lines: [line({ product: 'Hand chain', sku: 'HAND-1', productId: null, variantId: null, pricingType: '', weight: '10', rate: '100', cgstPercent: '0', sgstPercent: '0' })],
+    paidAmount: '40',
+    lines: [line({ product: 'Hand chain', sku: 'HAND-1', productId: null, variantId: null, pricingType: '', cost: '100', cgstPercent: '0', sgstPercent: '0' })],
     sellables: [],
   })
   assert.equal(manual.ok, true)
   if (!manual.ok) return
   assert.equal(manual.payload.status, 'partial')
-  assert.equal(manual.payload.paidAmount, 200)
+  assert.equal(manual.payload.paidAmount, 40)
   assert.equal(manual.payload.items[0]?.productId, null)
   assert.equal(manual.payload.items[0]?.product, 'Hand chain')
+  assert.equal(manual.payload.items[0]?.cost, 100)
 })
 
 test('report filter is inclusive on IST dates and supplier name', () => {
@@ -296,16 +296,17 @@ test('document numbers continue the highest suffix for the year', () => {
   assert.equal(suggestDocumentNumber('PR', [], 2026), 'PR-2026-001')
 })
 
-test('purchase quantity is valid only as a whole number within available stock', () => {
+test('purchase entry accepts the quantity typed on the bill, even above stock on hand', () => {
   assert.equal(parsePurchaseQty('10'), 10)
   assert.equal(parsePurchaseQty('0'), null)
   assert.equal(parsePurchaseQty('10.5'), null)
   const ring = { ...weightItem, stock: 10 }
-  const ok = purchaseQtyFeedback(
-    [{ key: 'a', sku: ring.sku, product: 'Silver Ring', productId: ring.productId, variantId: null, qty: '10' }],
+  const bought = purchaseQtyFeedback(
+    [{ key: 'a', sku: ring.sku, product: 'Silver Ring', productId: ring.productId, variantId: null, qty: '11' }],
     [ring],
+    { limitToStock: false },
   )
-  assert.deepEqual(ok.a, { tone: 'valid', message: '' })
+  assert.deepEqual(bought.a, { tone: 'valid', message: '' })
   const over = purchaseQtyFeedback(
     [{ key: 'a', sku: ring.sku, product: 'Silver Ring', productId: ring.productId, variantId: null, qty: '11' }],
     [ring],

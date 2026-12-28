@@ -289,7 +289,7 @@ function fromProduct(product: Product): FormState {
     adlCs: str(setup.additionalCessAmount),
     hsn: product.hsn ?? '',
     purchaseBy: setup.purchaseBy ?? 'mrp',
-    purBaseCost: str(product.costPrice),
+    purBaseCost: str(product.setup?.purBaseCost ?? product.costPrice),
     mrpMargin: str(setup.mrpMargin),
     mrp: str(setup.mrp ?? product.compareAtPrice),
     salesMargin: str(setup.salesMargin),
@@ -474,6 +474,8 @@ export default function ProductFormPage() {
   const [chargeOnTax, setChargeOnTax] = useState(true)
   const [pushToShopify, setPushToShopify] = useState(true)
   const [imageUrl, setImageUrl] = useState('')
+  const [savedAvgPurCost, setSavedAvgPurCost] = useState<number | null>(null)
+  const [savedCostPrice, setSavedCostPrice] = useState<number | null>(null)
   const [pieceRateOn, setPieceRateOn] = useState(false)
   const [pieceRate, setPieceRate] = useState('')
   // Shopify-style options + the variant table derived from their values.
@@ -541,6 +543,8 @@ export default function ProductFormPage() {
 
   const applyProduct = useCallback((product: Product) => {
     setForm(fromProduct(product))
+    setSavedAvgPurCost(product.setup?.avgPurCost ?? null)
+    setSavedCostPrice(product.costPrice ?? null)
     setSection(sectionOf(product))
     setCollection(product.collection ?? '')
     setCategoryId(product.categoryId ?? '')
@@ -916,6 +920,8 @@ export default function ProductFormPage() {
       agentCommission: num(form.agentCommission),
       points: num(form.points),
       pointsRequired: form.pointsRequired,
+      purBaseCost: num(form.purBaseCost),
+      avgPurCost: savedAvgPurCost,
     }
 
     const url = imageUrl.trim()
@@ -940,7 +946,7 @@ export default function ProductFormPage() {
       vendor: form.vendor.trim() || null,
       gst: tax,
       hsn: form.hsn.trim() || null,
-      costPrice: num(form.purBaseCost),
+      costPrice: savedAvgPurCost != null ? savedCostPrice : num(form.purBaseCost),
       sellingPrice,
       pieceRateProduct: pieceRateOn,
       fixedPieceRate: pieceRateOn ? sellingPrice : null,
@@ -1074,9 +1080,9 @@ export default function ProductFormPage() {
       }),
     [form.purBaseCost, form.tax, pieceRateOn, pieceRate, form.salesRate, form.mrp, chargeOnTax],
   )
-  const avgPurCost = pricingMoneyText(pricing.avgPurchaseCost)
+  const avgCostValue = savedAvgPurCost ?? pricing.avgPurchaseCost
+  const avgPurCost = pricingMoneyText(avgCostValue)
   const pricingSelling = num(pieceRateOn ? pieceRate : form.salesRate)
-  const avgCostValue = pricing.avgPurchaseCost
   const calcSalesMargin =
     avgCostValue != null && pricingSelling != null && pricingSelling > 0
       ? String(Math.round(((pricingSelling - avgCostValue) / pricingSelling) * 10000) / 100)
@@ -1156,6 +1162,8 @@ export default function ProductFormPage() {
 
   const clearForm = () => {
     setForm(emptyForm())
+    setSavedAvgPurCost(null)
+    setSavedCostPrice(null)
     setSection('Silver Jewels')
     setCollection('')
     setCategoryId('')
