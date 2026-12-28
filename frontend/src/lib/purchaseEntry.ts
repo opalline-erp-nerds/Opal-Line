@@ -1,16 +1,17 @@
 import type { PurchaseInvoiceInput } from '@/types'
 import type { SellableItem } from '@/lib/sellableItems'
-import { pieceRateAmount, purchaseLinePricing } from '@/lib/purchaseLines'
+import { stockWeightOnHand } from '@/lib/purchaseCost'
 import { istDateKey } from '@/lib/format'
 import { escapeHtml } from '@/lib/utils'
 
 /**
  * Purchase Entry maths and the bodies sent to the existing create routes.
  *
- * Money matches the server: a weight line is weight × rate, a piece-rate line
- * is qty × ₹/pc, and the invoice tax is a rupee amount the server splits into
- * CGST+SGST or IGST. Bill type, notes, and return reason are print-only.
- * Payment method, card / UPI / bank detail, and payment status are saved.
+ * Money matches the server: a line is qty × Cost, and the invoice tax is a
+ * rupee amount the server splits into CGST+SGST or IGST. Cost opens from the
+ * product's Pur base cost and can be edited on this bill only. Bill type,
+ * notes, and return reason are print-only. Payment method, card / UPI / bank
+ * detail, Credit, and payment status are saved.
  */
 
 /** Same rounding the purchase routes use (`Math.round(n * 100) / 100`). */
@@ -27,10 +28,12 @@ export interface PurchaseEntryLine {
   /** ₹/pc. Used only when the line is piece-rate. */
   price: string
   qty: string
-  /** Total grams on a weight line. */
+  /** Total grams on the line: qty × product net weight. */
   weight: string
-  /** ₹/g on a weight line. */
+  /** ₹/g on a weight line. Unused once Cost is entered. */
   rate: string
+  /** Unit cost for this bill. Opens from Pur base cost. */
+  cost: string
   /** Percents. Their sum is the GST rate; the payload sends the rupee tax. */
   cgstPercent: string
   sgstPercent: string
@@ -83,7 +86,9 @@ export interface PurchaseQtyFeedback {
 export function purchaseQtyFeedback(
   lines: PurchaseQtyLine[],
   sellables: Array<{ sku: string; productId: string; variantId: string | null; stock: number | null }>,
+  opts?: { limitToStock?: boolean },
 ): Record<string, PurchaseQtyFeedback> {
+  const limitToStock = opts?.limitToStock !== false
   const feedback: Record<string, PurchaseQtyFeedback> = {}
   const committed = new Map<string, number>()
   for (const line of lines) {
@@ -96,7 +101,7 @@ export function purchaseQtyFeedback(
     const item = sellables.find((row) => row.sku === line.sku)
       ?? sellables.find((row) => row.productId === line.productId && (row.variantId ?? null) === (line.variantId ?? null))
     const stock = item?.stock
-    if (stock == null || !Number.isFinite(stock)) {
+    if (!limitToStock || stock == null || !Number.isFinite(stock)) {
       feedback[line.key] = { tone: 'valid', message: '' }
       continue
     }
@@ -127,10 +132,19 @@ function percent(value: string): number {
   return n
 }
 
-/** Line cost before GST. Piece-rate never falls back to grams. */
-export function purchaseEntryLineCost(line: PurchaseEntryLine, sellables: SellableItem[]): number {
-  if (purchaseLinePricing(line, sellables) === 'piece_rate') return pieceRateAmount(line.qty, line.price)
-  return purchaseMoney((Number(line.weight) || 0) * (Number(line.rate) || 0))
+/** Line amount before GST: quantity × the bill's unit Cost. */
+export function purchaseEntryLineCost(line: PurchaseEntryLine, _sellables?: SellableItem[]): number {
+  const qty = parsePurchaseQty(line.qty) ?? 0
+  const unit = Number(line.cost)
+  if (qty <= 0 || !Number.isFinite(unit) || unit < 0) return 0
+  return purchaseMoney(qty * unit)
+}
+
+/** Line grams stored with the purchase: qty × product net weight. */
+export function purchaseEntryLineWeight(line: Pick<PurchaseEntryLine, 'qty' | 'weight'>, netWeight?: number | null): number {
+  const qty = parsePurchaseQty(line.qty) ?? 0
+  if (netWeight != null) return stockWeightOnHand(qty, netWeight)
+  return Number(line.weight) || 0
 }
 
 /** Rupee GST from the line's CGST% + SGST%. */
@@ -153,7 +167,6 @@ export function purchaseIsIntraState(supplierGstin: string, businessGstin: strin
 
 export interface PurchaseEntryTotals {
   items: number
-  weight: number
   /** Pre-tax value. Discount is not stored, so it is always 0. */
   value: number
   discount: 0
@@ -172,20 +185,17 @@ export function purchaseEntryTotals(
   const usable = lines.filter(isPurchaseLineFilled)
   let value = 0
   let tax = 0
-  let weight = 0
   let items = 0
   for (const line of usable) {
     const cost = purchaseEntryLineCost(line, sellables)
     value += cost
     tax += purchaseEntryLineTax(cost, line.cgstPercent, line.sgstPercent)
-    if (purchaseLinePricing(line, sellables) !== 'piece_rate') weight += Number(line.weight) || 0
-    items += purchaseLineQty(line.qty)
+    items += parsePurchaseQty(line.qty) ?? 0
   }
   value = purchaseMoney(value)
   tax = purchaseMoney(tax)
   return {
     items,
-    weight: purchaseMoney(weight),
     value,
     discount: 0,
     tax,
@@ -249,6 +259,12 @@ export function buildPurchaseInvoicePayload(input: {
   if (!supplier) return { ok: false, error: 'Select a supplier' }
   const usable = input.lines.filter(isPurchaseLineFilled)
   if (usable.length === 0) return { ok: false, error: 'Add at least one product so stock can be updated' }
+  if (usable.some((line) => parsePurchaseQty(line.qty) == null)) {
+    return { ok: false, error: 'Enter a whole quantity of 1 or more.' }
+  }
+  if (usable.some((line) => line.cost.trim() === '' || !Number.isFinite(Number(line.cost)) || Number(line.cost) < 0)) {
+    return { ok: false, error: 'Enter a cost for every product' }
+  }
   const totals = purchaseEntryTotals(usable, input.sellables, true)
   const opening = purchaseOpeningPayment(input.status, input.paidAmount, totals.grandTotal)
   if (!opening.ok) return opening
@@ -266,16 +282,17 @@ export function buildPurchaseInvoicePayload(input: {
       paymentIfsc: input.paymentIfsc ?? null,
       invoiceNumber: input.invoiceNumber?.trim() || null,
       items: usable.map((line) => {
-        const piece = purchaseLinePricing(line, input.sellables) === 'piece_rate'
         const cost = purchaseEntryLineCost(line, input.sellables)
+        const item = input.sellables.find((row) => row.sku === line.sku)
+          ?? input.sellables.find((row) => row.productId === line.productId && (row.variantId ?? null) === (line.variantId ?? null))
         return {
           product: line.product.trim(),
           sku: line.sku.trim(),
           productId: line.productId,
           variantId: line.variantId,
-          qty: purchaseLineQty(line.qty),
-          weight: piece ? 0 : Number(line.weight) || 0,
-          rate: piece ? 0 : Number(line.rate) || 0,
+          qty: parsePurchaseQty(line.qty) ?? purchaseLineQty(line.qty),
+          weight: purchaseEntryLineWeight(line, item?.netWeight),
+          rate: 0,
           cost,
           tax: purchaseEntryLineTax(cost, line.cgstPercent, line.sgstPercent),
         }
@@ -330,15 +347,16 @@ export function buildPurchaseReturnPayload(input: {
       status: 'received',
       date: input.date,
       items: usable.map((line) => {
-        const piece = purchaseLinePricing(line, input.sellables) === 'piece_rate'
+        const item = input.sellables.find((row) => row.sku === line.sku)
+          ?? input.sellables.find((row) => row.productId === line.productId && (row.variantId ?? null) === (line.variantId ?? null))
         return {
           product: line.product.trim(),
           sku: line.sku.trim(),
           productId: line.productId,
           variantId: line.variantId,
-          qty: purchaseLineQty(line.qty),
-          weight: piece ? 0 : Number(line.weight) || 0,
-          rate: piece ? 0 : Number(line.rate) || 0,
+          qty: parsePurchaseQty(line.qty) ?? purchaseLineQty(line.qty),
+          weight: purchaseEntryLineWeight(line, item?.netWeight),
+          rate: 0,
           amount: purchaseEntryLineCost(line, input.sellables),
         }
       }),

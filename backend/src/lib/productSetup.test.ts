@@ -43,6 +43,14 @@ test('negative margins are accepted (selling below cost is valid data)', () => {
   assert.equal(result.setup.mrpMargin, -28.75)
 })
 
+test('pur base cost and average purchase cost are kept on setup', () => {
+  const result = normalizeProductSetup({ purBaseCost: '1480', avgPurCost: 1524.4 })
+  assert.equal(result.ok, true)
+  if (!result.ok) return
+  assert.equal(result.setup.purBaseCost, 1480)
+  assert.equal(result.setup.avgPurCost, 1524.4)
+})
+
 test('unknown keys are dropped rather than stored', () => {
   const result = normalizeProductSetup({ localLanguage: 'Tamil', injected: 'nope' })
   assert.equal(result.ok, true)

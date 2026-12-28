@@ -957,6 +957,10 @@ export interface ProductSetup {
   agentCommission: number | null
   points: number | null
   pointsRequired: boolean
+  /** Pre-tax purchase base cost. Purchases must not rewrite this. */
+  purBaseCost?: number | null
+  /** Weighted-average purchase cost, updated when a purchase is saved. */
+  avgPurCost?: number | null
 }
 
 export interface Product {
@@ -1672,7 +1676,7 @@ export interface PurchaseInvoiceInput {
   /** Amount already paid. Pending is 0, paid is the full payable, partial is in between. */
   paidAmount?: number
   supplierGstin?: string | null
-  /** Cash, Card, UPI, or Bank. */
+  /** Cash, Card, UPI, Bank, or Credit. */
   paymentMethod?: string | null
   /** Card number, UPI transaction id, or bank account number. */
   paymentDetail?: string | null
