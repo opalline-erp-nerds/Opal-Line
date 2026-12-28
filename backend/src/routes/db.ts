@@ -7264,7 +7264,12 @@ dbRouter.patch('/products/:id', requireAnyPermission(['products', 'inventory'], 
     // Existing barcodes are permanent. Only a legacy row with no barcode is
     // given one, so editing never changes a code already printed or stored.
     if (!normalizeBarcode(existing.barcode)) {
-      body.barcode = await db!.transaction(async (tx) => generateUniqueBarcode(tx))
+      // Barcode no = SKU for a legacy row with no barcode yet.
+      const skuCode = String(existing.sku ?? '').trim()
+      body.barcode =
+        barcodeFormatError(skuCode) === null
+          ? skuCode
+          : await db!.transaction(async (tx) => generateUniqueBarcode(tx))
     }
 
     if (body.setup !== undefined) {
@@ -7621,6 +7626,11 @@ dbRouter.post('/products', requireAnyPermission(['products', 'inventory'], 'crea
         await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`barcode:claim:${requestedBarcode.toUpperCase()}`}))`)
         if (await barcodeInUse(tx, requestedBarcode)) throw new Error(duplicateBarcodeMessage(requestedBarcode))
         barcode = requestedBarcode
+      } else if (barcodeFormatError(sku) === null) {
+        // Barcode no = SKU when no barcode was stated.
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`barcode:claim:${sku.toUpperCase()}`}))`)
+        if (await barcodeInUse(tx, sku)) throw new Error(duplicateBarcodeMessage(sku))
+        barcode = sku
       } else {
         barcode = await generateUniqueBarcode(tx)
       }

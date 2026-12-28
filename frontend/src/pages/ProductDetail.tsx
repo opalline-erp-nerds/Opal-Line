@@ -50,7 +50,6 @@ export default function ProductDetailPage() {
   const [loading, setLoading] = useState(true)
   const [silverRate, setSilverRate] = useState<SilverRate | null>(null)
   const [error, setError] = useState('')
-  const [editOpen, setEditOpen] = useState(false)
   const [copyOpen, setCopyOpen] = useState(false)
   const [notice, setNotice] = useState('')
   const [syncing, setSyncing] = useState(false)
@@ -202,7 +201,7 @@ export default function ProductDetailPage() {
           <Button variant="outline" size="sm" onClick={() => setCopyOpen(true)}>
             <Copy className="h-3.5 w-3.5" /> Copy
           </Button>
-          <Button size="sm" onClick={() => setEditOpen(true)}>
+          <Button size="sm" onClick={() => navigate(`/products/${product.id}/edit`)}>
             <Edit className="h-3.5 w-3.5" /> Edit
           </Button>
         </div>
@@ -214,17 +213,6 @@ export default function ProductDetailPage() {
         </div>
       ) : null}
 
-      <ProductDialog
-        open={editOpen}
-        onOpenChange={setEditOpen}
-        mode="edit"
-        product={product}
-        onSaved={(saved, pushed) => {
-          setProduct(saved)
-          loadVariants(saved)
-          setNotice(pushed ? `Updated "${saved.name}" and pushed it to Shopify.` : `Updated "${saved.name}".`)
-        }}
-      />
       <ProductDialog
         open={copyOpen}
         onOpenChange={setCopyOpen}
