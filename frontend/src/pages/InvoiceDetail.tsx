@@ -34,19 +34,22 @@ import { Separator } from '@/components/ui/separator'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { dbApi } from '@/lib/api'
-import type { AppSettings, EInvoiceStatus, Invoice } from '@/types'
+import type { AppSettings, EInvoiceStatus, Invoice, InvoiceItem } from '@/types'
 import { formatCurrency, formatDateTime, formatWeight } from '@/lib/format'
 import {
   displayInvoiceLines,
   hasRealRazorpayPayment,
   invoiceBalanceDue as invoiceDue,
+  invoiceLineValues,
   invoicePaymentState,
   isRazorpayPaymentId,
   lineMoney,
   paymentMethodLabel,
   paymentStateLabel,
   type PaymentState,
+  type ProductLineFallback,
 } from '@/lib/invoicePresentation'
+import { productVariants, variantHasOwnPricing } from '@/lib/productVariants'
 
 /** Every rupee on this screen uses the same two-decimal convention as print. */
 const rupees = (value: number | null | undefined) => formatCurrency(value, { decimals: true })
@@ -171,11 +174,16 @@ export function InvoicePaymentCard({ invoice }: { invoice: Invoice }) {
 }
 
 /** Invoice lines: the same taxable / GST / total split the paper shows. */
-export function InvoiceItemsCard({ invoice }: { invoice: Invoice }) {
+export function InvoiceItemsCard({ invoice, productBySku }: {
+  invoice: Invoice
+  productBySku?: Map<string, ProductLineFallback>
+}) {
   const lines = displayInvoiceLines(invoice)
+  const values = (item: InvoiceItem) =>
+    invoiceLineValues(item, productBySku?.get(String(item.sku ?? '').trim().toUpperCase()))
   const count = lines.length
   const totalQty = lines.reduce((a, i) => a + (Number(i.qty) || 0), 0)
-  const totalWeight = lines.reduce((a, i) => a + (Number(i.weight) || 0), 0)
+  const totalWeight = lines.reduce((a, i) => a + values(i).weight, 0)
   return (
     <Card>
       <CardHeader className="flex-row items-center justify-between space-y-0">
@@ -203,7 +211,8 @@ export function InvoiceItemsCard({ invoice }: { invoice: Invoice }) {
           </TableHeader>
           <TableBody>
             {lines.map((item, i) => {
-              const lineMakingValue = (Number(item.weight) || 0) * (Number(item.makingCharge) || 0)
+              const { weight, silverRate, makingCharge } = values(item)
+              const lineMakingValue = weight * makingCharge
               const { taxable, tax, total } = lineMoney(item)
               return (
                 <TableRow key={i}>
@@ -221,9 +230,9 @@ export function InvoiceItemsCard({ invoice }: { invoice: Invoice }) {
                     </div>
                   </TableCell>
                   <TableCell className="text-right tabular-nums">{item.qty}</TableCell>
-                  <TableCell className="text-right tabular-nums text-muted-foreground">{formatWeight(item.weight)}</TableCell>
-                  <TableCell className="text-right tabular-nums text-muted-foreground">{Number(item.silverRate) > 0 ? `${rupees(Number(item.silverRate))}/g` : '—'}</TableCell>
-                  <TableCell className="text-right tabular-nums text-muted-foreground">{Number(item.makingCharge) > 0 ? `${rupees(Number(item.makingCharge))}/g = ${rupees(lineMakingValue)}` : '—'}</TableCell>
+                  <TableCell className="text-right tabular-nums text-muted-foreground">{formatWeight(weight)}</TableCell>
+                  <TableCell className="text-right tabular-nums text-muted-foreground">{silverRate > 0 ? `${rupees(silverRate)}/g` : '—'}</TableCell>
+                  <TableCell className="text-right tabular-nums text-muted-foreground">{makingCharge > 0 ? `${rupees(makingCharge)}/g = ${rupees(lineMakingValue)}` : '—'}</TableCell>
                   <TableCell className="text-right tabular-nums text-muted-foreground">{tax > 0 ? rupees(tax) : '—'}</TableCell>
                   <TableCell className="text-right tabular-nums text-foreground">{rupees(taxable)}</TableCell>
                   <TableCell className="text-right font-semibold tabular-nums text-foreground">{rupees(total)}</TableCell>
@@ -250,6 +259,8 @@ export default function InvoiceDetailPage() {
   // SKU → product photo for printed line-item thumbnails. Any stored image is
   // fine for printing (the CDN-skip policy only applies to pushing to Shopify).
   const productImageBySku = useRef(new Map<string, string>())
+  // SKU → catalogue values used when an invoice line saved no weight/rate/making.
+  const [productFallbackBySku, setProductFallbackBySku] = useState<Map<string, ProductLineFallback>>(new Map())
   const [loading, setLoading] = useState(true)
   const [refunding, setRefunding] = useState(false)
   const [deleting, setDeleting] = useState(false)
@@ -299,6 +310,21 @@ export default function InvoiceDetailPage() {
             if (src) m.set(p.sku, src)
           }
           productImageBySku.current = m
+          const fallback = new Map<string, ProductLineFallback>()
+          for (const p of ps) {
+            const own = { netWeight: p.netWeight, makingCharge: p.makingCharge, silverRate: p.silverRate }
+            if (p.sku?.trim()) fallback.set(p.sku.trim().toUpperCase(), own)
+            for (const v of productVariants(p)) {
+              if (!v.sku?.trim()) continue
+              const independent = variantHasOwnPricing(v)
+              fallback.set(v.sku.trim().toUpperCase(), {
+                netWeight: independent ? (v.grossWeight ?? p.netWeight) : p.netWeight,
+                makingCharge: independent ? (v.makingCharge ?? p.makingCharge) : p.makingCharge,
+                silverRate: p.silverRate,
+              })
+            }
+          }
+          setProductFallbackBySku(fallback)
         })
         .catch(() => {})
       printTemplatesApi.getDefault('invoice').then((r) => { if (!cancelled) setPrintConfig(r.config) }).catch(() => {})
@@ -560,7 +586,7 @@ export default function InvoiceDetailPage() {
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
         <div className="space-y-4 lg:col-span-2">
-          <InvoiceItemsCard invoice={invoice} />
+          <InvoiceItemsCard invoice={invoice} productBySku={productFallbackBySku} />
 
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <Card>

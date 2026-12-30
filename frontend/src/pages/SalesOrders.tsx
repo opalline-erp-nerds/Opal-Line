@@ -52,13 +52,18 @@ import { ShopSaleDialog } from '@/components/shop-sale-dialog'
 import { computeLineStockErrors, stockErrorsFromApiError } from '@/lib/orderStock'
 import { useOrderAutoRefresh } from '@/hooks/use-order-auto-refresh'
 import { newOrdersMessage } from '@/lib/orderAutoRefresh'
-import { productVariants, variantOptions } from '@/lib/productVariants'
+import {
+  independentVariantPrice,
+  productVariants,
+  variantEffectivePrice,
+  variantHasOwnPricing,
+  variantOptions,
+} from '@/lib/productVariants'
 import {
   flattenSellableItems,
   parseSellableValue,
   resolveSellableByCode,
   sellableItemOptions,
-  sellableItemPrice,
   sellableItemValue,
   type SellableItem,
 } from '@/lib/sellableItems'
@@ -67,7 +72,7 @@ import { exportTable } from '@/lib/export'
 import type { Customer, Customer360, InventoryLocation, OrderEvent, OrderFullDetail, OrderStatus, Product, ProductVariant, SalesOrder } from '@/types'
 import { cn } from '@/lib/utils'
 import { formatCurrency, formatDate, formatDateTime, todayIST } from '@/lib/format'
-import { perUnitLinePrice, orderLinesTotal, orderLinePriceBreakdown } from '@/lib/orderPricing'
+import { orderLinesTotal, orderLinePriceBreakdown } from '@/lib/orderPricing'
 
 const statusMeta: Record<OrderStatus, { label: string; variant: 'success' | 'warning' | 'danger' | 'muted' | 'info' | 'brand' }> = {
   imported: { label: 'Imported', variant: 'info' },
@@ -135,8 +140,8 @@ interface OrderLineItem {
   totalWeight?: number | null
   /**
    * Fixed ₹/pc when the picked row is a Piece Rate product, else null. A line
-   * carrying it prices from that figure alone — weight and making never
-   * re-derive its unit price (see lineUnitPrice).
+   * carrying it shows the fixed-rate breakdown — weight and making never
+   * re-derive its unit price.
    */
   pieceRate?: number | null
 }
@@ -1100,11 +1105,41 @@ export default function SalesOrdersPage() {
     })
   }
 
+  /**
+   * The price saved on the product in the Products list (per piece, as
+   * stored): a flat product's sellingPrice, a variant's saved price when it
+   * has its own pricing, else the parent selling price plus the add-on. No
+   * silver-rate recalculation happens here.
+   */
+  const savedSellablePrice = (item: SellableItem): number | undefined => {
+    const product = products.find((p) => p.id === item.productId)
+    if (!product) return item.price ?? undefined
+    if (item.variantId) {
+      const variant = productVariants(product).find((v) => v.id === item.variantId)
+      if (variant) {
+        if (variantHasOwnPricing(variant)) {
+          return (
+            variant.sellingPrice ??
+            independentVariantPrice(
+              variant.grossWeight,
+              variant.makingCharge,
+              product.silverRate,
+              product.gst ?? 3,
+            ) ??
+            0
+          )
+        }
+        return variantEffectivePrice(product.sellingPrice, variant)
+      }
+    }
+    return product.sellingPrice
+  }
+
   /** Write one flattened row onto a line: identity, price and pricing mode. */
   const applySellable = (key: string, item: SellableItem) => {
     clearServerStockError(key)
     const pieceRate = item.pricingType === 'piece_rate' ? item.fixedPieceRate : null
-    const price = sellableItemPrice(item, { silverRate })
+    const price = savedSellablePrice(item)
     setLineItems((prev) =>
       prev.map((li) =>
         li.key === key
@@ -1168,7 +1203,7 @@ export default function SalesOrdersPage() {
       return
     }
     const title = item.variantName ? `${item.productName} — ${item.variantName}` : item.productName
-    const price = sellableItemPrice(item, { silverRate }) ?? 0
+    const price = savedSellablePrice(item) ?? 0
     const pieceRate = item.pricingType === 'piece_rate' ? item.fixedPieceRate : null
     setScanFeedback({ ok: true, text: `Added ${title}${price ? ` · ₹${price.toFixed(2)}` : ''}` })
     setLineItems((prev) => {
@@ -1176,19 +1211,14 @@ export default function SalesOrdersPage() {
         (li) => li.productId === item.productId && (li.variantId ?? null) === (item.variantId ?? null),
       )
       if (existing) {
-        // Re-scanning bumps the quantity; the price stays PER-UNIT (refreshed
-        // at the current rate — or held at the fixed ₹/pc on a Piece Rate
-        // line, which weight maths must never touch). Pricing the full new
-        // quantity here and then multiplying by quantity in the subtotal
-        // double-counted every rescan.
+        // Re-scanning bumps the quantity; the per-unit price stays as it is on
+        // the line, so the line amount only grows with the quantity.
         const newQty = existing.qty + 1
-        const newPrice = lineUnitPrice(existing) ?? existing.price
         return prev.map((li) =>
           li.key === existing.key
             ? {
                 ...li,
                 qty: newQty,
-                price: newPrice,
                 // The bumped quantity scales the total weight with it.
                 totalWeight: derivedTotalWeight(newQty, existing.netWeight),
               }
@@ -1217,35 +1247,6 @@ export default function SalesOrdersPage() {
     })
   }
 
-  /**
-   * Per-unit price for a line at the current silver rate. A manually
-   * overridden total weight enters as its per-unit equivalent (total ÷ qty),
-   * so the price can never disagree with the weight on the same line.
-   *
-   * A Piece Rate line answers with its fixed ₹/pc instead: its unit price does
-   * not depend on weight at all — a 200 g ₹2,000 toy would otherwise re-price
-   * itself as 200 × (rate + making) the moment qty or weight is touched.
-   */
-  const lineUnitPrice = (li: OrderLineItem): number | undefined => {
-    // The add-on is EX-GST and rides ON TOP of the recomputed GST-inclusive
-    // base, so a live-rate or qty edit must add `addOn × 1.03` — never replace
-    // the base or add the raw add-on twice.
-    const addOn = li.priceAdjustment ?? 0
-    const gstInclusiveAddOn = Math.round((addOn * 1.03) * 100) / 100
-    const base = li.pieceRate && li.pieceRate > 0
-      ? li.pieceRate
-      : perUnitLinePrice({
-          silverRate,
-          netWeight:
-            li.qty > 0 && li.totalWeight != null && li.totalWeight > 0
-              ? li.totalWeight / li.qty
-              : li.netWeight,
-          makingCharge: li.makingCharge,
-          fallback: null,
-        })
-    return base == null ? undefined : Math.round((base + gstInclusiveAddOn) * 100) / 100
-  }
-
   const updateLineItem = (key: string, patch: Partial<OrderLineItem>) => {
     setLineItems((prev) =>
       prev.map((li) => {
@@ -1261,18 +1262,9 @@ export default function SalesOrdersPage() {
         if (qtyChanged || weightPerPieceChanged) {
           updated.totalWeight = derivedTotalWeight(updated.qty, updated.netWeight)
         }
-        // Keep the PER-UNIT price in step with the weight/making inputs at the
-        // current rate; quantity never scales it — the subtotal multiplies
-        // price × qty once.
-        const priceInputsChanged =
-          qtyChanged ||
-          weightPerPieceChanged ||
-          ('totalWeight' in patch && patch.totalWeight !== li.totalWeight) ||
-          ('makingCharge' in patch && patch.makingCharge !== li.makingCharge)
-        if (priceInputsChanged) {
-          const unit = lineUnitPrice(updated)
-          if (unit !== undefined) updated.price = unit
-        }
+        // The unit price stays at the saved product price (or the operator's
+        // typed value): weight, making charge, silver rate and qty changes
+        // never rebuild it. The line amount is price × qty.
         return updated
       }),
     )

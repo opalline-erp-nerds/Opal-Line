@@ -144,6 +144,30 @@ export function lineMoney(item: Pick<InvoiceItem, 'amount' | 'tax'>): {
   return { taxable, tax, total: round2(taxable + tax) }
 }
 
+export interface ProductLineFallback {
+  netWeight?: number | null
+  makingCharge?: number | null
+  silverRate?: number | null
+}
+
+/** Saved weight / silver rate / making charge, with the product value when empty. */
+export function invoiceLineValues(
+  item: Pick<InvoiceItem, 'qty' | 'weight' | 'silverRate' | 'makingCharge'>,
+  product?: ProductLineFallback | null,
+): { weight: number; silverRate: number; makingCharge: number } {
+  const savedWeight = Number(item.weight) || 0
+  const savedRate = Number(item.silverRate) || 0
+  const savedMaking = Number(item.makingCharge) || 0
+  const qty = Math.max(1, Number(item.qty) || 1)
+  const productWeight = Number(product?.netWeight) || 0
+  const fallbackWeight = productWeight > 0 ? Math.round(productWeight * qty * 1000) / 1000 : 0
+  return {
+    weight: savedWeight > 0 ? savedWeight : fallbackWeight,
+    silverRate: savedRate > 0 ? savedRate : Number(product?.silverRate) || 0,
+    makingCharge: savedMaking > 0 ? savedMaking : Number(product?.makingCharge) || 0,
+  }
+}
+
 /** The saved lines exactly as both the Detail table and the paper render them. */
 export function displayInvoiceLines(invoice: Pick<Invoice, 'items' | 'gstAmount'>): InvoiceItem[] {
   return reconcileInvoiceLines(invoice.items ?? [], Number(invoice.gstAmount) || 0)

@@ -957,6 +957,10 @@ export interface ProductSetup {
   agentCommission: number | null
   points: number | null
   pointsRequired: boolean
+  /** Product type: Adjustable Size hides Options & variants and saves no options. */
+  adjustableSize: boolean
+  /** Product size; automatically "Free Size" when Adjustable Size is selected. */
+  size: string
 }
 
 export interface Product {
@@ -1075,6 +1079,8 @@ export interface ProductVariant {
   grossWeight?: number | null
   /** Per-variant making charge (₹/g) for independently priced rows. */
   makingCharge?: number | null
+  /** Per-variant GST % (defaults to the product's GST %). */
+  gst?: number | null
   stock?: number | null
   reorderLevel?: number | null
   status?: string | null

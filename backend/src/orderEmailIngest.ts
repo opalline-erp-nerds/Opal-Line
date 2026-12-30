@@ -76,9 +76,11 @@ export interface OrderEmailData {
   items: Array<{
     title: string
     sku: string
+    productSku?: string
     quantity: number
     price: number
     // ERP pricing fields (for manual orders)
+    netWeight?: number
     weight?: number
     silverRate?: number
     makingCharge?: number
@@ -1000,15 +1002,30 @@ function buildInvoiceArtifacts(
         const qty = Number(li.quantity ?? 0)
         // Product snapshot: net weight, making charge from catalogue.
         // Silver rate comes from Silver Rate Management (authoritative source).
-        const product = productMap[String(li.sku ?? '')] ?? { netWeight: 0, makingCharge: 0 }
-        const weight = product.netWeight > 0 ? Math.round(product.netWeight * qty * 1000) / 1000 : 0
+        const product =
+          productMap[String(li.productSku ?? li.sku ?? '')] ??
+          productMap[String(li.sku ?? '')] ??
+          { netWeight: 0, makingCharge: 0 }
+        // Keep the order line's own snapshot when the ERP order form saved it
+        // (variant SKUs and typed weights are missing from the catalogue map).
+        const savedWeight = Number(li.weight ?? 0)
+        const perPiece = Number(li.netWeight ?? 0) > 0 ? Number(li.netWeight) : product.netWeight
+        const weight = savedWeight > 0
+          ? Math.round(savedWeight * 1000) / 1000
+          : perPiece > 0
+            ? Math.round(perPiece * qty * 1000) / 1000
+            : 0
+        const savedRate = Number(li.silverRate ?? 0)
+        const savedMaking = li.makingCharge
         return {
           price: Number(li.price ?? 0),
           quantity: qty,
           weight,
           // Actual Silver Rate Management rate (0 for zero-weight items).
-          silverRate: weight > 0 ? silverRate : 0,
-          makingCharge: product.makingCharge,
+          silverRate: weight > 0 ? (savedRate > 0 ? savedRate : silverRate) : 0,
+          makingCharge: savedMaking !== undefined && savedMaking !== null
+            ? Number(savedMaking)
+            : product.makingCharge,
         }
       }),
     })

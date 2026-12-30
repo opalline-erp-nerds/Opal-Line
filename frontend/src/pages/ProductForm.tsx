@@ -37,7 +37,7 @@ import { toast } from '@/components/ui/confirm'
 import { dbApi, formatApiError, shopifyApi, uploadsApi } from '@/lib/api'
 import { useAuth } from '@/auth/auth-context'
 import { useSilverRate } from '@/lib/silver-rate-context'
-import { generateVariantSku } from '@/lib/productCodes'
+import { categoryCode, generateVariantSku } from '@/lib/productCodes'
 import { code128Svg } from '@/lib/barcodeSvg'
 import { computeProductFormPricing, pricingMoneyText, pricingPercentText } from '@/lib/productFormPricing'
 import { variantAddOn } from '@/lib/productVariants'
@@ -50,6 +50,8 @@ type Section = (typeof SECTIONS)[number]
 
 const SILVER_COLLECTION_ID = 'COL-SILVER-JEWELS'
 const OTHER_COLLECTION_ID = 'COL-OTHER-PRODUCTS'
+/** Sentinel option value that opens the inline add category box. */
+const CATEGORY_ADD_VALUE = '__add_new_category__'
 
 interface FormState {
   name: string
@@ -354,7 +356,7 @@ function autoSellingPrice(netText: string, rateText: string, makingText: string,
   const making = makingText.trim() === '' ? 0 : Number(makingText)
   const gst = gstText.trim() === '' ? 0 : Number(gstText)
   if (![net, rate, making, gst].every(Number.isFinite) || net <= 0 || rate <= 0) return ''
-  const base = (rate + making) * net
+  const base = net * rate + net * making
   return (Math.round(base * (1 + gst / 100) * 100) / 100).toFixed(2)
 }
 
@@ -365,15 +367,14 @@ function makeVariantSku(baseCode: string, optionValues: string[]): string {
   return base && suffix ? `${base}-${suffix}` : ''
 }
 
-/** (Weight × Silver rate + Making charge) × (1 + GST % ÷ 100), rounded to 2 decimals. */
-function variantTotalPrice(weightText: string, makingText: string, rateText: string, gstText: string): string {
+/** Weight × Silver rate + Making charge, rounded to 2 decimals (no GST). */
+function variantTotalPrice(weightText: string, makingText: string, rateText: string): string {
   if (!weightText.trim() || !rateText.trim()) return '—'
   const weight = Number(weightText)
   const rate = Number(rateText)
   const making = makingText.trim() === '' ? 0 : Number(makingText)
-  const gst = gstText.trim() === '' ? 0 : Number(gstText)
-  if (![weight, rate, making, gst].every(Number.isFinite)) return '—'
-  const total = (rate + making) * weight * (1 + gst / 100)
+  if (![weight, rate, making].every(Number.isFinite)) return '—'
+  const total = weight * rate + weight * making
   return (Math.round(total * 100) / 100).toFixed(2)
 }
 
@@ -474,6 +475,17 @@ export default function ProductFormPage() {
   const [imageUrl, setImageUrl] = useState('')
   const [pieceRateOn, setPieceRateOn] = useState(false)
   const [pieceRate, setPieceRate] = useState('')
+  // Product type: false = Options & Variants, true = Adjustable Size.
+  // Adjustable Size hides the Options & variants box, saves no options or
+  // variants, and sets the product size to Free Size.
+  const [adjustableSize, setAdjustableSize] = useState(false)
+  // Small add box under the Category dropdown: new category name + SKU prefix.
+  const [categoryAddOpen, setCategoryAddOpen] = useState(false)
+  const [categoryAddName, setCategoryAddName] = useState('')
+  const [categoryAddPrefix, setCategoryAddPrefix] = useState('')
+  const [categoryAddTouched, setCategoryAddTouched] = useState(false)
+  const [categoryAddSaving, setCategoryAddSaving] = useState(false)
+  const [categoryAddError, setCategoryAddError] = useState('')
   // Shopify-style options + the variant table derived from their values.
   const [options, setOptions] = useState<OptionDraft[]>([])
   const [variants, setVariants] = useState<VariantDraft[]>([])
@@ -571,6 +583,7 @@ export default function ProductFormPage() {
     setImageUrl(remoteCover ? cover : '')
     setPieceRateOn(Boolean(product.pieceRateProduct))
     setPieceRate(product.fixedPieceRate != null && product.fixedPieceRate > 0 ? String(product.fixedPieceRate) : '')
+    setAdjustableSize(Boolean(product.setup?.adjustableSize || product.setup?.size === 'Free Size'))
     const opts = Array.isArray(product.options) ? product.options : []
     setOptions(
       opts.map((option) => ({
@@ -743,14 +756,55 @@ export default function ProductFormPage() {
     queueMicrotask(() => { void proposeSku() })
   }, [editing, proposeSku])
 
-  const commitCategory = (nextId: string) => {
-    const row = categories.find((item) => item.id === nextId)
+  const applyCategoryRow = (row: ProductCategory | undefined, nextId: string) => {
     setCategoryId(nextId)
     setCollection(row?.name ?? '')
     // The preview has no section switch. The chosen category's collection
     // still decides silver-rate versus fixed pricing, and the barcode prefix.
     setSection(row?.collectionId === OTHER_COLLECTION_ID ? 'Other Product' : 'Silver Jewels')
     setForm((current) => ({ ...current, subCategory: current.subCategory || row?.name || '' }))
+  }
+
+  const commitCategory = (nextId: string) => {
+    applyCategoryRow(categories.find((item) => item.id === nextId), nextId)
+  }
+
+  const pickCategory = (value: string) => {
+    if (value === CATEGORY_ADD_VALUE) {
+      setCategoryAddError('')
+      setCategoryAddTouched(false)
+      setCategoryAddName('')
+      setCategoryAddPrefix('')
+      setCategoryAddOpen(true)
+      return
+    }
+    setCategoryAddOpen(false)
+    commitCategory(value)
+  }
+
+  const addCategory = async () => {
+    const name = categoryAddName.trim()
+    const prefix = categoryAddPrefix.trim().toUpperCase()
+    if (!name) {
+      setCategoryAddError('Category name is required')
+      return
+    }
+    if (!/^[A-Z]{2,5}$/.test(prefix)) {
+      setCategoryAddError('SKU prefix must be 2–5 letters (A–Z), e.g. BAG')
+      return
+    }
+    setCategoryAddSaving(true)
+    setCategoryAddError('')
+    try {
+      const created = await dbApi.createProductCategory({ name, prefix, collectionId: pricingCollectionId })
+      setCategories((prev) => [...prev, created].sort((a, b) => a.name.localeCompare(b.name)))
+      setCategoryAddOpen(false)
+      applyCategoryRow(created, created.id)
+    } catch (e) {
+      setCategoryAddError(e instanceof Error ? e.message : 'Could not save the category')
+    } finally {
+      setCategoryAddSaving(false)
+    }
   }
 
   const handleFiles = async (files: FileList | null) => {
@@ -893,10 +947,14 @@ export default function ProductFormPage() {
       return
     }
 
-    const parsedOptions: ProductOption[] = options.map((o) => ({
-      name: o.name.trim(),
-      values: parseOptionValues(o.values),
-    }))
+    // Adjustable size ON: ignore the option values and variants, so nothing
+    // from the Options & variants box is saved.
+    const parsedOptions: ProductOption[] = adjustableSize
+      ? []
+      : options.map((o) => ({
+          name: o.name.trim(),
+          values: parseOptionValues(o.values),
+        }))
     const wantsVariants = parsedOptions.length > 0
     if (wantsVariants) {
       const variantError = validateVariants(parsedOptions)
@@ -955,6 +1013,8 @@ export default function ProductFormPage() {
       agentCommission: num(form.agentCommission),
       points: num(form.points),
       pointsRequired: form.pointsRequired,
+      adjustableSize,
+      size: adjustableSize ? 'Free Size' : '',
     }
 
     const url = imageUrl.trim()
@@ -1032,7 +1092,7 @@ export default function ProductFormPage() {
               makeVariantSku(saved.sku, v.optionValues) || generateVariantSku(saved.sku, v.optionValues, taken)
             taken.add(variantSku.toUpperCase())
           }
-          const totalText = variantTotalPrice(v.weight, v.makingCharge, form.silverRate, form.tax)
+          const totalText = variantTotalPrice(v.weight, v.makingCharge, form.silverRate)
           const total = totalText === '—' ? null : Number(totalText)
           const fallbackAddOn = Math.max(0, Math.round((parseFloat(v.price) || 0) * 100) / 100)
           // Independently priced row: its own weight + making charge + silver
@@ -1050,6 +1110,7 @@ export default function ProductFormPage() {
             sellingPrice: effective,
             grossWeight: num(v.weight) ?? undefined,
             makingCharge: num(v.makingCharge) ?? 0,
+            gst: num(form.tax) ?? undefined,
             stock: Math.max(0, Math.floor(parseInt(v.stock, 10) || 0)),
           }
         })
@@ -1144,19 +1205,13 @@ export default function ProductFormPage() {
       if (event.key === 'Enter') recalcMargins(targets)
     }
 
-  // GST is read at calculation time. Changing GST alone does not refill selling price.
-  const gstForPrice = useRef(form.tax)
-  useEffect(() => {
-    gstForPrice.current = form.tax
-  }, [form.tax])
-
-  // Fill selling price when net weight, silver rate or making charge changes.
+  // Fill selling price when net weight, silver rate, making charge or GST changes.
   // A price the user typed stays until one of those inputs changes again.
   useEffect(() => {
     if (pieceRateOn || sellingPriceTyped.current) return
-    const next = autoSellingPrice(form.nettWeight, form.silverRate, makingCharge, gstForPrice.current)
+    const next = autoSellingPrice(form.nettWeight, form.silverRate, makingCharge, form.tax)
     setForm((current) => (current.salesRate === next ? current : { ...current, salesRate: next }))
-  }, [form.nettWeight, form.silverRate, makingCharge, pieceRateOn])
+  }, [form.nettWeight, form.silverRate, makingCharge, form.tax, pieceRateOn])
 
   const onFormBodyKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== 'Enter' || event.defaultPrevented || event.nativeEvent.isComposing) return
@@ -1214,6 +1269,7 @@ export default function ProductFormPage() {
     setImageUrl('')
     setPieceRateOn(false)
     setPieceRate('')
+    setAdjustableSize(false)
     setOptions([])
     setVariants([])
     hadOptions.current = false
@@ -1343,8 +1399,53 @@ export default function ProductFormPage() {
               <Field label="Category *">
                 <div data-enter-field="category" className="relative">
                   <IconSlot icon={Grid2x2} />
-                  <Select value={categoryId} onValueChange={commitCategory} placeholder="Select category" options={categoryOptions} aria-label="Category" className={CONTROL} />
+                  <Select
+                    value={categoryId}
+                    onValueChange={pickCategory}
+                    placeholder="Select category"
+                    options={[...categoryOptions, { value: CATEGORY_ADD_VALUE, label: '+ Add new category' }]}
+                    aria-label="Category"
+                    className={CONTROL}
+                  />
                 </div>
+                {categoryAddOpen ? (
+                  <div className="mt-2 space-y-1.5 rounded-lg border border-border bg-card p-2">
+                    <Input
+                      value={categoryAddName}
+                      onChange={(e) => {
+                        const next = e.target.value
+                        setCategoryAddName(next)
+                        if (!categoryAddTouched) setCategoryAddPrefix(next.trim() ? categoryCode(next) : '')
+                      }}
+                      placeholder="Category name"
+                      aria-label="New category name"
+                      className="h-8 rounded-lg bg-white text-[13px] text-[#1d2b27] placeholder:text-[#7a8a86] shadow-none"
+                    />
+                    <Input
+                      value={categoryAddPrefix}
+                      onChange={(e) => {
+                        setCategoryAddTouched(true)
+                        setCategoryAddPrefix(e.target.value.toUpperCase())
+                      }}
+                      placeholder="SKU prefix (2–5 letters)"
+                      aria-label="New category SKU prefix"
+                      maxLength={5}
+                      className="h-8 rounded-lg bg-white text-[13px] uppercase text-[#1d2b27] placeholder:text-[#7a8a86] shadow-none"
+                    />
+                    {categoryAddError ? (
+                      <p role="alert" className="px-1 text-[11px] text-red-600">{categoryAddError}</p>
+                    ) : null}
+                    <div className="flex items-center gap-2">
+                      <Button type="button" size="sm" className="h-8 px-3" disabled={categoryAddSaving} onClick={() => void addCategory()}>
+                        {categoryAddSaving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                        Add
+                      </Button>
+                      <Button type="button" variant="outline" size="sm" className="h-8 px-3" disabled={categoryAddSaving} onClick={() => setCategoryAddOpen(false)}>
+                        Cancel
+                      </Button>
+                    </div>
+                  </div>
+                ) : null}
               </Field>
               <Field label="Sub category">
                 <div data-enter-field="subCategory" className="relative">
@@ -1655,7 +1756,42 @@ export default function ProductFormPage() {
                 </div>
               </Field>
               <div data-enter-field="options" className="col-span-2">
-                <span className="mb-1.5 block text-[12px] font-medium leading-none text-[#1d2b27]">Options & variants</span>
+                <div role="group" aria-label="Product type" className="mb-1.5 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    aria-pressed={!adjustableSize}
+                    onClick={() => setAdjustableSize(false)}
+                    className={cn(
+                      'flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium leading-none transition-colors',
+                      !adjustableSize
+                        ? 'border-primary bg-primary text-white'
+                        : 'border-border bg-card text-[#1d2b27] hover:bg-[#eef4f2]',
+                    )}
+                  >
+                    <List className="h-3.5 w-3.5" />
+                    Options & Variants
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={adjustableSize}
+                    onClick={() => setAdjustableSize(true)}
+                    className={cn(
+                      'flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium leading-none transition-colors',
+                      adjustableSize
+                        ? 'border-primary bg-primary text-white'
+                        : 'border-border bg-card text-[#1d2b27] hover:bg-[#eef4f2]',
+                    )}
+                  >
+                    <Ruler className="h-3.5 w-3.5" />
+                    Adjustable Size
+                  </button>
+                </div>
+                {adjustableSize ? (
+                  <div className="flex h-10 items-center justify-between rounded-lg border border-border bg-card px-3 text-[13px]">
+                    <span className="text-muted-foreground">Product size</span>
+                    <span className="font-medium text-[#1d2b27]">Free Size</span>
+                  </div>
+                ) : (
                 <div className="rounded-lg border border-border bg-card p-2">
                   {options.length === 0 ? (
                     <div className="flex h-10 items-center justify-between px-2 text-[13px] text-muted-foreground">
@@ -1699,24 +1835,24 @@ export default function ProductFormPage() {
                           <p className="px-1 text-[11px] font-medium text-muted-foreground">
                             {variants.length} variant{variants.length === 1 ? '' : 's'}
                           </p>
-                          <div className="overflow-auto rounded-md border [scrollbar-width:thin] [scrollbar-color:#1f6e5c_#e6f2ef] [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-track]:bg-[#e6f2ef] [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-[#1f6e5c]">
-                            <table className="w-full text-[12px]">
+                          <div className="overflow-hidden rounded-md border">
+                            <table className="w-full table-fixed text-[12px]">
                               <thead>
                                 <tr className="border-b bg-muted/40 text-left text-[10px] uppercase tracking-wide text-muted-foreground">
-                                  <th className="px-2 py-1 font-medium">Variant</th>
-                                  <th className="px-2 py-1 font-medium">Weight (g)</th>
-                                  <th className="px-2 py-1 font-medium">Making charge</th>
-                                  <th className="px-2 py-1 font-medium">Stock (pcs)</th>
-                                  <th className="px-2 py-1 font-medium">SKU</th>
-                                  <th className="px-2 py-1 font-medium">Barcode</th>
-                                  <th className="px-2 py-1 font-medium">Selling price ₹ (auto)</th>
+                                  <th className="w-[12%] px-1.5 py-1 font-medium">Variant</th>
+                                  <th className="w-[11%] px-1.5 py-1 font-medium">Weight (g)</th>
+                                  <th className="w-[14%] px-1.5 py-1 font-medium">Making charge</th>
+                                  <th className="w-[22%] px-1.5 py-1 font-medium">SKU</th>
+                                  <th className="w-[27%] px-1.5 py-1 font-medium">Barcode</th>
+                                  <th className="w-[14%] px-1.5 py-1 font-medium">Selling price ₹ (auto)</th>
                                 </tr>
                               </thead>
                               <tbody>
-                                {variants.map((variant, index) => (
+                                {variants.map((variant, index) => {
+                                  return (
                                   <tr key={`${variant.title}-${index}`} className="border-b last:border-b-0">
-                                    <td className="px-2 py-1 font-medium text-[#1d2b27]">{variant.optionValues[0] ?? variant.title}</td>
-                                    <td className="px-2 py-1">
+                                    <td className="truncate px-1.5 py-1 font-medium text-[#1d2b27]">{variant.optionValues[0] ?? variant.title}</td>
+                                    <td className="px-1.5 py-1">
                                       <Input
                                         type="number"
                                         step="0.01"
@@ -1725,10 +1861,10 @@ export default function ProductFormPage() {
                                         onChange={(e) => setVariantField(index, 'weight', e.target.value)}
                                         aria-label={`Weight for ${variant.title}`}
                                         placeholder="0"
-                                        className="h-7 w-16 rounded-md bg-white px-1.5 text-[12px] text-[#1d2b27] placeholder:text-[#7a8a86] shadow-none"
+                                        className="h-7 w-full min-w-0 rounded-md bg-white px-1.5 text-[12px] text-[#1d2b27] placeholder:text-[#7a8a86] shadow-none"
                                       />
                                     </td>
-                                    <td className="px-2 py-1">
+                                    <td className="px-1.5 py-1">
                                       <Input
                                         type="number"
                                         step="0.01"
@@ -1737,47 +1873,36 @@ export default function ProductFormPage() {
                                         onChange={(e) => setVariantField(index, 'makingCharge', e.target.value)}
                                         aria-label={`Making charge for ${variant.title}`}
                                         placeholder="0"
-                                        className="h-7 w-16 rounded-md bg-white px-1.5 text-[12px] text-[#1d2b27] placeholder:text-[#7a8a86] shadow-none"
+                                        className="h-7 w-full min-w-0 rounded-md bg-white px-1.5 text-[12px] text-[#1d2b27] placeholder:text-[#7a8a86] shadow-none"
                                       />
                                     </td>
-                                    <td className="px-2 py-1">
-                                      <Input
-                                        type="number"
-                                        step="1"
-                                        min={0}
-                                        value={variant.stock}
-                                        onChange={(e) => setVariantField(index, 'stock', e.target.value)}
-                                        aria-label={`Stock for ${variant.title}`}
-                                        className="h-7 w-16 rounded-md bg-white px-1.5 text-[12px] text-[#1d2b27] placeholder:text-[#7a8a86] shadow-none"
-                                      />
-                                    </td>
-                                    <td className="px-2 py-1">
+                                    <td className="px-1.5 py-1">
                                       <Input
                                         readOnly
                                         value={variant.sku}
                                         aria-label={`SKU for ${variant.title}`}
-                                        className="h-7 w-full min-w-[120px] rounded-md bg-white px-1.5 font-mono text-[12px] text-[#1d2b27] placeholder:text-[#7a8a86] shadow-none"
+                                        className="h-7 w-full min-w-0 rounded-md bg-white px-1.5 font-mono text-[12px] text-[#1d2b27] placeholder:text-[#7a8a86] shadow-none"
                                       />
                                     </td>
-                                    <td className="px-2 py-1">
+                                    <td className="px-1.5 py-1">
                                       <Input
                                         readOnly
-                                        value={variant.barcode ?? ''}
+                                        value={variant.sku}
                                         aria-label={`Barcode for ${variant.title}`}
-                                        placeholder="Auto-generated"
-                                        className="h-7 w-[130px] rounded-md bg-white px-1.5 font-mono text-[12px] text-[#1d2b27] placeholder:text-[#7a8a86] shadow-none"
+                                        className="h-7 w-full min-w-0 rounded-md bg-white px-1.5 font-mono text-[12px] text-[#1d2b27] shadow-none"
                                       />
                                     </td>
-                                    <td className="px-2 py-1">
+                                    <td className="px-1.5 py-1">
                                       <Input
                                         readOnly
-                                        value={variantTotalPrice(variant.weight, variant.makingCharge, form.silverRate, form.tax)}
+                                        value={variantTotalPrice(variant.weight, variant.makingCharge, form.silverRate)}
                                         aria-label={`Total price for ${variant.title}`}
-                                        className="h-7 w-20 rounded-md bg-white px-1.5 text-[12px] text-[#1d2b27] shadow-none"
+                                        className="h-7 w-full min-w-0 rounded-md bg-white px-1.5 text-[12px] text-[#1d2b27] shadow-none"
                                       />
                                     </td>
                                   </tr>
-                                ))}
+                                  )
+                                })}
                               </tbody>
                             </table>
                           </div>
@@ -1786,6 +1911,7 @@ export default function ProductFormPage() {
                     </div>
                   )}
                 </div>
+                )}
               </div>
             </div>
             </div>
