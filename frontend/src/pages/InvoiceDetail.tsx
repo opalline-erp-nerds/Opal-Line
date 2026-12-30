@@ -203,7 +203,9 @@ export function InvoiceItemsCard({ invoice }: { invoice: Invoice }) {
           </TableHeader>
           <TableBody>
             {lines.map((item, i) => {
-              const lineMakingValue = (Number(item.weight) || 0) * (Number(item.makingCharge) || 0)
+              const lineMakingValue = item.makingValue != null && Number.isFinite(Number(item.makingValue))
+                ? Number(item.makingValue)
+                : (Number(item.weight) || 0) * (Number(item.makingCharge) || 0)
               const { taxable, tax, total } = lineMoney(item)
               return (
                 <TableRow key={i}>
@@ -223,7 +225,7 @@ export function InvoiceItemsCard({ invoice }: { invoice: Invoice }) {
                   <TableCell className="text-right tabular-nums">{item.qty}</TableCell>
                   <TableCell className="text-right tabular-nums text-muted-foreground">{formatWeight(item.weight)}</TableCell>
                   <TableCell className="text-right tabular-nums text-muted-foreground">{Number(item.silverRate) > 0 ? `${rupees(Number(item.silverRate))}/g` : '—'}</TableCell>
-                  <TableCell className="text-right tabular-nums text-muted-foreground">{Number(item.makingCharge) > 0 ? `${rupees(Number(item.makingCharge))}/g = ${rupees(lineMakingValue)}` : '—'}</TableCell>
+                  <TableCell className="text-right tabular-nums text-muted-foreground">{lineMakingValue > 0 ? rupees(lineMakingValue) : '—'}</TableCell>
                   <TableCell className="text-right tabular-nums text-muted-foreground">{tax > 0 ? rupees(tax) : '—'}</TableCell>
                   <TableCell className="text-right tabular-nums text-foreground">{rupees(taxable)}</TableCell>
                   <TableCell className="text-right font-semibold tabular-nums text-foreground">{rupees(total)}</TableCell>

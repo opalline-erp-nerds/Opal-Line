@@ -84,6 +84,13 @@ export function invoiceComponentTotals(items: Array<Record<string, unknown>>) {
     const addOn = roundMoney(number(item.priceAdjustment))
     const amount = roundMoney(number(item.amount))
     const taxableAddOnValue = taxableAddOn(addOn, qty)
+    const storedMaking = item.makingValue != null && item.makingValue !== '' ? number(item.makingValue) : NaN
+    const storedSilver = item.silverValue != null && item.silverValue !== '' ? number(item.silverValue) : NaN
+    if (Number.isFinite(storedMaking) && Number.isFinite(storedSilver)) {
+      silverValue = roundMoney(silverValue + storedSilver + taxableAddOnValue)
+      makingCharge = roundMoney(makingCharge + storedMaking)
+      continue
+    }
     const naturalAmount = roundMoney(weight * rate + weight * makingPerGram + taxableAddOnValue)
     if (Math.abs(amount - naturalAmount) <= 0.02 && (weight > 0 || rate > 0 || makingPerGram > 0)) {
       silverValue = roundMoney(silverValue + weight * rate + taxableAddOnValue)

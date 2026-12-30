@@ -68,6 +68,7 @@ import type { Customer, Customer360, InventoryLocation, OrderEvent, OrderFullDet
 import { cn } from '@/lib/utils'
 import { formatCurrency, formatDate, formatDateTime, todayIST } from '@/lib/format'
 import { perUnitLinePrice, orderLinesTotal, orderLinePriceBreakdown } from '@/lib/orderPricing'
+import { additiveVariantSalePrice } from '@/lib/variantSalePricing'
 
 const statusMeta: Record<OrderStatus, { label: string; variant: 'success' | 'warning' | 'danger' | 'muted' | 'info' | 'brand' }> = {
   imported: { label: 'Imported', variant: 'info' },
@@ -139,6 +140,11 @@ interface OrderLineItem {
    * re-derive its unit price (see lineUnitPrice).
    */
   pieceRate?: number | null
+  additiveVariant?: boolean
+  parentNetWeight?: number | null
+  parentMakingCharge?: number | null
+  variantNetWeight?: number | null
+  variantMakingCharge?: number | null
 }
 
 interface CreateResult {
@@ -1118,6 +1124,11 @@ export default function SalesOrdersPage() {
               price: price ?? li.price,
               netWeight: item.netWeight ?? undefined,
               makingCharge: item.makingCharge ?? undefined,
+              additiveVariant: Boolean(item.additiveVariant),
+              parentNetWeight: item.parentNetWeight,
+              parentMakingCharge: item.parentMakingCharge,
+              variantNetWeight: item.variantNetWeight,
+              variantMakingCharge: item.variantMakingCharge,
               // Picking a product re-applies Total = qty × weight per piece.
               totalWeight: derivedTotalWeight(li.qty, item.netWeight),
               // A Piece Rate row keeps its fixed ₹/pc as the line's price and
@@ -1205,6 +1216,11 @@ export default function SalesOrdersPage() {
         qty: 1,
         netWeight: item.netWeight ?? undefined,
         makingCharge: item.makingCharge ?? undefined,
+        additiveVariant: Boolean(item.additiveVariant),
+        parentNetWeight: item.parentNetWeight,
+        parentMakingCharge: item.parentMakingCharge,
+        variantNetWeight: item.variantNetWeight,
+        variantMakingCharge: item.variantMakingCharge,
         totalWeight: derivedTotalWeight(1, item.netWeight),
         pieceRate,
       }
@@ -1227,6 +1243,15 @@ export default function SalesOrdersPage() {
    * itself as 200 × (rate + making) the moment qty or weight is touched.
    */
   const lineUnitPrice = (li: OrderLineItem): number | undefined => {
+    if (li.additiveVariant) {
+      return additiveVariantSalePrice({
+        silverRate,
+        parentWeight: li.parentNetWeight,
+        parentMaking: li.parentMakingCharge,
+        variantWeight: li.variantNetWeight,
+        variantMaking: li.variantMakingCharge,
+      }).unitTotal
+    }
     // The add-on is EX-GST and rides ON TOP of the recomputed GST-inclusive
     // base, so a live-rate or qty edit must add `addOn × 1.03` — never replace
     // the base or add the raw add-on twice.
@@ -1307,6 +1332,15 @@ export default function SalesOrdersPage() {
         ...(li.netWeight != null && li.netWeight > 0 ? { netWeight: li.netWeight } : {}),
         ...(li.totalWeight != null && li.totalWeight > 0 ? { weight: li.totalWeight } : {}),
         ...(li.makingCharge != null ? { makingCharge: li.makingCharge } : {}),
+        ...(li.additiveVariant
+          ? {
+              additiveVariant: true,
+              parentNetWeight: li.parentNetWeight,
+              parentMakingCharge: li.parentMakingCharge,
+              variantNetWeight: li.variantNetWeight,
+              variantMakingCharge: li.variantMakingCharge,
+            }
+          : {}),
         // Shopify sync targets the exact variant; the local invoice keeps
         // billing the variant's SKU, which the line already carries.
         ...(li.variantId
@@ -1930,16 +1964,37 @@ export default function SalesOrdersPage() {
                       const addOnPerPiece = li.priceAdjustment ?? 0
                       // An add-on-only line (zero making charge) still has an
                       // ex-GST variant add-on worth breaking out.
+                      const additive = li.additiveVariant
+                        ? additiveVariantSalePrice({
+                            silverRate,
+                            qty: li.qty,
+                            parentWeight: li.parentNetWeight,
+                            parentMaking: li.parentMakingCharge,
+                            variantWeight: li.variantNetWeight,
+                            variantMaking: li.variantMakingCharge,
+                          })
+                        : null
                       const showBreakdown =
-                        !isPieceRate && Boolean(silverRate && effWeightPerPiece > 0 && (makingCharge > 0 || addOnPerPiece > 0))
-                      const breakdown = orderLinePriceBreakdown({
-                        silverRate,
-                        grams: billableGrams,
-                        makingCharge,
-                        priceAdjustment: addOnPerPiece,
-                        qty: li.qty,
-                        unitPrice: li.price,
-                      })
+                        Boolean(additive) ||
+                        (!isPieceRate && Boolean(silverRate && effWeightPerPiece > 0 && (makingCharge > 0 || addOnPerPiece > 0)))
+                      const breakdown = additive
+                        ? {
+                            silver: additive.silver,
+                            making: additive.making,
+                            addOn: 0,
+                            taxableAddOn: 0,
+                            taxable: additive.taxable,
+                            gst: additive.gst,
+                            total: additive.total,
+                          }
+                        : orderLinePriceBreakdown({
+                            silverRate,
+                            grams: billableGrams,
+                            makingCharge,
+                            priceAdjustment: addOnPerPiece,
+                            qty: li.qty,
+                            unitPrice: li.price,
+                          })
                       return (
                         <div key={li.key} className="rounded-lg border bg-muted/30 p-2.5">
                           <p className="mb-2 truncate text-[11px] font-medium text-muted-foreground">
@@ -2030,8 +2085,9 @@ export default function SalesOrdersPage() {
                                 </div>
                               ) : showBreakdown ? (
                                 <div className="mt-1 space-y-0.5 text-[10px] text-muted-foreground">
-                                  <div>Silver: {silverRate!.toFixed(2)} × {effWeightPerPiece} × {li.qty} = ₹{breakdown.silver.toFixed(2)}</div>
-                                  <div>Making: {makingCharge.toFixed(2)} × {effWeightPerPiece} × {li.qty} = ₹{breakdown.making.toFixed(2)}</div>
+                                  <div>SKU: {li.sku || '—'}</div>
+                                  <div>Silver: {silverRate!.toFixed(2)} × {additive ? additive.weight : `${effWeightPerPiece} × ${li.qty}`} = ₹{breakdown.silver.toFixed(2)}</div>
+                                  <div>Making: {additive ? `₹${additive.making.toFixed(2)}` : `${makingCharge.toFixed(2)} × ${effWeightPerPiece} × ${li.qty} = ₹${breakdown.making.toFixed(2)}`}</div>
                                   {breakdown.addOn > 0 ? (
                                     <div>Add-on (ex-GST): ₹{breakdown.addOn.toFixed(2)} taxable</div>
                                   ) : null}

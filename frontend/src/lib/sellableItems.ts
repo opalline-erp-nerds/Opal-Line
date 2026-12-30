@@ -9,6 +9,7 @@ import {
   variantLabel,
 } from '@/lib/productVariants'
 import { perUnitLinePrice } from '@/lib/orderPricing'
+import { additiveVariantSalePrice } from '@/lib/variantSalePricing'
 import { round2 } from '@/lib/utils'
 
 /**
@@ -58,10 +59,20 @@ export interface SellableItem {
    * own price.
    */
   price: number | null
-  /** Per-piece net weight in grams. Variants carry no net weight of their own. */
+  /** Per-piece net weight in grams. For an additive variant this is parent + add-on. */
   netWeight: number | null
-  /** Making charge PER GRAM — the other half of the weight-based formula. */
+  /** Making charge PER GRAM. Additive variant lines use makingValue instead of one blended rate. */
   makingCharge: number | null
+  /** Parent product weight (g), kept so a variant line can reprice without double-adding. */
+  parentNetWeight?: number | null
+  parentMakingCharge?: number | null
+  /** Variant ADD-ON weight (g). Blank is 0. Never the combined sale weight. */
+  variantNetWeight?: number | null
+  variantMakingCharge?: number | null
+  /** Per-piece making rupees: parent making + variant making. */
+  makingValue?: number | null
+  /** True when this row prices parent and variant as two separate jewellery parts. */
+  additiveVariant?: boolean
   pricingType: SellablePricingType
   /** ₹/pc for a Piece Rate product; null for weight-based ones. */
   fixedPieceRate: number | null
@@ -148,10 +159,19 @@ function variantSellable(product: Product, variant: ProductVariant): SellableIte
     product.pieceRateProduct === true ? (positive(product.fixedPieceRate) ?? positive(product.sellingPrice)) : null
   const pricingType: SellablePricingType = fixedPieceRate != null ? 'piece_rate' : 'weight_based'
   const independent = variantHasOwnPricing(variant)
-  // An independently priced variant bills from its OWN weight and making
-  // charge and carries no parent add-on. Legacy rows keep the parent inputs.
-  const effectivePrice = variantEffectivePrice(product.sellingPrice, variant)
-  const base = independent ? effectivePrice : (fixedPieceRate ?? (Number(product.sellingPrice) || null))
+  // Stored variant weight/making/sellingPrice are ADD-ONS. The parent is added
+  // only when a sale is priced, never copied back onto the variant row.
+  const parentWeight = positive(product.netWeight)
+  const parentMaking = product.makingCharge != null ? Number(product.makingCharge) : null
+  const variantWeight = independent ? (positive(variant.grossWeight) ?? 0) : 0
+  const variantMaking = independent ? (variant.makingCharge != null ? Number(variant.makingCharge) : 0) : 0
+  const combinedWeight = independent
+    ? (parentWeight ?? 0) + variantWeight
+    : parentWeight
+  const effectivePrice = independent
+    ? variant.sellingPrice ?? null
+    : variantEffectivePrice(product.sellingPrice, variant)
+  const base = independent ? (Number(product.sellingPrice) || null) : (fixedPieceRate ?? (Number(product.sellingPrice) || null))
   return {
     productId: product.id,
     variantId: variant.id,
@@ -167,10 +187,13 @@ function variantSellable(product: Product, variant: ProductVariant): SellableIte
     basePrice: base,
     priceAdjustment: independent ? 0 : variantAddOn(variant),
     price: effectivePrice,
-    netWeight: independent ? (positive(variant.grossWeight) ?? positive(product.netWeight)) : positive(product.netWeight),
-    makingCharge: independent
-      ? (variant.makingCharge != null ? Number(variant.makingCharge) : null)
-      : product.makingCharge != null ? Number(product.makingCharge) : null,
+    netWeight: combinedWeight && combinedWeight > 0 ? combinedWeight : parentWeight,
+    makingCharge: independent ? null : parentMaking,
+    parentNetWeight: parentWeight,
+    parentMakingCharge: parentMaking,
+    variantNetWeight: independent ? variantWeight : null,
+    variantMakingCharge: independent ? variantMaking : null,
+    additiveVariant: independent,
     pricingType,
     fixedPieceRate: independent ? null : fixedPieceRate,
     stock: variant.stock ?? product.stock ?? null,
@@ -353,6 +376,16 @@ export function sellableItemPrice(
     // includes the add-on, so using it as the base here would add ₹200 twice.
     const fixed = item.basePrice ?? item.fixedPieceRate ?? item.price
     return fixed == null ? undefined : round2(fixed + gstInclusiveAddOn)
+  }
+  if (item.additiveVariant) {
+    const priced = additiveVariantSalePrice({
+      silverRate: opts.silverRate,
+      parentWeight: item.parentNetWeight,
+      parentMaking: item.parentMakingCharge,
+      variantWeight: item.variantNetWeight,
+      variantMaking: item.variantMakingCharge,
+    })
+    return priced.unitTotal > 0 ? priced.unitTotal : (item.basePrice ?? undefined)
   }
   const base = perUnitLinePrice({
     silverRate: opts.silverRate,

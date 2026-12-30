@@ -44,6 +44,11 @@ export interface InvoiceLineInput {
   qty?: number
   /** EX-GST variant "Add to price (₹)" snapshotted on the line. */
   priceAdjustment?: number
+  /**
+   * Total making rupees for the line (parent + variant). When set, making is
+   * NOT recomputed as total weight × one rate.
+   */
+  makingValue?: number
 }
 
 /** The add-on's share of the LINE's taxable (ex-GST) value. */
@@ -61,6 +66,9 @@ export function lineAmount(line: InvoiceLineInput): number {
   }
   const weight = line.weight
   if (weight <= 0) return 0
+  if (line.makingValue != null && Number.isFinite(line.makingValue)) {
+    return round2(weight * line.silverRatePerGram + line.makingValue + lineAddOnValue(line))
+  }
   return round2(weight * (line.silverRatePerGram + line.makingChargePerGram) + lineAddOnValue(line))
 }
 
@@ -73,6 +81,7 @@ export function lineSilverValue(line: InvoiceLineInput): number {
 /** Making-charge component of a line, for the breakdown row. */
 export function lineMakingValue(line: InvoiceLineInput): number {
   if (line.pieceRate != null && line.pieceRate > 0) return 0
+  if (line.makingValue != null && Number.isFinite(line.makingValue)) return round2(line.makingValue)
   return round2(line.weight * line.makingChargePerGram)
 }
 

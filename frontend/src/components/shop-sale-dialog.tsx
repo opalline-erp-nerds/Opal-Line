@@ -12,6 +12,7 @@ import { toast } from '@/components/ui/confirm'
 import { dbApi, shopifyApi } from '@/lib/api'
 import { computeLineStockErrors, stockErrorsFromApiError } from '@/lib/orderStock'
 import { perUnitLinePrice } from '@/lib/orderPricing'
+import { additiveVariantSalePrice } from '@/lib/variantSalePricing'
 import {
   flattenSellableItems,
   parseSellableValue,
@@ -67,6 +68,11 @@ interface SaleLine {
   makingCharge?: number
   totalWeight?: number | null
   pieceRate?: number | null
+  additiveVariant?: boolean
+  parentNetWeight?: number | null
+  parentMakingCharge?: number | null
+  variantNetWeight?: number | null
+  variantMakingCharge?: number | null
   huid: string
 }
 
@@ -80,6 +86,15 @@ function derivedTotal(qty: number, weight?: number | null): number | null {
 }
 
 function unitPrice(line: SaleLine, silverRate: number | null): number | undefined {
+  if (line.additiveVariant) {
+    return additiveVariantSalePrice({
+      silverRate,
+      parentWeight: line.parentNetWeight,
+      parentMaking: line.parentMakingCharge,
+      variantWeight: line.variantNetWeight,
+      variantMaking: line.variantMakingCharge,
+    }).unitTotal
+  }
   const addOn = line.priceAdjustment ?? 0
   const gstInclusiveAddOn = Math.round(addOn * 1.03 * 100) / 100
   const base = line.pieceRate && line.pieceRate > 0
@@ -205,6 +220,11 @@ export function ShopSaleDialog({
       makingCharge: item.makingCharge ?? undefined,
       totalWeight: derivedTotal(li.qty, item.netWeight),
       pieceRate: item.pricingType === 'piece_rate' ? item.fixedPieceRate : null,
+      additiveVariant: Boolean(item.additiveVariant),
+      parentNetWeight: item.parentNetWeight,
+      parentMakingCharge: item.parentMakingCharge,
+      variantNetWeight: item.variantNetWeight,
+      variantMakingCharge: item.variantMakingCharge,
       huid: li.huid || item.huid || '',
     } : li))
   }
@@ -231,6 +251,11 @@ export function ShopSaleDialog({
         makingCharge: item.makingCharge ?? undefined,
         totalWeight: derivedTotal(1, item.netWeight),
         pieceRate: item.pricingType === 'piece_rate' ? item.fixedPieceRate : null,
+        additiveVariant: Boolean(item.additiveVariant),
+        parentNetWeight: item.parentNetWeight,
+        parentMakingCharge: item.parentMakingCharge,
+        variantNetWeight: item.variantNetWeight,
+        variantMakingCharge: item.variantMakingCharge,
         huid: item.huid ?? '',
       }
       const firstEmpty = prev.length === 1 && !prev[0].productId
@@ -294,6 +319,13 @@ export function ShopSaleDialog({
       ...(li.netWeight ? { netWeight: li.netWeight } : {}),
       ...(li.totalWeight ? { weight: li.totalWeight } : {}),
       ...(li.makingCharge != null ? { makingCharge: li.makingCharge } : {}),
+      ...(li.additiveVariant ? {
+        additiveVariant: true,
+        parentNetWeight: li.parentNetWeight,
+        parentMakingCharge: li.parentMakingCharge,
+        variantNetWeight: li.variantNetWeight,
+        variantMakingCharge: li.variantMakingCharge,
+      } : {}),
       ...(li.huid.trim() ? { huid: li.huid.trim() } : {}),
       ...(li.variantId ? { variantId: li.variantId, productSku: products.find((p) => p.id === li.productId)?.sku } : {}),
     }))

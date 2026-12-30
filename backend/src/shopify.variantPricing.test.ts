@@ -61,6 +61,8 @@ interface MockVariant {
   taxable: boolean
   inventory_item_id: number
   position: number
+  weight: number | null
+  weight_unit: string | null
 }
 
 interface MockProduct {
@@ -124,6 +126,8 @@ function makeMockShopify() {
     inventory_item_id: v.inventory_item_id,
     inventory_quantity: availableFor(v.inventory_item_id),
     position: v.position,
+    weight: v.weight,
+    weight_unit: v.weight_unit,
   })
 
   const serializeProduct = (p: MockProduct) => ({
@@ -166,6 +170,8 @@ function makeMockShopify() {
     taxable: input?.taxable ?? true,
     inventory_item_id: ++nextItemId,
     position,
+    weight: input?.weight != null ? Number(input.weight) : null,
+    weight_unit: input?.weight_unit ?? null,
   })
 
   const findVariant = (id: number): { product: MockProduct; variant: MockVariant } | null => {
@@ -257,6 +263,8 @@ function makeMockShopify() {
               if (v.compare_at_price !== undefined) existing.compare_at_price = v.compare_at_price
               if (v.inventory_management !== undefined) existing.inventory_management = v.inventory_management
               if (v.taxable !== undefined) existing.taxable = Boolean(v.taxable)
+              if (v.weight !== undefined) existing.weight = Number(v.weight)
+              if (v.weight_unit !== undefined) existing.weight_unit = String(v.weight_unit)
               existing.title = variantTitle(existing)
             } else {
               product.variants.push(makeVariant(product.id, v, product.variants.length + 1))
@@ -295,6 +303,8 @@ function makeMockShopify() {
         if (input.option3 !== undefined) v.option3 = input.option3
         if (input.inventory_management !== undefined) v.inventory_management = input.inventory_management
         if (input.taxable !== undefined) v.taxable = Boolean(input.taxable)
+        if (input.weight !== undefined) v.weight = Number(input.weight)
+        if (input.weight_unit !== undefined) v.weight_unit = String(input.weight_unit)
         v.title = variantTitle(v)
         return json(200, { variant: serializeVariant(v) })
       }
@@ -727,6 +737,61 @@ test(
         'create push: base 618 + each add-on × 1.03 (100/200/300 → 721/824/927)',
       )
 
+      // ── 9. Additive independent variant: parent 5 g / 60 + colour 2 g / 20 ──
+      const pF = randomUUID()
+      await db.insert(s.products).values({
+        id: pF,
+        name: 'zxven',
+        sku: 'OL-RNG-015',
+        category: 'Rings',
+        collection: 'Rings',
+        gst: 3,
+        netWeight: 5,
+        makingCharge: 60,
+        silverRate: 306,
+        stock: 4,
+        shopifyStatus: 'not-listed',
+        status: 'active',
+        trackInventory: true,
+        chargeOnTax: true,
+        sellingPrice: 1884.9,
+        options: [{ name: 'Variant', values: ['colour'] }],
+        createdAt: '2026-12-29',
+      })
+      const variantF = randomUUID()
+      await db.insert(s.productVariants).values({
+        id: variantF,
+        productId: pF,
+        title: 'colour',
+        optionValues: ['colour'],
+        sku: 'OL-RNG-015-COLOUR',
+        sellingPrice: 671.56,
+        priceAdjustment: 0,
+        makingCharge: 20,
+        grossWeight: 2,
+        stock: 4,
+        status: 'active',
+      })
+      const pushF = await shopify.pushProductsToShopify([pF])
+      assert.equal(pushF.ok, true, `additive create push failed: ${pushF.errors.join('; ')}`)
+      const [listedF] = await db.select().from(s.products).where(eq(s.products.id, pF))
+      const listingF = Number(listedF.shopifyId)
+      assert.equal(mock.product(listingF).variants[0].price, '2556.46', 'Shopify gets parent + variant, once')
+      assert.equal(Number(mock.product(listingF).variants[0].weight), 7, 'Shopify weight is parent 5 g + add-on 2 g')
+      const [storedF] = await db.select().from(s.productVariants).where(eq(s.productVariants.id, variantF))
+      assert.equal(Number(storedF.sellingPrice), 671.56, 'push must not write the combined 2556.46 onto the variant')
+      assert.equal(Number(storedF.grossWeight), 2, 'stored variant weight stays the add-on')
+
+      const pushFAgain = await shopify.pushProductsToShopify([pF])
+      assert.equal(pushFAgain.ok, true, `additive re-push failed: ${pushFAgain.errors.join('; ')}`)
+      assert.equal(mock.product(listingF).variants[0].price, '2556.46', 're-push at the same rate stays 2556.46')
+      assert.equal(Number(mock.product(listingF).variants[0].weight), 7, 're-push weight stays 7 g')
+      const pricePushF = await shopify.pushProductPriceToShopify(pF)
+      assert.equal(pricePushF.ok, true, pricePushF.errors.join('; '))
+      assert.equal(mock.product(listingF).variants[0].price, '2556.46', 'price re-push stays 2556.46')
+      const [storedFAgain] = await db.select().from(s.productVariants).where(eq(s.productVariants.id, variantF))
+      assert.equal(Number(storedFAgain.sellingPrice), 671.56, 're-push still stores the add-on only')
+
       // A real rate change recomputes the GST-inclusive base to ₹2,060
       // (10 g × ₹200 × 1.03) and rebuilds the variant's effective price above
       // it — +₹200 × 1.03, not +₹818.
@@ -753,6 +818,19 @@ test(
         [['VAR-BATCH-001-L', 300, 2369], ['VAR-BATCH-001-M', 200, 2266], ['VAR-BATCH-001-S', 100, 2163]],
         'the ex-GST add-ons never drift and each effective price is rebuilt on the new base',
       )
+
+      const [variantAfterRateF] = await db.select().from(s.productVariants).where(eq(s.productVariants.id, variantF))
+      assert.equal(Number(variantAfterRateF.sellingPrice), 453.2, 'reprice writes the add-on at the new rate, never parent + variant')
+      assert.equal(Number(variantAfterRateF.grossWeight), 2, 'reprice leaves the stored add-on weight alone')
+      const [parentAfterRateF] = await db.select().from(s.products).where(eq(s.products.id, pF))
+      assert.equal(Number(parentAfterRateF.sellingPrice), 1339, 'parent reprice is 5 g × (200 + 60) × 1.03')
+      assert.equal(mock.product(listingF).variants[0].price, '1792.20', 'Shopify reprice is parent 1339 + add-on 453.20')
+
+      const repricedAgain = await shopify.applySilverRate(200, { source: 'manual' })
+      assert.ok(repricedAgain.affected >= 1)
+      const [variantAfterRateF2] = await db.select().from(s.productVariants).where(eq(s.productVariants.id, variantF))
+      assert.equal(Number(variantAfterRateF2.sellingPrice), 453.2, 'a second reprice at the same rate does not add the parent again')
+      assert.equal(mock.product(listingF).variants[0].price, '1792.20', 'Shopify stays at the same combined price after a second reprice')
 
       assert.deepEqual(mock.unmatched, [], 'every Admin API endpoint the pushes touch is modelled by the mock')
     } finally {

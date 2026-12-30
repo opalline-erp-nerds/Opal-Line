@@ -42,6 +42,7 @@ import { generateVariantSku } from '@/lib/productCodes'
 import { code128Svg } from '@/lib/barcodeSvg'
 import { computeProductFormPricing, pricingMoneyText, pricingPercentText } from '@/lib/productFormPricing'
 import { variantAddOn } from '@/lib/productVariants'
+import { additiveVariantSalePrice } from '@/lib/variantSalePricing'
 import { cn } from '@/lib/utils'
 import type { Product, ProductCategory, ProductOption, ProductSetup, ProductVariant, Supplier } from '@/types'
 
@@ -368,14 +369,34 @@ function makeVariantSku(baseCode: string, optionValues: string[]): string {
 
 /** (Weight × Silver rate + Making charge) × (1 + GST % ÷ 100), rounded to 2 decimals. */
 function variantTotalPrice(weightText: string, makingText: string, rateText: string, gstText: string): string {
-  if (!weightText.trim() || !rateText.trim()) return '—'
-  const weight = Number(weightText)
+  if (!rateText.trim()) return '—'
+  const weight = weightText.trim() === '' ? 0 : Number(weightText)
   const rate = Number(rateText)
   const making = makingText.trim() === '' ? 0 : Number(makingText)
   const gst = gstText.trim() === '' ? 0 : Number(gstText)
   if (![weight, rate, making, gst].every(Number.isFinite)) return '—'
-  const total = (rate + making) * weight * (1 + gst / 100)
+  const total = (rate + making) * Math.max(0, weight) * (1 + gst / 100)
   return (Math.round(total * 100) / 100).toFixed(2)
+}
+
+function variantFinalPrice(
+  parentWeight: string,
+  parentMaking: string,
+  variantWeight: string,
+  variantMaking: string,
+  rateText: string,
+  gstText: string,
+): string {
+  if (!rateText.trim()) return '—'
+  const priced = additiveVariantSalePrice({
+    silverRate: rateText,
+    gstRate: gstText.trim() === '' ? 3 : gstText,
+    parentWeight: parentWeight.trim() === '' ? 0 : parentWeight,
+    parentMaking: parentMaking.trim() === '' ? 0 : parentMaking,
+    variantWeight: variantWeight.trim() === '' ? 0 : variantWeight,
+    variantMaking: variantMaking.trim() === '' ? 0 : variantMaking,
+  })
+  return priced.unitTotal.toFixed(2)
 }
 
 function firstNumberError(form: FormState, makingChargeText = ''): string | null {
@@ -996,21 +1017,17 @@ export default function ProductFormPage() {
           }
           const totalText = variantTotalPrice(v.weight, v.makingCharge, form.silverRate, form.tax)
           const total = totalText === '—' ? null : Number(totalText)
-          const fallbackAddOn = Math.max(0, Math.round((parseFloat(v.price) || 0) * 100) / 100)
-          // Independently priced row: its own weight + making charge + silver
-          // rate + GST. The backend stores this final selling price and the
-          // variant inputs, so a refresh/re-open shows the same price.
-          const effective =
-            total != null ? total : Math.round((sellingPrice + fallbackAddOn) * 100) / 100
-          const addOn = Math.max(0, Math.round((effective - sellingPrice) * 100) / 100)
+          // Store the ADD-ON price only (variant weight/making). The parent is
+          // added at sale/push time and must never be written back here.
+          const effective = total != null ? total : 0
           return {
             id: v.id,
             title: v.title,
             optionValues: v.optionValues,
             sku: variantSku,
-            priceAdjustment: addOn,
+            priceAdjustment: 0,
             sellingPrice: effective,
-            grossWeight: num(v.weight) ?? undefined,
+            grossWeight: num(v.weight) ?? 0,
             makingCharge: num(v.makingCharge) ?? 0,
             stock: Math.max(0, Math.floor(parseInt(v.stock, 10) || 0)),
           }
@@ -1667,6 +1684,7 @@ export default function ProductFormPage() {
                                   <th className="px-2 py-1 font-medium">SKU</th>
                                   <th className="px-2 py-1 font-medium">Barcode</th>
                                   <th className="px-2 py-1 font-medium">Selling price ₹ (auto)</th>
+                                  <th className="px-2 py-1 font-medium">Final price</th>
                                 </tr>
                               </thead>
                               <tbody>
@@ -1730,6 +1748,14 @@ export default function ProductFormPage() {
                                         readOnly
                                         value={variantTotalPrice(variant.weight, variant.makingCharge, form.silverRate, form.tax)}
                                         aria-label={`Total price for ${variant.title}`}
+                                        className="h-7 w-20 rounded-md bg-white px-1.5 text-[12px] text-[#1d2b27] shadow-none"
+                                      />
+                                    </td>
+                                    <td className="px-2 py-1">
+                                      <Input
+                                        readOnly
+                                        value={variantFinalPrice(form.nettWeight, makingCharge, variant.weight, variant.makingCharge, form.silverRate, form.tax)}
+                                        aria-label={`Final price for ${variant.title}`}
                                         className="h-7 w-20 rounded-md bg-white px-1.5 text-[12px] text-[#1d2b27] shadow-none"
                                       />
                                     </td>

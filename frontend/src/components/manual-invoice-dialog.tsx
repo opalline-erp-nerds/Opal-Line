@@ -11,6 +11,7 @@ import { dbApi } from '@/lib/api'
 import { formatCurrency } from '@/lib/format'
 import { useSilverRate } from '@/lib/silver-rate-context'
 import { lineAmount, invoiceDiscountTotal, invoiceTotalsPreview } from '@/lib/invoicePricing'
+import { additiveVariantSalePrice } from '@/lib/variantSalePricing'
 import { applyInvoiceScan, emptyInvoiceLine, invoiceStockError, lineFromSellable, type InvoiceDraftLine } from '@/lib/invoiceScan'
 import { flattenSellableItems, resolveSellableByCode, searchSellableItems, sellableItemValue, type SellableItem } from '@/lib/sellableItems'
 import { productDropdownVisible } from '@/lib/productPicker'
@@ -266,16 +267,30 @@ export function ManualInvoiceDialog({
 
   const totals = useMemo(() => {
     const filled = lines.filter((l) => l.sku.trim() !== '' || l.product.trim() !== '')
-    const priced = filled.map((l) => ({
-      weight: lineTotalWeight(l),
-      silverRatePerGram: ratePerGram,
-      makingChargePerGram: Number(l.makingCharge) || 0,
-      // A Piece Rate line bills fixed × qty ÷ 1.03 + addOn × qty; weight and
-      // rates are ignored there (the server applies the same rule).
-      pieceRate: isPieceRateLine(l) ? Number(l.pieceRate) : undefined,
-      qty: Math.max(1, Math.floor(Number(l.qty) || 1)),
-      priceAdjustment: Number(l.priceAdjustment) || 0,
-    }))
+    const priced = filled.map((l) => {
+      const qty = Math.max(1, Math.floor(Number(l.qty) || 1))
+      const additive = l.additiveVariant
+        ? additiveVariantSalePrice({
+            silverRate: ratePerGram,
+            qty,
+            parentWeight: l.parentNetWeight,
+            parentMaking: l.parentMakingCharge,
+            variantWeight: l.variantNetWeight,
+            variantMaking: l.variantMakingCharge,
+          })
+        : null
+      return {
+        weight: additive ? additive.weight : lineTotalWeight(l),
+        silverRatePerGram: ratePerGram,
+        makingChargePerGram: Number(l.makingCharge) || 0,
+        makingValue: additive ? additive.making : undefined,
+        // A Piece Rate line bills fixed × qty ÷ 1.03 + addOn × qty; weight and
+        // rates are ignored there (the server applies the same rule).
+        pieceRate: isPieceRateLine(l) ? Number(l.pieceRate) : undefined,
+        qty,
+        priceAdjustment: Number(l.priceAdjustment) || 0,
+      }
+    })
     const discount = invoiceDiscountTotal(0, filled.map((l) => Number(l.discount) || 0))
     return invoiceTotalsPreview(priced, Number(form.gst) || 0, discount)
   }, [lines, form.gst, ratePerGram])
@@ -316,7 +331,17 @@ export function ManualInvoiceDialog({
           // Piece-rate lines carry no weight/rates — the fixed price is the
           // whole calculation, and weight 0 stops the server re-deriving a
           // silver amount over it (it applies the same fixed-rate rule back).
-          const weight = piece ? 0 : lineTotalWeight(l)
+          const additive = !piece && l.additiveVariant
+            ? additiveVariantSalePrice({
+                silverRate: ratePerGram,
+                qty,
+                parentWeight: l.parentNetWeight,
+                parentMaking: l.parentMakingCharge,
+                variantWeight: l.variantNetWeight,
+                variantMaking: l.variantMakingCharge,
+              })
+            : null
+          const weight = piece ? 0 : additive ? additive.weight : lineTotalWeight(l)
           const making = piece ? 0 : Number(l.makingCharge) || 0
           return {
             product: l.product.trim(),
@@ -338,12 +363,14 @@ export function ManualInvoiceDialog({
             // matching the stored row.
             silverRate: piece ? 0 : ratePerGram,
             makingCharge: making,
+            ...(additive ? { makingValue: additive.making, silverValue: additive.silver } : {}),
             discount: Math.max(0, Number(l.discount) || 0),
             huid: l.huid.trim() || null,
             amount: lineAmount({
               weight,
               silverRatePerGram: ratePerGram,
               makingChargePerGram: making,
+              makingValue: additive ? additive.making : undefined,
               pieceRate: piece ? Number(l.pieceRate) : undefined,
               qty,
               priceAdjustment: Number(l.priceAdjustment) || 0,
@@ -453,10 +480,21 @@ export function ManualInvoiceDialog({
                   const piece = isPieceRateLine(line)
                   const qty = Math.max(1, Math.floor(Number(line.qty) || 1))
                   const addOn = Number(line.priceAdjustment) || 0
+                  const additive = !piece && line.additiveVariant
+                    ? additiveVariantSalePrice({
+                        silverRate: ratePerGram,
+                        qty,
+                        parentWeight: line.parentNetWeight,
+                        parentMaking: line.parentMakingCharge,
+                        variantWeight: line.variantNetWeight,
+                        variantMaking: line.variantMakingCharge,
+                      })
+                    : null
                   const preview = lineAmount({
-                    weight,
+                    weight: additive ? additive.weight : weight,
                     silverRatePerGram: ratePerGram,
                     makingChargePerGram: Number(line.makingCharge) || 0,
+                    makingValue: additive ? additive.making : undefined,
                     pieceRate: piece ? Number(line.pieceRate) : undefined,
                     qty,
                     priceAdjustment: addOn,

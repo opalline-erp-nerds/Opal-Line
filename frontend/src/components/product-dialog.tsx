@@ -1163,19 +1163,24 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
             // (base + addOn × 1.03) so every consumer (detail, Shopify, sales)
             // reads one unambiguous number.
             const addOn = Math.max(0, Math.round((parseFloat(v.price) || 0) * 100) / 100)
+            const independent = v.makingCharge != null
             return {
               id: v.id,
               title: v.title,
               optionValues: v.optionValues,
               sku: v.sku.trim(),
-              priceAdjustment: addOn,
-              sellingPrice: Math.round((sellingPrice + addOn * 1.03) * 100) / 100,
+              priceAdjustment: independent ? 0 : addOn,
+              // Independent rows store the ADD-ON selling price only. The
+              // parent is added at sale/push time, never written back here.
+              sellingPrice: independent
+                ? Math.max(0, Math.round((parseFloat(v.price) || 0) * 100) / 100)
+                : Math.round((sellingPrice + addOn * 1.03) * 100) / 100,
               compareAtPrice: parseFloat(v.compareAtPrice) || undefined,
               stock: Math.max(0, Math.floor(parseInt(v.stock, 10) || 0)),
-              ...(v.makingCharge != null
+              ...(independent
                 ? {
                     makingCharge: Math.max(0, Number(v.makingCharge) || 0),
-                    grossWeight: v.grossWeight != null && v.grossWeight !== '' ? Math.max(0, Number(v.grossWeight) || 0) : undefined,
+                    grossWeight: v.grossWeight != null && v.grossWeight !== '' ? Math.max(0, Number(v.grossWeight) || 0) : 0,
                   }
                 : {}),
             }

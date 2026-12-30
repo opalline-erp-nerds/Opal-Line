@@ -18,6 +18,7 @@ import {
 } from './orderAutoSync'
 import { applyPriceSync, applySilverRate, createShopifyDraftOrder, DraftOrderAddressInput, DraftOrderResult, draftOrderInputLines, ensureSynced, getLatestSilverRate, getSilverRateProgress, importShopifyOrders, isDefaultVariantRow, purgeProducts, pushInventoryToShopify, pushProductPriceToShopify, pushProductsToShopify, resolveShopifyVariantTargets, runSync, store, syncProductsToDb, testShopifyConnection, updateShopifyOrder } from './shopify'
 import { buildPricedOrder, fixedPieceRateFor, ORDER_GST_RATE, type OrderCatalogueRow, type ValidatedOrderItem } from './orderPricing'
+import { additiveVariantSalePrice } from './variantSalePricing'
 import { settleShopSaleInvoice } from './shopSale'
 import type { SyncResource } from './types'
 import { db, schema, checkDbHealth, getDbStats } from './db/client'
@@ -2305,16 +2306,23 @@ async function loadOrderProductData(codes: Array<string | null | undefined>): Pr
     // only the variant SKU) still prices at base + add-on.
     if (parent) {
       const legacyAddOn = isDefaultVariantRow(v.title, v.optionValues) ? 0 : v.sellingPrice
-      // Independently priced variants bill from their OWN weight and making
-      // charge at the rate, with no parent add-on. Legacy rows keep the add-on.
+      // Independently priced variants store ADD-ON weight/making. The parent
+      // is added only inside additiveVariantSalePrice. Legacy rows keep the add-on.
       const independent = v.makingCharge != null && !isDefaultVariantRow(v.title, v.optionValues)
       out.push({
         ...toRow(parent),
         sku: v.sku,
-        netWeight: independent ? (v.grossWeight ?? parent.netWeight) : parent.netWeight,
-        makingCharge: independent ? (v.makingCharge ?? parent.makingCharge) : parent.makingCharge,
+        // Parent weight/making stay on the row. Variant weight/making are
+        // ADD-ONS and are combined only inside additiveVariantSalePrice.
+        netWeight: parent.netWeight,
+        makingCharge: parent.makingCharge,
         sellingPrice: independent ? (v.sellingPrice ?? parent.sellingPrice) : parent.sellingPrice,
         priceAdjustment: independent ? 0 : (v.priceAdjustment ?? legacyAddOn),
+        parentNetWeight: parent.netWeight,
+        parentMakingCharge: parent.makingCharge,
+        variantNetWeight: independent ? (v.grossWeight ?? 0) : 0,
+        variantMakingCharge: independent ? (v.makingCharge ?? 0) : 0,
+        additiveVariant: independent,
       })
     }
   }
@@ -2376,7 +2384,7 @@ app.post('/api/v1/shopify/orders/create', requirePermission('shopify', 'create')
   // The catalogue rows answer for the parent SKU AND any variant code the
   // lines carry, so a variant line prices (and piece-rates) like its parent.
   const productData = await loadOrderProductData(
-    items.map((li: { sku?: string; productSku?: string }) => li.productSku ?? li.sku),
+    items.flatMap((li: { sku?: string; productSku?: string }) => [li.sku, li.productSku]),
   )
   // Price the lines with the authoritative silver rate — canonical invoice
   // formula, extracted so the per-unit convention is unit-testable. Each
@@ -2757,7 +2765,7 @@ app.patch('/api/v1/shopify/orders/:id', requirePermission('shopify', 'edit'), va
       // stripping it to {title, sku, qty, price} and invoicing ₹0 later.
       // The catalogue rows answer for the parent SKU and any variant code, so
       // a variant line keeps its parent's piece-rate flag through an edit.
-      const productRows = await loadOrderProductData(items.map((li: any) => li.productSku ?? li.sku))
+      const productRows = await loadOrderProductData(items.flatMap((li: any) => [li.sku, li.productSku]))
       const productMap = new Map(productRows.map((p) => [String(p.sku ?? '').trim(), p]))
       const latestRate = await getLatestSilverRate()
       const currentRate = latestRate && latestRate.rate && latestRate.rate > 0 ? latestRate.rate : 0
@@ -2770,7 +2778,40 @@ app.patch('/api/v1/shopify/orders/:id', requirePermission('shopify', 'edit'), va
           const price = Number(li.price ?? 0)
           // Same weight rules as create: the form's value wins, the catalogue
           // fills in when the form sent none, total = qty × weight per piece.
-          const product: OrderCatalogueRow = productMap.get(String(li.productSku ?? sku).trim()) ?? { sku: null, netWeight: 0, makingCharge: 0 }
+          const product: OrderCatalogueRow = productMap.get(String(sku).trim())
+            ?? productMap.get(String(li.productSku ?? '').trim())
+            ?? { sku: null, netWeight: 0, makingCharge: 0 }
+          if (product.additiveVariant) {
+            const priced = additiveVariantSalePrice({
+              silverRate: currentRate,
+              qty: quantity,
+              parentWeight: product.parentNetWeight,
+              parentMaking: product.parentMakingCharge,
+              variantWeight: product.variantNetWeight,
+              variantMaking: product.variantMakingCharge,
+            })
+            return {
+              title,
+              sku,
+              quantity,
+              price: priced.unitTotal,
+              priceAdjustment: 0,
+              makingCharge: 0,
+              netWeight: priced.unitWeight,
+              weight: priced.weight,
+              silverRate: currentRate,
+              silverValue: priced.silver,
+              makingValue: priced.making,
+              amount: priced.taxable,
+              additiveVariant: true,
+              parentNetWeight: priced.parent.weight,
+              parentMakingCharge: priced.parent.makingCharge,
+              variantNetWeight: priced.variant.weight,
+              variantMakingCharge: priced.variant.makingCharge,
+              ...(li.variantId !== undefined && li.variantId !== null ? { variantId: li.variantId } : {}),
+              ...(li.productSku ? { productSku: String(li.productSku) } : {}),
+            }
+          }
           const formWeightPerPiece = Number(li.netWeight ?? 0)
           const netWeight = formWeightPerPiece > 0 ? formWeightPerPiece : Number(product.netWeight ?? 0)
           const isPieceRate = fixedPieceRateFor(product) != null
