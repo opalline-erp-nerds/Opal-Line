@@ -33,6 +33,12 @@ test('zero weight yields zero regardless of rate/making', () => {
   assert.equal(lineAmount({ weight: 0, silverRatePerGram: 300, makingChargePerGram: 20 }), 0)
 })
 
+test('an additive variant line uses stored making rupees, not weight × one rate', () => {
+  const line = { weight: 7, silverRatePerGram: 306, makingChargePerGram: 20, makingValue: 340 }
+  assert.equal(lineMakingValue(line), 340)
+  assert.equal(lineAmount(line), 2482)
+})
+
 test('silver and making components round to the paisa', () => {
   const line = { weight: 2.345, silverRatePerGram: 92.5, makingChargePerGram: 18.25 }
   assert.equal(lineSilverValue(line), round2(2.345 * 92.5))

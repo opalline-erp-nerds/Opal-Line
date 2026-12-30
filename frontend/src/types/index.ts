@@ -1147,6 +1147,8 @@ export interface InvoiceItem {
   weight: number
   silverRate: number
   makingCharge: number
+  makingValue?: number | null
+  silverValue?: number | null
   tax: number
   amount: number
   /** Rupee discount on this line. The header discount already includes it. */

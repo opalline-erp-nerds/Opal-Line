@@ -27,6 +27,7 @@ import { listLocationMappings, resolveErpLocationForShopify } from './shopifyLoc
 import { importedErpStatus, paymentForGateways } from './shopifyOrderPipeline'
 import { applyStockMovement, resolveMovementLocation, setStockTotalTo } from './stock'
 import { SALES_GST_RATE } from './variantPricing'
+import { additiveVariantSalePrice, shopifyVariantPushWeight, variantAddOnSellingPrice } from './variantSalePricing'
 function escapeHtml(str: string): string {
   return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 }
@@ -1892,6 +1893,10 @@ interface LocalCatalogEntry {
   barcode: string
   title: string
   sellingPrice: number
+  netWeight: number
+  makingCharge: number
+  silverRate: number
+  gst: number
   /** product_variants rows (stable order) for resolving a listing's variant. */
   variants: Array<{
     shopifyVariantId: string | null
@@ -1900,6 +1905,9 @@ interface LocalCatalogEntry {
     optionValues: string[]
     /** Durable delta (legacy fallback: the old selling_price add-on). */
     additional: number
+    sellingPrice: number | null
+    makingCharge: number | null
+    grossWeight: number | null
   }>
 }
 
@@ -1913,6 +1921,10 @@ async function getLocalCatalog(): Promise<LocalCatalogEntry[]> {
         barcode: schema.products.barcode,
         title: schema.products.name,
         sellingPrice: schema.products.sellingPrice,
+        netWeight: schema.products.netWeight,
+        makingCharge: schema.products.makingCharge,
+        silverRate: schema.products.silverRate,
+        gst: schema.products.gst,
       })
       .from(schema.products)
     const variantRows = await db
@@ -1924,6 +1936,8 @@ async function getLocalCatalog(): Promise<LocalCatalogEntry[]> {
         sellingPrice: schema.productVariants.sellingPrice,
         priceAdjustment: schema.productVariants.priceAdjustment,
         shopifyVariantId: schema.productVariants.shopifyVariantId,
+        makingCharge: schema.productVariants.makingCharge,
+        grossWeight: schema.productVariants.grossWeight,
       })
       .from(schema.productVariants)
       .orderBy(schema.productVariants.createdAt)
@@ -1938,6 +1952,9 @@ async function getLocalCatalog(): Promise<LocalCatalogEntry[]> {
         // New rows carry the delta explicitly; older ones still store it in
         // selling_price, which the bootstrap backfill migrates once on boot.
         additional: Number(v.priceAdjustment ?? v.sellingPrice ?? 0) || 0,
+        sellingPrice: v.sellingPrice != null ? Number(v.sellingPrice) : null,
+        makingCharge: v.makingCharge != null ? Number(v.makingCharge) : null,
+        grossWeight: v.grossWeight != null ? Number(v.grossWeight) : null,
       })
       variantsByProduct.set(v.productId, list)
     }
@@ -1946,6 +1963,10 @@ async function getLocalCatalog(): Promise<LocalCatalogEntry[]> {
       barcode: String(r.barcode ?? '').trim().toLowerCase(),
       title: String(r.title ?? '').trim(),
       sellingPrice: Number(r.sellingPrice ?? 0),
+      netWeight: Number(r.netWeight ?? 0),
+      makingCharge: Number(r.makingCharge ?? 0),
+      silverRate: Number(r.silverRate ?? 0),
+      gst: Number(r.gst ?? 3),
       variants: variantsByProduct.get(r.id) ?? [],
     }))
   } catch {
@@ -2081,7 +2102,10 @@ function buildListingVariantTargets(
       title: row.title,
       optionValues: row.optionValues,
       priceAdjustment: row.additional,
-    })
+      sellingPrice: row.sellingPrice,
+      makingCharge: row.makingCharge,
+      grossWeight: row.grossWeight,
+    }, local)
     if (!Number.isFinite(targetPrice) || targetPrice <= 0) continue
     targets.push({
       variantId,
@@ -2135,7 +2159,10 @@ async function syncPrices(): Promise<number> {
     // The price list models a listing's first variant: its target is the ERP
     // base plus that row's additional amount (0 for a Default-Title mirror).
     const additional = firstListingVariantAdditional(local, p)
-    const targetPrice = finalVariantPrice(local.sellingPrice || 0, additional)
+    const firstLocal = local.variants[0]
+    const targetPrice = firstLocal
+      ? variantPushPrice(local.sellingPrice || 0, firstLocal, local)
+      : finalVariantPrice(local.sellingPrice || 0, additional)
     // …but a multi-variant listing must be repriced variant by variant: the
     // silver-rate push used to update variants[0] only and leave the rest of
     // the product on the old rate until some other push path ran.
@@ -2273,7 +2300,14 @@ export function variantPushPrice(
     sellingPrice?: unknown
     priceAdjustment?: unknown
     makingCharge?: unknown
+    grossWeight?: unknown
   },
+  parent?: {
+    netWeight?: unknown
+    makingCharge?: unknown
+    silverRate?: unknown
+    gst?: unknown
+  } | null,
 ): number {
   const base = Number(basePrice)
   const b = Number.isFinite(base) ? base : 0
@@ -2286,10 +2320,22 @@ export function variantPushPrice(
     if (b > 0) return Math.round(b * 100) / 100
     return stored > 0 ? Math.round(stored * 100) / 100 : 0
   }
-  // Independently priced rows (own weight + making charge) store their final
-  // selling price directly — never re-add the parent base to it.
-  if (variant.makingCharge != null && Number.isFinite(legacy) && variant.sellingPrice != null) {
-    return stored > 0 ? Math.round(stored * 100) / 100 : 0
+  // Independently priced rows store the ADD-ON selling price only. Push the
+  // parent plus that add-on, computed from the current silver rate when the
+  // parent inputs are available, so a re-push cannot add the parent twice.
+  if (variant.makingCharge != null) {
+    if (parent && Number(parent.silverRate) > 0) {
+      return additiveVariantSalePrice({
+        silverRate: parent.silverRate,
+        gstRate: parent.gst ?? SALES_GST_RATE,
+        parentWeight: parent.netWeight,
+        parentMaking: parent.makingCharge,
+        variantWeight: variant.grossWeight,
+        variantMaking: variant.makingCharge,
+      }).unitTotal
+    }
+    const addOnPrice = stored > 0 ? stored : 0
+    return Math.round((b + addOnPrice) * 100) / 100
   }
   return finalVariantPrice(b, a)
 }
@@ -2480,7 +2526,7 @@ export async function pushProductPriceToShopify(localProductId: string): Promise
     let skipped = 0
     const variantErrors: string[] = []
     for (const v of localVariants) {
-      const final = variantPushPrice(price, v)
+      const final = variantPushPrice(price, v, row)
       const target = shopifyIdBySku.get(String(v.sku ?? '').trim().toLowerCase())
       if (!target || !Number.isFinite(final) || final <= 0) continue
       // The base is already cap-checked above; the FINAL can still cross the
@@ -2564,6 +2610,10 @@ export interface LocalProductForPush {
   image: string | null
   images: string[] | null
   sellingPrice: number | null
+  netWeight?: number | null
+  makingCharge?: number | null
+  silverRate?: number | null
+  gst?: number | null
   compareAtPrice: number | null
   stock: number | null
   trackInventory: boolean | null
@@ -2829,13 +2879,20 @@ async function createShopifyProduct(local: LocalProductForPush): Promise<{
         const entry: Record<string, string | number | boolean> = {}
         // Base + ex-GST add-on × 1.03 for a real option row (618 + 200 × 1.03
         // → 824.00); the Default-Title mirror prices from the base alone.
-        const final = variantPushPrice(price, v)
+        const final = variantPushPrice(price, v, local)
         if (final > 0) entry.price = final.toFixed(2)
         if (Number(v.compareAtPrice) > 0) entry.compare_at_price = Number(v.compareAtPrice).toFixed(2)
         if (v.sku) entry.sku = v.sku
         if (v.barcode) entry.barcode = v.barcode
         if (trackInventory) entry.inventory_management = 'shopify'
         entry.taxable = taxable
+        const grams = v.makingCharge != null
+          ? shopifyVariantPushWeight(local.netWeight, v.grossWeight)
+          : Number(local.netWeight ?? 0)
+        if (grams > 0) {
+          entry.weight = grams
+          entry.weight_unit = 'g'
+        }
         entry.option1 = String(v.optionValues[0] ?? '')
         entry.option2 = String(v.optionValues[1] ?? '')
         entry.option3 = String(v.optionValues[2] ?? '')
@@ -3029,11 +3086,18 @@ export async function updateShopifyProductContent(local: LocalProductForPush): P
       entry.taxable = taxable
       // Base + add-on for a real option row; the Default-Title mirror prices
       // from the base alone — same rule as the create path.
-      const final = variantPushPrice(local.sellingPrice, v)
+      const final = variantPushPrice(local.sellingPrice, v, local)
       if (final > 0) entry.price = final.toFixed(2)
       if (Number(v.compareAtPrice) > 0) entry.compare_at_price = Number(v.compareAtPrice).toFixed(2)
       if (v.barcode) entry.barcode = v.barcode
       if (local.trackInventory !== false) entry.inventory_management = 'shopify'
+      const grams = v.makingCharge != null
+        ? shopifyVariantPushWeight(local.netWeight, v.grossWeight)
+        : Number(local.netWeight ?? 0)
+      if (grams > 0) {
+        entry.weight = grams
+        entry.weight_unit = 'g'
+      }
       const matchedId = shopifyBySku.get(v.sku.trim().toLowerCase())
       if (matchedId) {
         entry.id = matchedId
@@ -4265,6 +4329,17 @@ export async function applySilverRate(
       await db.update(schema.products).set({ sellingPrice: newBase, silverRate: rate }).where(eq(schema.products.id, row.id))
       const variants = variantsByProduct.get(row.id) ?? []
       for (const v of variants) {
+        // Independent rows store the ADD-ON price only. Reprice that add-on
+        // from the variant's own weight/making; never write parent+variant
+        // back onto the row.
+        if (v.makingCharge != null && !isDefaultVariantRow(v.title, v.optionValues)) {
+          const addOnPrice = variantAddOnSellingPrice(rate, v.grossWeight, v.makingCharge, SALES_GST_RATE)
+          await db
+            .update(schema.productVariants)
+            .set({ priceAdjustment: 0, sellingPrice: addOnPrice })
+            .where(eq(schema.productVariants.id, v.id))
+          continue
+        }
         // The add-on is durable in priceAdjustment (EX-GST); legacy rows still
         // have it in selling_price. Re-derive the effective GST-inclusive price
         // on the NEW base and never add again: base 700 + add-on 200 × 1.03 =

@@ -45,7 +45,8 @@ import { dbApi, shopifyApi, backupApi } from '@/lib/api'
 import { exportTable } from '@/lib/export'
 import type { Product, ProductVariant } from '@/types'
 import { formatCurrency, formatWeight } from '@/lib/format'
-import { independentVariantPrice, variantEffectivePrice, variantHasOwnPricing } from '@/lib/productVariants'
+import { variantEffectivePrice, variantHasOwnPricing } from '@/lib/productVariants'
+import { additiveVariantSalePrice } from '@/lib/variantSalePricing'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { cn } from '@/lib/utils'
 import { productImageSrc } from '@/lib/product-image'
@@ -800,9 +801,14 @@ export default function ProductsPage() {
                       {(expandedProduct.variants ?? []).map((v: ProductVariant) => {
                         const own = variantHasOwnPricing(v)
                         const price = own
-                          ? (v.sellingPrice ??
-                              independentVariantPrice(v.grossWeight, v.makingCharge, expandedProduct.silverRate, expandedProduct.gst ?? 3) ??
-                              0)
+                          ? additiveVariantSalePrice({
+                              silverRate: expandedProduct.silverRate,
+                              gstRate: expandedProduct.gst ?? 3,
+                              parentWeight: expandedProduct.netWeight,
+                              parentMaking: expandedProduct.makingCharge,
+                              variantWeight: v.grossWeight,
+                              variantMaking: v.makingCharge,
+                            }).unitTotal
                           : variantEffectivePrice(expandedProduct.sellingPrice, v)
                         return (
                           <TableRow key={v.id}>

@@ -72,10 +72,12 @@ import {
   invoiceOutstanding,
 } from '../outstanding'
 import { fixedPieceRateFor } from '../orderPricing'
+import { variantAddOnSellingPrice } from '../variantSalePricing'
 import {
   SALES_GST_RATE,
   invoiceComponentTotals,
   pieceRateTaxableAmount,
+  taxableAddOn,
   weightTaxableAmount,
 } from '../variantPricing'
 import { buildStockCountRows, stockCountDelta, stockCountVariantMismatch, stockAtLocation } from '../stockCount'
@@ -2186,7 +2188,14 @@ export function normalizeInvoiceItems(raw: unknown, defaultSilverRate?: number, 
       delete row.tax
       const weight = num(item.weight, 0)
       const makingChargePerGram = num(item.makingCharge, 0)
-      if (weight > 0 && effectiveSilverRate > 0) {
+      const storedMakingValue = item.makingValue != null && item.makingValue !== '' ? num(item.makingValue, NaN) : NaN
+      if (weight > 0 && effectiveSilverRate > 0 && Number.isFinite(storedMakingValue)) {
+        // Additive variant lines carry the summed making rupees (300+40=340).
+        // Never rebuild that as total weight × one rate.
+        row.makingValue = round2(storedMakingValue)
+        row.silverValue = round2(weight * effectiveSilverRate)
+        row.amount = round2(Number(row.silverValue) + Number(row.makingValue) + taxableAddOn(addOn, row.qty))
+      } else if (weight > 0 && effectiveSilverRate > 0) {
         // amount = weight × (silverRate + makingChargePerGram) + the ex-GST
         // add-on (priceAdjustment × qty).
         row.amount = weightTaxableAmount(weight, effectiveSilverRate, makingChargePerGram, addOn, row.qty)
@@ -7842,18 +7851,15 @@ dbRouter.put('/products/:id/variants', requireAnyPermission(['products', 'invent
         effectivePrice = roundMoney(Number(v.sellingPrice ?? previousPrice ?? basePrice) || 0)
         addOn = 0
       } else if (independent) {
+        // Store the ADD-ON price only. Never write parent + variant (2556.46)
+        // back onto the variant — billing and Shopify add the parent at
+        // calculation / push time.
         const computed =
-          weight != null && weight > 0 && silverRate > 0
-            ? roundMoney((silverRate + (making ?? 0)) * weight * (1 + gstRate / 100))
+          silverRate > 0
+            ? variantAddOnSellingPrice(silverRate, weight, making, gstRate || 3)
             : null
-        effectivePrice = roundMoney(Number(computed ?? v.sellingPrice ?? previousPrice ?? basePrice) || 0)
-        // Kept for older readers only; billing and Shopify read the effective
-        // price of an independently priced row. Store it EX-GST like every
-        // other row: `selling_price` is documented as `base + priceAdjustment
-        // × 1.03` (db/schema.ts) and `variantEffectivePrice`, the Shopify
-        // reprice and the product detail all rebuild the price that way, so a
-        // GST-inclusive delta here inflated each of them by the GST rate.
-        addOn = Math.max(0, roundMoney((effectivePrice - basePrice) / (1 + SALES_GST_RATE / 100)))
+        effectivePrice = roundMoney(Number(computed ?? v.sellingPrice ?? previousPrice ?? 0) || 0)
+        addOn = 0
       } else {
         // The dialog now sends BOTH fields. The explicit delta always wins;
         // rows saved before the column existed fall back to the stored add-on.

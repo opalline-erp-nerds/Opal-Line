@@ -139,6 +139,12 @@ const INVOICE_LINE_DETAIL_DDL: string[] = [
   `ALTER TABLE sales_invoice_items ADD COLUMN IF NOT EXISTS huid text`,
 ]
 
+/** Stored making/silver rupees so additive variant lines are not re-derived as weight × one rate. */
+const INVOICE_LINE_VALUE_DDL: string[] = [
+  `ALTER TABLE sales_invoice_items ADD COLUMN IF NOT EXISTS making_value numeric`,
+  `ALTER TABLE sales_invoice_items ADD COLUMN IF NOT EXISTS silver_value numeric`,
+]
+
 /**
  * Shop-sale invoice fields. Additive only: historical invoices stay NULL,
  * which means "no public link, tax invoice, nothing paid recorded here".
@@ -1116,6 +1122,7 @@ async function createSchema(sql: postgres.Sql): Promise<void> {
     for (const stmt of BOOKING_FULFILMENT_DDL) await tx.unsafe(stmt)
     for (const stmt of INVOICE_VARIANT_DDL) await tx.unsafe(stmt)
     for (const stmt of INVOICE_LINE_DETAIL_DDL) await tx.unsafe(stmt)
+    for (const stmt of INVOICE_LINE_VALUE_DDL) await tx.unsafe(stmt)
     for (const stmt of SHOP_SALE_INVOICE_DDL) await tx.unsafe(stmt)
 
     // ── Finance ───────────────────────────────────────────────────────────
@@ -1797,6 +1804,7 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
     ...BOOKING_FULFILMENT_DDL,
     ...INVOICE_VARIANT_DDL,
     ...INVOICE_LINE_DETAIL_DDL,
+    ...INVOICE_LINE_VALUE_DDL,
     ...SHOP_SALE_INVOICE_DDL,
     ...RAZORPAY_RECONCILIATION_DDL,
       // Quotations carry the same durable variant add-on as invoices. Existing
