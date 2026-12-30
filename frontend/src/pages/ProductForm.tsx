@@ -1064,22 +1064,6 @@ export default function ProductFormPage() {
           // Store the ADD-ON price only (variant weight/making). The parent is
           // added at sale/push time and must never be written back here.
           const effective = total != null ? total : 0
-          const fallbackAddOn = Math.max(0, Math.round((parseFloat(v.price) || 0) * 100) / 100)
-          // Independently priced row: its own weight + making charge + silver
-          // rate + GST. The backend stores this final selling price and the
-          // variant inputs, so a refresh/re-open shows the same price.
-          const effective =
-            total != null ? total : Math.round((sellingPrice + fallbackAddOn) * 100) / 100
-          // `priceAdjustment` is the EX-GST "Add to price (₹)" every consumer
-          // reads (`variantEffectivePrice` rebuilds the GST-inclusive price as
-          // `base + addOn × 1.03`). `effective` and `sellingPrice` are both
-          // GST-inclusive, so strip the GST off the delta; the legacy `v.price`
-          // path already carries an EX-GST add-on. The variant-save endpoint
-          // recomputes this for independently priced rows anyway — sending the
-          // right unit keeps the two in step.
-          const addOn = total != null
-            ? Math.max(0, Math.round(((total - sellingPrice) / (1 + tax / 100)) * 100) / 100)
-            : Math.max(0, fallbackAddOn)
           return {
             id: v.id,
             title: v.title,
