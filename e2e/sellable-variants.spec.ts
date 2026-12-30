@@ -228,57 +228,80 @@ test.describe('sellable variants on invoices and manual orders', () => {
       await page.getByRole('button', { name: 'Manual Order' }).click()
 
       const dialog = page.getByRole('dialog')
-      await expect(dialog.getByText('Product Details')).toBeVisible({ timeout: 10000 })
+      // The redesign's shop-sale dialog: a titled dialog whose body is a
+      // customer block plus a line-items table (the old "Product Details"
+      // section heading is gone — the column headers carry it now).
+      await expect(dialog.getByRole('heading', { name: /create manual order/i })).toBeVisible({ timeout: 10000 })
+      await expect(dialog.getByRole('columnheader', { name: 'Product', exact: true })).toBeVisible()
 
       // The fixture's stock sits at the DEFAULT store (that is where a count
       // correction lands it); the form defaults to whatever the locations list
-      // returns first, so pin the store the deduction must leave from.
+      // returns first, so pin the store the deduction must leave from. The
+      // picker only exists when the account has more than one location, and it
+      // is an unlabelled native <select> now — find it by its location option.
       const locs = (await (await apiClient.get('/api/v1/db/inventory/locations?limit=200')).json()) as {
         data: Array<{ id: string; name: string }>
       }
       const store = locs.data.find((l) => l.id === 'LOC-DEFAULT') ?? locs.data[0]
       expect(store, 'the store list must offer a store to ring up at').toBeTruthy()
-      const storeSelect = dialog.getByLabel('Rung up at')
-      // The options render once the page's location fetch lands — wait for the
-      // one we want rather than racing it.
-      await expect(storeSelect.locator(`option[value="${store!.id}"]`)).toHaveCount(1, { timeout: 15000 })
-      await storeSelect.selectOption(store!.id)
+      const selects = dialog.locator('select')
+      for (let i = 0; i < (await selects.count()); i++) {
+        const option = selects.nth(i).locator(`option[value="${store!.id}"]`)
+        // The options render once the page's location fetch lands — wait for
+        // the one we want rather than racing it.
+        if ((await option.count()) > 0) {
+          await expect(option).toHaveCount(1, { timeout: 15000 })
+          await selects.nth(i).selectOption(store!.id)
+          break
+        }
+      }
 
-      // Walk-in customer.
-      await pickOption(dialog, page, 'Select customer', 'New customer…')
+      // Walk-in customer: the picker offers no "New customer…" option any
+      // more — the aria-labelled "Add new customer" button switches the form
+      // into new-customer mode.
+      await dialog.getByRole('button', { name: 'Add new customer' }).click()
       await dialog.getByPlaceholder('Customer name').fill(customer)
 
+      // Line rows are addressed by index: the row's first cell holds the
+      // Product picker, then Qty | Wt/pc | Total g | Making/g spinbuttons.
+      const lineRow = (i: number) => dialog.locator('table tbody tr').nth(i)
+      const qtyOf = (i: number) => lineRow(i).getByRole('spinbutton').nth(0)
+      const amountOf = (i: number) => lineRow(i).getByRole('cell').nth(6)
+
       // ── 1. The Product dropdown resolves the variant code. ────────────────
-      await pickOption(dialog, page, 'Select product', toy.redSku)
+      await pickOption(dialog, page, 'Product', toy.redSku)
       // Inventory lines store the PER-UNIT GST-INCLUSIVE price: the fixed
-      // ₹2,000 plus the variant's ex-GST ₹200 add-on with its 3% GST. The
-      // add-on is never added again when the order's value is derived.
-      await expect(dialog.getByLabel('Unit price for line 1 (₹)')).toHaveValue('2206', 'fixed ₹2,000 + ₹200 × 1.03 add-on, not 200 g × (rate + making)')
+      // ₹2,000 plus the variant's ex-GST ₹200 add-on with its 3% GST — the
+      // ₹2,206 the API assertion below pins down. The redesign replaced the
+      // per-line "Unit price for line 1 (₹)" input with a computed Amount
+      // column showing that line's taxable (ex-GST) value: 2206 ÷ 1.03.
+      await expect(amountOf(0)).toHaveText('₹2,141.75')
 
       // ── 2. The scanner resolves the OTHER variant by its code. ────────────
-      const scan = dialog.getByPlaceholder('Scan a label QR or type a SKU, then press Enter')
+      const scan = dialog.getByPlaceholder('Scan QR / barcode / SKU, press Enter (re-scan adds qty)')
       await scan.fill(toy.whiteSku)
       await scan.press('Enter')
       const added = `${toy.name} — white`.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
       await expect(dialog.getByText(new RegExp(`Added ${added}`))).toBeVisible()
-      await expect(dialog.getByLabel('Unit price for line 2 (₹)')).toHaveValue('2000')
+      // White is the plain ₹2,000 base with no add-on → 2000 ÷ 1.03.
+      await expect(amountOf(1)).toHaveText('₹1,941.75')
 
       // ── 3. Stock is checked against the VARIANT (4), not the parent (6). ──
-      const qty1 = dialog.getByLabel('Qty for line 1')
+      const qty1 = qtyOf(0)
       await qty1.fill('5')
       await expect(dialog.getByText('Only 4 units available. You entered 5.')).toBeVisible()
       await qty1.fill('1')
       await expect(dialog.getByText('Only 4 units available. You entered 5.')).toHaveCount(0)
 
       // ── 4. Save WITHOUT the Shopify push (the fixture is local-only). ─────
-      const sync = dialog.getByRole('switch').last()
-      await expect(sync).toHaveAttribute('aria-checked', 'true')
-      await sync.click()
+      // The dialog's "Sync to Shopify" switch starts off in the redesign.
+      const sync = dialog.locator('label', { hasText: 'Sync to Shopify' }).getByRole('switch')
+      await expect(sync).toHaveCount(1)
       await expect(sync).toHaveAttribute('aria-checked', 'false')
-      await dialog.getByRole('button', { name: 'Create Order' }).click()
-      await expect(dialog.getByText('Order created successfully')).toBeVisible({ timeout: 20000 })
-      await dialog.getByRole('button', { name: 'Done' }).click()
-      await expect(page.getByRole('dialog')).toHaveCount(0, { timeout: 10000 })
+      await dialog.getByRole('button', { name: 'Create order' }).click()
+      // Success returns straight to the order list (the old "Order created
+      // successfully" + "Done" confirmation screen is gone).
+      await expect(page.getByRole('dialog')).toHaveCount(0, { timeout: 30000 })
 
       // ── 5. What got stored. ───────────────────────────────────────────────
       const list = (await (await apiClient.get('/api/v1/db/sales-orders?limit=200')).json()) as {
@@ -307,6 +330,14 @@ test.describe('sellable variants on invoices and manual orders', () => {
       expect(stocks.get(toy.whiteSku)).toBe(1, 'white: 2 − 1')
     } finally {
       try {
+        // The shop-sale flow raises an invoice WITH the order, so retire the
+        // invoice first (it restores the stock it took), then the order.
+        const invoices = (await (await apiClient.get('/api/v1/db/invoices?limit=200')).json()) as {
+          data: Array<{ id: string; customer: string }>
+        }
+        for (const inv of invoices.data.filter((r) => r.customer === customer)) {
+          await apiClient.del(`/api/v1/db/invoices/${inv.id}`)
+        }
         const list = (await (await apiClient.get('/api/v1/db/sales-orders?limit=200')).json()) as {
           data: Array<{ id: string; customer: string }>
         }

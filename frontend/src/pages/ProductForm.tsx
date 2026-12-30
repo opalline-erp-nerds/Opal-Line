@@ -17,7 +17,6 @@ import {
   List,
   Loader2,
   Percent,
-  RefreshCw,
   Ruler,
   Save,
   Scale,
@@ -488,7 +487,6 @@ export default function ProductFormPage() {
   const [sku, setSku] = useState('')
   const [skuLoading, setSkuLoading] = useState(false)
   const [barcode, setBarcode] = useState('')
-  const [barcodeLoading, setBarcodeLoading] = useState(false)
   // Product controls wired through the save payload.
   const [makingCharge, setMakingCharge] = useState('')
   const [trackInventory, setTrackInventory] = useState(true)
@@ -508,9 +506,15 @@ export default function ProductFormPage() {
   // The parent SKU variant codes were last derived from (refresh on category
   // change without touching a code the user typed themselves).
   const autoParentSku = useRef('')
+  // True after Copy from existing: the form holds the source codes until the
+  // user changes the product name. Then the barcode follows the new SKU.
+  const copyCodeRef = useRef(false)
+  // Name of the copied source, to detect a name change.
+  const copySourceName = useRef('')
+  // True once a name change has minted a new SKU for the copy.
+  const copySkuMinted = useRef(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const skuRequest = useRef(0)
-  const barcodeRequest = useRef(0)
   const salesMarginTyped = useRef(false)
   const mrpMarginTyped = useRef(false)
   // True after the user types a selling price. Cleared when net weight, silver rate or making charge changes.
@@ -611,20 +615,59 @@ export default function ProductFormPage() {
     setError('')
   }, [editing])
 
-  // Fresh barcode proposal for a new product. Generation is backend-only.
-  const refreshBarcode = useCallback(async () => {
+  // Add: copy every detail of another product into this new form, except its
+  // stock. The source SKU and barcode stay until the user changes the name;
+  // variant SKUs follow the SKU that is shown.
+  const copyFromProduct = useCallback(async (source: Product) => {
     if (editing) return
-    const request = ++barcodeRequest.current
-    setBarcodeLoading(true)
+    copyCodeRef.current = true
+    copySourceName.current = source.name
+    copySkuMinted.current = false
+    applyProduct(source)
+    const shownSku = (source.sku ?? '').trim()
+    setSku(shownSku)
+    // Barcode no = SKU: the copied product shows the source SKU in both boxes.
+    setBarcode(shownSku)
+    autoParentSku.current = shownSku
+    // Keep the copied silver rate instead of the managed-rate auto fill.
+    setSilverRateAuto(false)
+    // Stop pending auto SKU proposals from replacing the copied code.
+    ++skuRequest.current
+    setSkuLoading(false)
     try {
-      const result = await dbApi.getNextBarcode()
-      if (barcodeRequest.current === request) setBarcode(result.barcode)
+      const res = await dbApi.getProductVariants(source.id)
+      const opts: ProductOption[] =
+        Array.isArray(res.options) && res.options.length > 0
+          ? res.options
+          : Array.isArray(source.options)
+            ? source.options
+            : []
+      setOptions(
+        opts.map((option) => ({
+          name: option.name ?? '',
+          values: Array.isArray(option.values) ? option.values.join(', ') : '',
+        })),
+      )
+      hadOptions.current = opts.length > 0
+      setVariants(
+        (res.variants ?? []).map((v: ProductVariant) => {
+          const optionValues = Array.isArray(v.optionValues) ? v.optionValues : []
+          return {
+            title: v.title ?? v.name ?? '',
+            optionValues,
+            sku: makeVariantSku(shownSku, optionValues) || v.sku || '',
+            barcode: '',
+            weight: v.grossWeight != null ? String(v.grossWeight) : '',
+            makingCharge: v.makingCharge != null ? String(v.makingCharge) : '',
+            price: '0',
+            stock: '0',
+          }
+        }),
+      )
     } catch {
-      if (barcodeRequest.current === request) setBarcode('')
-    } finally {
-      if (barcodeRequest.current === request) setBarcodeLoading(false)
+      // Variant read failed: keep the copied product and option definitions.
     }
-  }, [editing])
+  }, [editing, applyProduct])
 
   // Add: copy the product named in ?copy= once its row is in the catalogue
   // list. Guarded by a ref so a later list refresh cannot overwrite edits.
@@ -635,15 +678,9 @@ export default function ProductFormPage() {
     if (!source) return
     copyApplied.current = true
     queueMicrotask(() => {
-      applyProduct(source)
-      // A copy starts with fresh options/variants and a fresh barcode: the
-      // codes and stock belong to the source product, not the new one.
-      setOptions([])
-      setVariants([])
-      hadOptions.current = false
-      void refreshBarcode()
+      void copyFromProduct(source)
     })
-  }, [editing, copyId, products, applyProduct, refreshBarcode])
+  }, [editing, copyId, products, copyFromProduct])
 
   // Edit: load the row from the catalogue API.
   useEffect(() => {
@@ -704,30 +741,32 @@ export default function ProductFormPage() {
     }
   }, [editing, id, applyProduct])
 
-  // The footer's barcode is the code the backend mints for this category.
+  // The footer's SKU is the code the backend mints for this category.
+  // Barcode no = SKU, so both boxes get the same running-number code.
   const proposeSku = useCallback(async () => {
     if (editing || !collection || !categoryId) return
     const request = ++skuRequest.current
     setSkuLoading(true)
     try {
       const result = await dbApi.getNextSku(section, categoryId)
-      if (skuRequest.current === request) setSku(result.sku)
+      if (skuRequest.current === request) {
+        setSku(result.sku)
+        setBarcode(result.sku)
+      }
     } catch {
-      if (skuRequest.current === request) setSku('')
+      if (skuRequest.current === request) {
+        setSku('')
+        setBarcode('')
+      }
     } finally {
       if (skuRequest.current === request) setSkuLoading(false)
     }
   }, [editing, section, collection, categoryId])
 
   useEffect(() => {
-    if (editing) return
+    if (editing || copyCodeRef.current) return
     queueMicrotask(() => { void proposeSku() })
   }, [editing, proposeSku])
-
-  useEffect(() => {
-    if (editing) return
-    queueMicrotask(() => { void refreshBarcode() })
-  }, [editing, refreshBarcode])
 
   const commitCategory = (nextId: string) => {
     const row = categories.find((item) => item.id === nextId)
@@ -992,12 +1031,16 @@ export default function ProductFormPage() {
         // The SKU is immutable through an edit; the backend also ignores it.
         saved = await dbApi.update<Product>('products', id, body)
       } else {
+        // A copy whose name is unchanged still shows the source SKU and
+        // barcode. Those are unique, so the server mints new ones for the new
+        // product instead of rejecting the save.
+        const copyKeepsSourceCodes = copyCodeRef.current && !copySkuMinted.current
         saved = await dbApi.create<Product>('products', {
           ...body,
           shopifyStatus: 'not-listed',
           createdAt: new Date().toISOString(),
-          ...(sku.trim() ? { sku: sku.trim() } : {}),
-          ...(barcode.trim() ? { barcode: barcode.trim() } : {}),
+          ...(!copyKeepsSourceCodes && sku.trim() ? { sku: sku.trim() } : {}),
+          ...(!copyKeepsSourceCodes && barcode.trim() ? { barcode: barcode.trim() } : {}),
         })
       }
 
@@ -1008,8 +1051,9 @@ export default function ProductFormPage() {
           ...products.flatMap((p) => (p.variants ?? []).map((v) => (v.sku ?? '').trim().toUpperCase())),
           ...variants.map((v) => v.sku.trim().toUpperCase()),
         ])
+        const copyKeepsSourceCodes = copyCodeRef.current && !copySkuMinted.current
         const variantRows = variants.map((v) => {
-          let variantSku = v.sku.trim()
+          let variantSku = copyKeepsSourceCodes ? '' : v.sku.trim()
           if (!variantSku) {
             variantSku =
               makeVariantSku(saved.sku, v.optionValues) || generateVariantSku(saved.sku, v.optionValues, taken)
@@ -1020,6 +1064,22 @@ export default function ProductFormPage() {
           // Store the ADD-ON price only (variant weight/making). The parent is
           // added at sale/push time and must never be written back here.
           const effective = total != null ? total : 0
+          const fallbackAddOn = Math.max(0, Math.round((parseFloat(v.price) || 0) * 100) / 100)
+          // Independently priced row: its own weight + making charge + silver
+          // rate + GST. The backend stores this final selling price and the
+          // variant inputs, so a refresh/re-open shows the same price.
+          const effective =
+            total != null ? total : Math.round((sellingPrice + fallbackAddOn) * 100) / 100
+          // `priceAdjustment` is the EX-GST "Add to price (₹)" every consumer
+          // reads (`variantEffectivePrice` rebuilds the GST-inclusive price as
+          // `base + addOn × 1.03`). `effective` and `sellingPrice` are both
+          // GST-inclusive, so strip the GST off the delta; the legacy `v.price`
+          // path already carries an EX-GST add-on. The variant-save endpoint
+          // recomputes this for independently priced rows anyway — sending the
+          // right unit keeps the two in step.
+          const addOn = total != null
+            ? Math.max(0, Math.round(((total - sellingPrice) / (1 + tax / 100)) * 100) / 100)
+            : Math.max(0, fallbackAddOn)
           return {
             id: v.id,
             title: v.title,
@@ -1069,7 +1129,7 @@ export default function ProductFormPage() {
       const message = e instanceof Error ? e.message : 'Could not save the product'
       if (/barcode/i.test(message) && /taken|already|assigned|duplicate/i.test(message)) {
         setError('That barcode was just taken — a new one has been generated. Save again to use it.')
-        void refreshBarcode()
+        void proposeSku()
       } else if (/already exists|duplicate/i.test(message)) {
         setError('That SKU was just taken — a new one will be generated. Save again to use it.')
         void proposeSku()
@@ -1188,7 +1248,6 @@ export default function ProductFormPage() {
     setImages([])
     if (!editing) setSku('')
     setBarcode('')
-    if (!editing) queueMicrotask(() => { void refreshBarcode() })
     setMakingCharge('')
     setTrackInventory(true)
     setChargeOnTax(true)
@@ -1200,6 +1259,9 @@ export default function ProductFormPage() {
     setVariants([])
     hadOptions.current = false
     autoParentSku.current = ''
+    copyCodeRef.current = false
+    copySourceName.current = ''
+    copySkuMinted.current = false
     setUnitTypePicked(false)
     setUnitPicked(false)
     setSilverRateAuto(true)
@@ -1241,10 +1303,22 @@ export default function ProductFormPage() {
   const barcodePreview = barcode ? code128Svg(barcode) : null
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/45 p-4">
+    // The product form renders as a full-screen popup overlay rather than a
+    // routed page body, so it carries the dialog semantics that overlay
+    // implies: role="dialog" + aria-modal, labelled by its own title. The title
+    // is the page's single <h1>, matching every other ERP route (e2e/ui.spec.ts
+    // asserts one visible level-1 heading per route).
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="product-form-title"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/45 p-4"
+    >
       <div className="relative flex max-h-[90vh] w-[80vw] min-h-0 flex-col overflow-hidden rounded-xl bg-[#f7faf8] text-[#1d2b27] shadow-2xl">
         <div className="flex shrink-0 items-center justify-between border-b border-[#dbe5e2] bg-[#f4f8f7] px-6 py-3">
-          <h2 className="text-[16px] font-semibold text-[#1d2b27]">{editing ? 'Edit product' : 'Add product'}</h2>
+          <h1 id="product-form-title" className="text-[16px] font-semibold text-[#1d2b27]">
+            {editing ? 'Edit product' : 'Add product'}
+          </h1>
           <button
             type="button"
             onClick={close}
@@ -1274,7 +1348,7 @@ export default function ProductFormPage() {
                       options={copyOptions}
                       onValueChange={(nextId) => {
                         const source = products.find((product) => product.id === nextId)
-                        if (source) applyProduct(source)
+                        if (source) void copyFromProduct(source)
                       }}
                       className={CONTROL}
                     />
@@ -1286,7 +1360,25 @@ export default function ProductFormPage() {
               <Field label="Product name *">
                 <div data-enter-field="name" className="relative">
                   <IconSlot icon={Box} />
-                  <Input value={form.name} onChange={(e) => set('name', e.target.value)} placeholder="e.g. Silver Classic Ring" aria-label="Product name" className={CONTROL} />
+                  <Input
+                    value={form.name}
+                    onChange={(e) => {
+                      const nextName = e.target.value
+                      set('name', nextName)
+                      if (
+                        !editing &&
+                        copyCodeRef.current &&
+                        !copySkuMinted.current &&
+                        nextName.trim() !== copySourceName.current.trim()
+                      ) {
+                        copySkuMinted.current = true
+                        void proposeSku()
+                      }
+                    }}
+                    placeholder="e.g. Silver Classic Ring"
+                    aria-label="Product name"
+                    className={CONTROL}
+                  />
                 </div>
               </Field>
               <Field label="Description" className="col-span-2">
@@ -1483,24 +1575,11 @@ export default function ProductFormPage() {
             <div className="flex flex-col gap-y-[13px]">
             <div className="grid grid-cols-2 gap-x-4 gap-y-[10px]">
               <div className="min-w-0">
-                <div className="mb-1.5 flex h-[15px] items-center justify-between gap-2">
+                <div className="mb-1.5 flex h-[15px] items-center">
                   <span className="block text-[12px] font-medium leading-[15px] text-[#1d2b27]">Barcode no</span>
-                  {!editing ? (
-                    <button
-                      type="button"
-                      onClick={() => void refreshBarcode()}
-                      disabled={barcodeLoading}
-                      aria-label="Regenerate barcode"
-                      title="Regenerate barcode"
-                      className="inline-flex items-center gap-1 text-[11px] font-medium leading-none text-primary disabled:opacity-50"
-                    >
-                      <RefreshCw className={cn('h-3 w-3', barcodeLoading && 'animate-spin')} />
-                      Regenerate
-                    </button>
-                  ) : null}
                 </div>
                 <div className="flex h-10 w-full items-center justify-center overflow-hidden whitespace-nowrap rounded-lg bg-[#1f6b4a] px-3 text-[13px] font-semibold text-white">
-                  BarcodeNo: {barcode || (barcodeLoading ? '…' : '—')}
+                  BarcodeNo: {barcode || (skuLoading ? '…' : '—')}
                 </div>
                 {barcodePreview ? (
                   <div

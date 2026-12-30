@@ -7320,7 +7320,12 @@ dbRouter.patch('/products/:id', requireAnyPermission(['products', 'inventory'], 
     // Existing barcodes are permanent. Only a legacy row with no barcode is
     // given one, so editing never changes a code already printed or stored.
     if (!normalizeBarcode(existing.barcode)) {
-      body.barcode = await db!.transaction(async (tx) => generateUniqueBarcode(tx))
+      // Barcode no = SKU for a legacy row with no barcode yet.
+      const skuCode = String(existing.sku ?? '').trim()
+      body.barcode =
+        barcodeFormatError(skuCode) === null
+          ? skuCode
+          : await db!.transaction(async (tx) => generateUniqueBarcode(tx))
     }
 
     if (body.setup !== undefined) {
@@ -7677,6 +7682,11 @@ dbRouter.post('/products', requireAnyPermission(['products', 'inventory'], 'crea
         await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`barcode:claim:${requestedBarcode.toUpperCase()}`}))`)
         if (await barcodeInUse(tx, requestedBarcode)) throw new Error(duplicateBarcodeMessage(requestedBarcode))
         barcode = requestedBarcode
+      } else if (barcodeFormatError(sku) === null) {
+        // Barcode no = SKU when no barcode was stated.
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`barcode:claim:${sku.toUpperCase()}`}))`)
+        if (await barcodeInUse(tx, sku)) throw new Error(duplicateBarcodeMessage(sku))
+        barcode = sku
       } else {
         barcode = await generateUniqueBarcode(tx)
       }
@@ -7850,6 +7860,14 @@ dbRouter.put('/products/:id/variants', requireAnyPermission(['products', 'invent
             : null
         effectivePrice = roundMoney(Number(computed ?? v.sellingPrice ?? previousPrice ?? 0) || 0)
         addOn = 0
+        effectivePrice = roundMoney(Number(computed ?? v.sellingPrice ?? previousPrice ?? basePrice) || 0)
+        // Kept for older readers only; billing and Shopify read the effective
+        // price of an independently priced row. Store it EX-GST like every
+        // other row: `selling_price` is documented as `base + priceAdjustment
+        // × 1.03` (db/schema.ts) and `variantEffectivePrice`, the Shopify
+        // reprice and the product detail all rebuild the price that way, so a
+        // GST-inclusive delta here inflated each of them by the GST rate.
+        addOn = Math.max(0, roundMoney((effectivePrice - basePrice) / (1 + SALES_GST_RATE / 100)))
       } else {
         // The dialog now sends BOTH fields. The explicit delta always wins;
         // rows saved before the column existed fall back to the stored add-on.
