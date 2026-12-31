@@ -620,7 +620,7 @@ dbRouter.get('/products/next-barcode', requireAnyPermission(['products', 'invent
 })
 
 // QR Code labels (must be before /products/:id to avoid param capture)
-dbRouter.get('/products/labels/presets', requireAnyPermission(['products', 'inventory'], 'view'), async (_req, res) => {
+dbRouter.get('/products/labels/presets', requireAnyPermission(['products', 'inventory', 'sales'], 'view'), async (_req, res) => {
   const { LABEL_PRESET_LIST } = await import('../barcodeLabels')
   res.json(LABEL_PRESET_LIST)
 })
@@ -682,7 +682,7 @@ function unknownLabelPresetMessage(error: unknown): string | null {
     : null
 }
 
-dbRouter.get('/products/labels', requireAnyPermission(['products', 'inventory'], 'view'), async (req, res) => {
+dbRouter.get('/products/labels', requireAnyPermission(['products', 'inventory', 'sales'], 'view'), async (req, res) => {
   try {
     const { fetchAllProductLabels, fetchProductLabels, generateLabelsPDF } = await import('../barcodeLabels')
     // Optional `ids` query (comma-separated product IDs) → labels for selected products only
@@ -704,7 +704,7 @@ dbRouter.get('/products/labels', requireAnyPermission(['products', 'inventory'],
   }
 })
 
-dbRouter.post('/products/labels', requireAnyPermission(['products', 'inventory'], 'view'), async (req, res) => {
+dbRouter.post('/products/labels', requireAnyPermission(['products', 'inventory', 'sales'], 'view'), async (req, res) => {
   try {
     const { fetchProductLabels, generateLabelsPDF } = await import('../barcodeLabels')
     const ids: string[] = Array.isArray(req.body?.productIds) ? req.body.productIds : []
@@ -728,7 +728,7 @@ dbRouter.post('/products/labels', requireAnyPermission(['products', 'inventory']
 
 // Raw ZPL output for a ZPL-capable label printer / print server. Returns text
 // only — it is never written to a raw socket from the server.
-dbRouter.post('/products/labels/zpl', requireAnyPermission(['products', 'inventory'], 'view'), async (req, res) => {
+dbRouter.post('/products/labels/zpl', requireAnyPermission(['products', 'inventory', 'sales'], 'view'), async (req, res) => {
   try {
     const { fetchProductLabels } = await import('../barcodeLabels')
     const { renderZpl, zplOptionsForPreset } = await import('../zpl')

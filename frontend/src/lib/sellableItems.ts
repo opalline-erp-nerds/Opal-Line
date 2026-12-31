@@ -61,7 +61,12 @@ export interface SellableItem {
   price: number | null
   /** Per-piece net weight in grams. For an additive variant this is parent + add-on. */
   netWeight: number | null
-  /** Making charge PER GRAM. Additive variant lines use makingValue instead of one blended rate. */
+  /**
+   * Making charge PER GRAM shown on the sale line.
+   * An additive variant bills parent making and variant making separately, so
+   * this is those rupees divided by the combined grams. Pricing still uses the
+   * two parts, never this single rate times the combined weight.
+   */
   makingCharge: number | null
   /** Parent product weight (g), kept so a variant line can reprice without double-adding. */
   parentNetWeight?: number | null
@@ -168,6 +173,16 @@ function variantSellable(product: Product, variant: ProductVariant): SellableIte
   const combinedWeight = independent
     ? (parentWeight ?? 0) + variantWeight
     : parentWeight
+  // Show a Making/g the counter can read. The billed making stays
+  // parent grams × parent rate + variant grams × variant rate.
+  const additiveMaking = independent
+    ? round2((parentMaking ?? 0) * (parentWeight ?? 0) + variantMaking * variantWeight)
+    : null
+  const displayMaking = independent
+    ? (combinedWeight && combinedWeight > 0 && additiveMaking != null
+        ? round2(additiveMaking / combinedWeight)
+        : (parentMaking ?? (variantMaking > 0 ? variantMaking : null)))
+    : parentMaking
   const effectivePrice = independent
     ? variant.sellingPrice ?? null
     : variantEffectivePrice(product.sellingPrice, variant)
@@ -188,7 +203,7 @@ function variantSellable(product: Product, variant: ProductVariant): SellableIte
     priceAdjustment: independent ? 0 : variantAddOn(variant),
     price: effectivePrice,
     netWeight: combinedWeight && combinedWeight > 0 ? combinedWeight : parentWeight,
-    makingCharge: independent ? null : parentMaking,
+    makingCharge: displayMaking,
     parentNetWeight: parentWeight,
     parentMakingCharge: parentMaking,
     variantNetWeight: independent ? variantWeight : null,

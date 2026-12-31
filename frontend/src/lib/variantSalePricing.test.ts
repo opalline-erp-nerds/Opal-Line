@@ -55,7 +55,43 @@ test('selecting OL-RNG-015-COLOUR prices parent + variant, not the variant alone
   assert.equal(item!.sku, 'OL-RNG-015-COLOUR')
   assert.equal(item!.netWeight, 7)
   assert.equal(item!.additiveVariant, true)
+  // Making/g is the combined making rupees over 7 g (300 + 40), not a blank field.
+  assert.equal(item!.makingCharge, 48.57)
+  assert.equal(item!.parentMakingCharge, 60)
+  assert.equal(item!.variantMakingCharge, 20)
   assert.equal(sellableItemPrice(item!, { silverRate: RATE }), 2556.46)
+})
+
+test('chain12 Option 1 red shows Making/g for the combined 6 g line', () => {
+  const [item] = flattenSellableItems([{
+    ...ring(),
+    name: 'chain12',
+    sku: 'OL-BNG-064',
+    makingCharge: 20,
+    sellingPrice: 1678.9,
+    variants: [{
+      id: 'v-red',
+      productId: 'p-ring',
+      name: 'Option 1 red',
+      sku: 'OL-BNG-064-RED',
+      sellingPrice: 0,
+      priceAdjustment: 0,
+      makingCharge: 49,
+      grossWeight: 1,
+      stock: 4,
+    }],
+  }])
+  assert.equal(item!.netWeight, 6)
+  // Parent 20 × 5 g + variant 49 × 1 g = 149, shown as 149 / 6 g.
+  assert.equal(item!.makingCharge, 24.83)
+  assert.equal(sellableItemPrice(item!, { silverRate: RATE }), 2044.55)
+})
+
+test('selecting a variant copies the product HUID onto the sale row', () => {
+  const [item] = flattenSellableItems([ring()])
+  assert.equal(item!.huid, null)
+  const [marked] = flattenSellableItems([{ ...ring(), huid: 'HUI12' }])
+  assert.equal(marked!.huid, 'HUI12')
 })
 
 test('invoice preview uses making 340, not 7 g times one rate', () => {

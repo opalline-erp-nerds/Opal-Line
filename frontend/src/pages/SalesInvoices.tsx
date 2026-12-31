@@ -2,14 +2,13 @@ import { confirmDialog, toast } from '@/components/ui/confirm'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import type { ColumnDef } from '@/lib/table'
-import { Copy, Download, Eye, FileText, Loader2, Mail, MessageCircle, MoreHorizontal, Pencil, Plus, Printer, Receipt, RefreshCw, Search, Trash2, Undo2, X } from 'lucide-react'
+import { ChevronDown, Copy, Download, Eye, FileText, Loader2, Mail, MessageCircle, MoreHorizontal, Pencil, Plus, Printer, Receipt, RefreshCw, Search, Trash2, Undo2, X } from 'lucide-react'
 import { PageHeader } from '@/components/ui/page-header'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
 import { Badge } from '@/components/ui/badge'
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { DataTable } from '@/components/ui/data-table'
 import { invoicePrintDoc, mergePrintConfig, printDocument, reservePrintWindow } from '@/lib/printTemplate'
 import { hydrateInvoiceForPrint, printInvoiceThermalReceipt } from '@/lib/thermalReceipt'
@@ -26,10 +25,22 @@ import {
 import { dbApi, printTemplatesApi } from '@/lib/api'
 import { ManualInvoiceDialog } from '@/components/manual-invoice-dialog'
 import { InvoiceReturnDialog } from '@/components/invoice-return-dialog'
+import { SalesKpiStrip, salesActionsMeta } from '@/components/sales/sales-kpi-strip'
 import { exportTable } from '@/lib/export'
 import { isSplitFulfilledInvoice } from '@/lib/invoiceFulfilment'
-import type { Invoice, InvoiceItem } from '@/types'
-import { formatCurrency, formatDate } from '@/lib/format'
+import { inDateRange, invoiceBalance, invoiceItemCount, invoiceSource, type DateRangeFilter } from '@/lib/salesList'
+import {
+  invoiceBuyerGstin,
+  invoiceHistory,
+  invoiceLineMaking,
+  invoicePaidAmount,
+  invoicePaymentDate,
+  invoiceTaxSplit,
+  invoiceViewBalance,
+  invoiceViewSource,
+} from '@/lib/invoiceView'
+import type { ActivityLogEntry, Invoice, InvoiceItem, Payment } from '@/types'
+import { formatCurrency, formatDate, formatDateTime, formatWeight } from '@/lib/format'
 
 const paymentBadge: Record<Invoice['paymentStatus'], { label: string; variant: 'success' | 'warning' | 'danger' | 'muted' }> = {
   paid: { label: 'Paid', variant: 'success' },
@@ -59,9 +70,15 @@ export default function SalesInvoicesPage() {
   const [loading, setLoading] = useState(true)
   const [query, setQuery] = useState('')
   const [paymentFilter, setPaymentFilter] = useState('')
-  const [statusFilter, setStatusFilter] = useState('')
+  const [methodFilter, setMethodFilter] = useState('')
+  const [sourceFilter, setSourceFilter] = useState('')
+  const [dateRange, setDateRange] = useState<DateRangeFilter>('')
+  const [columnsHost, setColumnsHost] = useState<HTMLDivElement | null>(null)
   const [viewInvoice, setViewInvoice] = useState<Invoice | null>(null)
   const [invoiceItems, setInvoiceItems] = useState<InvoiceItem[]>([])
+  const [viewPayments, setViewPayments] = useState<Payment[]>([])
+  const [viewHistory, setViewHistory] = useState<ActivityLogEntry[]>([])
+  const [sellerGstin, setSellerGstin] = useState<string | null>(null)
   const [customers, setCustomers] = useState<Array<{ name: string; email?: string | null; phone?: string | null }>>([])
 
   // Header-field edit state (customer, payment, dates, discount, GST).
@@ -258,8 +275,13 @@ export default function SalesInvoicesPage() {
     dbApi.getInvoices().then((d) => {
       setInvoices(d)
       setLoading(false)
+      dbApi.getInvoicesWithItems().then((full) => {
+        const itemsById = new Map(full.map((inv) => [inv.id, inv.items ?? []]))
+        setInvoices((prev) => prev.map((inv) => ({ ...inv, items: itemsById.get(inv.id) ?? inv.items })))
+      }).catch(() => undefined)
     }).catch(() => setLoading(false))
     dbApi.getCustomers().then((d) => setCustomers(d)).catch(() => undefined)
+    dbApi.getSettings().then((settings) => setSellerGstin(settings?.gstin ?? null)).catch(() => undefined)
   }, [])
 
   const filtered = useMemo(() => {
@@ -269,12 +291,30 @@ export default function SalesInvoicesPage() {
         !q ||
         i.number.toLowerCase().includes(q) ||
         (i.shopifyOrder ?? '').toLowerCase().includes(q) ||
-        i.customer.toLowerCase().includes(q)
+        i.customer.toLowerCase().includes(q) ||
+        (i.customerPhone ?? '').toLowerCase().includes(q)
       const matchPay = !paymentFilter || i.paymentStatus === paymentFilter
-      const matchStatus = !statusFilter || i.status === statusFilter
-      return matchQ && matchPay && matchStatus
+      const matchMethod = !methodFilter || (i.paymentMethod ?? '') === methodFilter
+      const matchSource = !sourceFilter || invoiceSource(i) === sourceFilter
+      const matchDate = inDateRange(i.date, dateRange)
+      return matchQ && matchPay && matchMethod && matchSource && matchDate
     })
-  }, [invoices, query, paymentFilter, statusFilter])
+  }, [invoices, query, paymentFilter, methodFilter, sourceFilter, dateRange])
+
+  const methodOptions = useMemo(() => {
+    const methods = [...new Set(invoices.map((i) => i.paymentMethod).filter(Boolean))]
+    return [{ value: '', label: 'Method' }, ...methods.map((method) => ({ value: method, label: method }))]
+  }, [invoices])
+
+  const invoiceKpis = useMemo(() => {
+    const month = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }).slice(0, 7)
+    const billed = invoices
+      .filter((inv) => String(inv.date ?? '').slice(0, 7) === month && inv.status !== 'cancelled')
+      .reduce((sum, inv) => sum + Number(inv.grandTotal ?? 0), 0)
+    const collected = invoices.reduce((sum, inv) => sum + Number(inv.paidAmount ?? 0), 0)
+    const balance = invoices.reduce((sum, inv) => sum + invoiceBalance(inv), 0)
+    return { count: invoices.length, billed, collected, balance }
+  }, [invoices])
 
   // Emails the bill PDF to the customer's mail through the same backend
   // chain the detail page uses (POST /db/invoices/:id/email): the recipient
@@ -318,15 +358,23 @@ export default function SalesInvoicesPage() {
     openInvoiceIdRef.current = inv.id
     setViewInvoice(inv)
     setInvoiceItems(inv.items ?? [])
-    if (!inv.items?.length) {
-      dbApi.getInvoiceById(inv.id).then((full) => {
-        if (openInvoiceIdRef.current !== inv.id) return
-        setInvoiceItems(full?.items ?? [])
-        // The list row carries no lines, and BOTH print paths build from
-        // `viewInvoice` — without this the bill printed with zero items.
-        if (full?.items?.length) setViewInvoice(full)
-      }).catch(() => {})
-    }
+    setViewPayments([])
+    setViewHistory([])
+    // Always reload the item snapshot. The popup must show the stored bill,
+    // never a later product master lookup.
+    dbApi.getInvoiceById(inv.id).then((full) => {
+      if (openInvoiceIdRef.current !== inv.id) return
+      setInvoiceItems(full?.items ?? [])
+      if (full) setViewInvoice(full)
+    }).catch(() => {})
+    dbApi.getPayments().then((rows) => {
+      if (openInvoiceIdRef.current !== inv.id) return
+      setViewPayments(rows)
+    }).catch(() => undefined)
+    dbApi.getActivityLogs().then((rows) => {
+      if (openInvoiceIdRef.current !== inv.id) return
+      setViewHistory(invoiceHistory(inv.number, rows))
+    }).catch(() => undefined)
   }, [])
 
   const openInvoicePage = useCallback((inv: Invoice) => navigate(`/sales/invoices/${inv.id}`), [navigate])
@@ -380,15 +428,15 @@ export default function SalesInvoicesPage() {
       {
         accessorKey: 'number',
         header: 'Invoice',
-        meta: { headerClassName: 'min-w-[150px]' },
+        meta: { headerClassName: 'min-w-[120px]' },
         cell: ({ row }) => (
           <Link to={`/sales/invoices/${row.original.id}`} className="group">
             <div className="flex items-center gap-2.5">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300">
-                <FileText className="h-4 w-4" />
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300">
+                <FileText className="h-3.5 w-3.5" />
               </div>
               <div>
-                <p className="font-medium text-foreground group-hover:text-primary-700">{row.original.number}</p>
+                <p className="whitespace-nowrap font-medium text-foreground group-hover:text-primary-700">{row.original.number}</p>
                 <p className="text-[11px] text-muted-foreground">{formatDate(row.original.date)}</p>
               </div>
             </div>
@@ -397,25 +445,51 @@ export default function SalesInvoicesPage() {
       },
       {
         accessorKey: 'shopifyOrder',
-        header: 'Shopify Order',
-        cell: ({ row }) => <span className="font-mono text-[12.5px] text-muted-foreground">{row.original.shopifyOrder}</span>,
+        header: 'Order',
+        cell: ({ row }) => <span className="whitespace-nowrap font-mono text-[12.5px] text-muted-foreground">{row.original.shopifyOrder || 'No order'}</span>,
       },
       {
         accessorKey: 'customer',
-        header: 'Customer',
+        header: 'Customer / phone',
         cell: ({ row }) => (
           <div>
             <p className="font-medium text-foreground">{row.original.customer}</p>
-            <p className="text-[11px] text-muted-foreground">{row.original.customerEmail}</p>
             {row.original.customerPhone ? <p className="text-[11px] text-muted-foreground">{row.original.customerPhone}</p> : null}
           </div>
         ),
       },
       {
-        accessorKey: 'grandTotal',
-        header: 'Amount',
+        id: 'items',
+        header: 'Items',
         meta: { align: 'right' as const },
-        cell: ({ row }) => <span className="font-semibold tabular-nums text-foreground">{formatCurrency(row.original.grandTotal)}</span>,
+        cell: ({ row }) => {
+          const count = invoiceItemCount(row.original)
+          return <span className="tabular-nums text-muted-foreground">{count == null ? '—' : count}</span>
+        },
+      },
+      {
+        accessorKey: 'subtotal',
+        header: 'Taxable',
+        meta: { align: 'right' as const },
+        cell: ({ row }) => <span className="tabular-nums">{formatCurrency(row.original.subtotal, { decimals: true })}</span>,
+      },
+      {
+        accessorKey: 'gstAmount',
+        header: 'GST 3%',
+        meta: { align: 'right' as const },
+        cell: ({ row }) => <span className="tabular-nums">{formatCurrency(row.original.gstAmount, { decimals: true })}</span>,
+      },
+      {
+        accessorKey: 'grandTotal',
+        header: 'Total',
+        meta: { align: 'right' as const },
+        cell: ({ row }) => <span className="font-semibold tabular-nums text-foreground">{formatCurrency(row.original.grandTotal, { decimals: true })}</span>,
+      },
+      {
+        id: 'balance',
+        header: 'Balance',
+        meta: { align: 'right' as const },
+        cell: ({ row }) => <span className="tabular-nums">{formatCurrency(invoiceBalance(row.original), { decimals: true })}</span>,
       },
       {
         id: 'payment',
@@ -427,15 +501,6 @@ export default function SalesInvoicesPage() {
         },
       },
       {
-        id: 'status',
-        header: 'Status',
-        meta: { align: 'center' as const },
-        cell: ({ row }) => {
-          const s = statusBadge[row.original.status] ?? { label: String(row.original.status ?? 'Unknown'), variant: 'muted' as const }
-          return <Badge variant={s.variant}>{s.label}</Badge>
-        },
-      },
-      {
         accessorKey: 'paymentMethod',
         header: 'Method',
         cell: ({ row }) => <span className="text-muted-foreground">{row.original.paymentMethod}</span>,
@@ -443,61 +508,24 @@ export default function SalesInvoicesPage() {
       {
         id: 'actions',
         header: 'Actions',
-        meta: { align: 'right' as const },
+        meta: salesActionsMeta,
         cell: ({ row }) => (
-          <div className="flex items-center justify-end gap-0.5">
-            <TooltipProvider delayDuration={200}>
-            <Tooltip>
-              <TooltipTrigger asChild>
-              <Button variant="ghost" size="icon-sm" onClick={() => setViewInvoice(row.original)}>
-                  <Eye className="h-3.5 w-3.5" />
+          <div className="flex items-center justify-end gap-1">
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant="outline" size="sm" aria-label={`View ${row.original.number}`}>
+                  View <ChevronDown className="h-3.5 w-3.5" />
                 </Button>
-              </TooltipTrigger>
-              <TooltipContent>View</TooltipContent>
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-              <Button variant="ghost" size="icon-sm" onClick={() => navigate(`/sales/invoices/${row.original.id}`)}>
-                <Printer className="h-3.5 w-3.5" />
-              </Button>
-              </TooltipTrigger>
-              <TooltipContent>Print</TooltipContent>
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                aria-label={`Email invoice ${row.original.number}`}
-                disabled={emailingId === row.original.id}
-                onClick={() => void emailInvoice(row.original)}
-              >
-                {emailingId === row.original.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Mail className="h-3.5 w-3.5" />}
-              </Button>
-              </TooltipTrigger>
-              <TooltipContent>Email bill to the customer</TooltipContent>
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-              <Button variant="ghost" size="icon-sm" aria-label={`Edit invoice ${row.original.number}`} onClick={() => openEdit(row.original)}>
-                <Pencil className="h-3.5 w-3.5" />
-              </Button>
-              </TooltipTrigger>
-              <TooltipContent>Edit invoice</TooltipContent>
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                disabled={duplicatingId === row.original.id}
-                onClick={() => duplicateInvoice(row.original)}
-              >
-                {duplicatingId === row.original.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Copy className="h-3.5 w-3.5" />}
-              </Button>
-              </TooltipTrigger>
-              <TooltipContent>Duplicate as draft</TooltipContent>
-            </Tooltip>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem onClick={() => openInvoice(row.original)}>
+                  <Eye className="h-3.5 w-3.5" /> View popup
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => navigate(`/sales/invoices/${row.original.id}`)}>
+                  <FileText className="h-3.5 w-3.5" /> View invoice bill
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
             <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button variant="ghost" size="icon-sm" aria-label={`More actions for ${row.original.number}`}>
@@ -506,6 +534,10 @@ export default function SalesInvoicesPage() {
             </DropdownMenuTrigger>              <DropdownMenuContent align="end">
               <DropdownMenuLabel className="text-xs text-muted-foreground">More actions</DropdownMenuLabel>
               <DropdownMenuItem onClick={() => openEdit(row.original)}><Pencil className="h-3.5 w-3.5" /> Edit invoice</DropdownMenuItem>
+              <DropdownMenuItem onClick={() => navigate(`/sales/invoices/${row.original.id}`)}><Printer className="h-3.5 w-3.5" /> Print / PDF</DropdownMenuItem>
+              <DropdownMenuItem disabled={duplicatingId === row.original.id} onClick={() => duplicateInvoice(row.original)}>
+                {duplicatingId === row.original.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Copy className="h-3.5 w-3.5" />} Duplicate as draft
+              </DropdownMenuItem>
               <DropdownMenuItem
                 disabled={emailingId === row.original.id}
                 onClick={() => void emailInvoice(row.original)}
@@ -540,23 +572,25 @@ export default function SalesInvoicesPage() {
               </DropdownMenuItem>
             </DropdownMenuContent>
             </DropdownMenu>
-            </TooltipProvider>
           </div>
         ),
       },
     ],
-    [navigate, duplicatingId, deletingId, emailingId, emailInvoice, openEdit, reinvoiceId, reinvoice],
+    [navigate, duplicatingId, deletingId, emailingId, emailInvoice, openEdit, openInvoice, reinvoiceId, reinvoice],
   )
 
   return (
-    <div className="mx-auto w-full max-w-[1600px] space-y-4 px-4 py-4 sm:space-y-5 sm:py-6 lg:px-6">
+    <div className="w-full space-y-3 px-1 py-2 sm:space-y-4 sm:py-3">
       <PageHeader
         title="Sales Invoices"
-        subtitle="Invoices generated from Shopify orders, reconciled with Razorpay payments."
+        subtitle="Cashier invoices with GST and balance."
         actions={
           <div className="flex flex-wrap gap-2">
             <Button variant="outline" size="sm" onClick={() => exportTable('sales-invoices.csv', columns, filtered)}>
               <Download className="h-3.5 w-3.5" /> Export
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => navigate('/reports/gst')}>
+              GST report
             </Button>
             <Button size="sm" onClick={() => setCreateOpen(true)}>
               <Plus className="h-4 w-4" /> <span className="hidden sm:inline">New Invoice</span><span className="sm:hidden">New</span>
@@ -565,13 +599,22 @@ export default function SalesInvoicesPage() {
         }
       />
 
+      <SalesKpiStrip
+        items={[
+          { label: 'Invoices', value: String(invoiceKpis.count) },
+          { label: 'Billed this month', value: formatCurrency(invoiceKpis.billed, { decimals: true }) },
+          { label: 'Collected', value: formatCurrency(invoiceKpis.collected, { decimals: true }) },
+          { label: 'Balance due', value: formatCurrency(invoiceKpis.balance, { decimals: true }) },
+        ]}
+      />
+
       <Card>
         <CardContent className="space-y-4 p-3 sm:p-4">
           <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
-            <div className="relative min-w-0 flex-1 sm:min-w-[240px]">
+            <div className="relative w-full sm:w-[260px] sm:shrink-0">
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
-                placeholder="Search invoice, order, customer..."
+                placeholder="Search name, phone, number"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 className="pl-9"
@@ -580,7 +623,17 @@ export default function SalesInvoicesPage() {
             <div className="flex flex-wrap gap-2">
               <Select
                 options={[
-                  { value: '', label: 'All Payment' },
+                  { value: '', label: 'Date range' },
+                  { value: 'month', label: 'This month' },
+                  { value: '30d', label: 'Last 30 days' },
+                ]}
+                value={dateRange}
+                onValueChange={(value) => setDateRange(value as DateRangeFilter)}
+                className="w-[calc(50%-4px)] sm:w-[128px]"
+              />
+              <Select
+                options={[
+                  { value: '', label: 'Payment' },
                   { value: 'paid', label: 'Paid' },
                   { value: 'partial', label: 'Partial' },
                   { value: 'pending', label: 'Pending' },
@@ -589,24 +642,26 @@ export default function SalesInvoicesPage() {
                 ]}
                 value={paymentFilter}
                 onValueChange={setPaymentFilter}
-                className="w-[calc(50%-4px)] sm:w-[140px]"
+                className="w-[calc(50%-4px)] sm:w-[120px]"
+              />
+              <Select
+                options={methodOptions}
+                value={methodFilter}
+                onValueChange={setMethodFilter}
+                className="w-[calc(50%-4px)] sm:w-[112px]"
               />
               <Select
                 options={[
-                  { value: '', label: 'All Status' },
-                  { value: 'paid', label: 'Paid' },
-                  { value: 'issued', label: 'Issued' },
-                  { value: 'overdue', label: 'Overdue' },
-                  { value: 'cancelled', label: 'Cancelled' },
+                  { value: '', label: 'Source' },
+                  { value: 'Shopify', label: 'Shopify' },
+                  { value: 'Manual', label: 'Manual' },
                 ]}
-                value={statusFilter}
-                onValueChange={setStatusFilter}
-                className="w-[calc(50%-4px)] sm:w-[140px]"
+                value={sourceFilter}
+                onValueChange={setSourceFilter}
+                className="w-[calc(50%-4px)] sm:w-[112px]"
               />
             </div>
-            <div className="ml-auto text-xs text-muted-foreground">
-              <span className="font-semibold text-foreground">{filtered.length}</span> of {invoices.length} invoices
-            </div>
+            <div ref={setColumnsHost} className="flex items-center" />
           </div>
 
           <DataTable
@@ -615,8 +670,12 @@ export default function SalesInvoicesPage() {
             columns={columns}
             data={filtered}
             loading={loading}
+            columnsPortal={columnsHost}
+            headClassName="px-1.5"
+            cellClassName="px-1.5"
             emptyMessage="No invoices match your filters"
           />
+          <p className="text-[11px] text-muted-foreground">Row actions under ··· print A4 / thermal, email, edit, return, refund or cancel.</p>
         </CardContent>
       </Card>
 
@@ -690,43 +749,13 @@ export default function SalesInvoicesPage() {
         }
       >
           {viewInvoice ? (
-            <div className="space-y-0.5 text-sm">
-              <DetailRow label="Customer" value={viewInvoice.customer || '—'} />
-              {viewInvoice.customerEmail ? <DetailRow label="Email" value={viewInvoice.customerEmail} /> : null}
-              {viewInvoice.customerPhone ? <DetailRow label="Phone" value={viewInvoice.customerPhone} /> : null}
-              {viewInvoice.customerAddress ? <DetailRow label="Address" value={viewInvoice.customerAddress} /> : null}
-              {[viewInvoice.customerCity, viewInvoice.customerState, viewInvoice.customerPincode].some(Boolean) ? (
-                <DetailRow label="City / State / PIN" value={[viewInvoice.customerCity, viewInvoice.customerState, viewInvoice.customerPincode].filter(Boolean).join(', ')} />
-              ) : null}
-              {viewInvoice.customerGstin ? <DetailRow label="GSTIN" value={viewInvoice.customerGstin} /> : null}
-              <DetailRow label="Subtotal" value={formatCurrency(viewInvoice.subtotal)} />
-              {viewInvoice.discount > 0 ? <DetailRow label="Discount" value={`− ${formatCurrency(viewInvoice.discount)}`} /> : null}
-              <DetailRow label={`GST (${viewInvoice.gst ?? 0}%)`} value={formatCurrency(viewInvoice.gstAmount)} />
-              <DetailRow label="Grand Total" value={formatCurrency(viewInvoice.grandTotal)} />
-              <DetailRow label="Payment Method" value={viewInvoice.paymentMethod || '—'} />
-              <DetailRow label="Payment Status" value={paymentBadge[viewInvoice.paymentStatus]?.label ?? viewInvoice.paymentStatus} />
-              <DetailRow label="Invoice Status" value={statusBadge[viewInvoice.status]?.label ?? viewInvoice.status} />
-              {invoiceItems.length > 0 ? (
-                <div className="border-b border-border/60 py-2">
-                  <div className="mb-1.5 flex items-center justify-between">
-                    <span className="text-muted-foreground">Items</span>
-                    <span className="text-[11px] text-muted-foreground">{invoiceItems.length} product(s)</span>
-                  </div>
-                  <div className="space-y-1">
-                    {invoiceItems.map((li, i) => (
-                      <div key={i} className="flex items-center justify-between gap-3 text-xs">
-                        <span className="min-w-0 flex-1 truncate">
-                          <span className="font-medium text-foreground">{li.product}</span>
-                          {li.sku ? <span className="ml-1.5 font-mono text-muted-foreground">{li.sku}</span> : null}
-                        </span>
-                        <span className="shrink-0 tabular-nums text-muted-foreground">{li.qty} × {formatCurrency(li.amount / (li.qty || 1))}</span>
-                        <span className="shrink-0 tabular-nums font-medium text-foreground">{formatCurrency(li.amount)}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-            </div>
+            <InvoiceViewBody
+              invoice={viewInvoice}
+              items={invoiceItems}
+              payments={viewPayments}
+              history={viewHistory}
+              sellerGstin={sellerGstin}
+            />
           ) : null}
       </AppDialog>
 
@@ -852,6 +881,137 @@ function DetailRow({ label, value }: { label: string; value: string }) {
     <div className="flex items-center justify-between border-b border-border/60 py-2 last:border-0">
       <span className="text-muted-foreground">{label}</span>
       <span className="text-right font-medium text-foreground">{value}</span>
+    </div>
+  )
+}
+
+function moneyOrDash(value: number | null | undefined) {
+  return value == null || !Number.isFinite(value) ? '—' : formatCurrency(value, { decimals: true })
+}
+
+function InvoiceViewBody({
+  invoice,
+  items,
+  payments,
+  history,
+  sellerGstin,
+}: {
+  invoice: Invoice
+  items: InvoiceItem[]
+  payments: Payment[]
+  history: ActivityLogEntry[]
+  sellerGstin: string | null
+}) {
+  const tax = invoiceTaxSplit(invoice, sellerGstin)
+  const paid = invoicePaidAmount(invoice)
+  const paymentDate = invoicePaymentDate(invoice.number, payments)
+  const gstin = invoiceBuyerGstin(invoice)
+  return (
+    <div className="space-y-4 text-sm">
+      <div className="space-y-0.5">
+        <DetailRow label="Customer" value={invoice.customer || '—'} />
+        {invoice.customerEmail ? <DetailRow label="Email" value={invoice.customerEmail} /> : null}
+        {invoice.customerPhone ? <DetailRow label="Phone" value={invoice.customerPhone} /> : null}
+        {invoice.customerAddress ? <DetailRow label="Address" value={invoice.customerAddress} /> : null}
+        {[invoice.customerCity, invoice.customerState, invoice.customerPincode].some(Boolean) ? (
+          <DetailRow label="City / State / PIN" value={[invoice.customerCity, invoice.customerState, invoice.customerPincode].filter(Boolean).join(', ')} />
+        ) : null}
+        <DetailRow label="Customer GSTIN" value={gstin || '—'} />
+        <DetailRow label="Billed by" value={invoice.salesperson?.trim() || '—'} />
+        <DetailRow label="Source" value={invoiceViewSource(invoice)} />
+      </div>
+
+      <div>
+        <div className="mb-1.5 flex items-center justify-between">
+          <span className="font-medium text-foreground">Line items</span>
+          <span className="text-[11px] text-muted-foreground">{items.length} product(s) from the invoice snapshot</span>
+        </div>
+        <div className="overflow-x-auto rounded-md border">
+          <table className="w-full min-w-[920px] text-left text-xs">
+            <thead className="bg-muted/40 text-[10.5px] uppercase tracking-wide text-muted-foreground">
+              <tr>
+                <th className="px-2 py-2 font-semibold">Product</th>
+                <th className="px-2 py-2 font-semibold">SKU</th>
+                <th className="px-2 py-2 font-semibold">HSN</th>
+                <th className="px-2 py-2 font-semibold">Purity</th>
+                <th className="px-2 py-2 text-right font-semibold">Gross wt</th>
+                <th className="px-2 py-2 text-right font-semibold">Net wt</th>
+                <th className="px-2 py-2 text-right font-semibold">Silver rate</th>
+                <th className="px-2 py-2 text-right font-semibold">Making</th>
+                <th className="px-2 py-2 text-right font-semibold">Stone</th>
+                <th className="px-2 py-2 text-right font-semibold">Discount</th>
+                <th className="px-2 py-2 text-right font-semibold">Amount</th>
+              </tr>
+            </thead>
+            <tbody>
+              {items.length === 0 ? (
+                <tr>
+                  <td colSpan={11} className="px-2 py-4 text-center text-muted-foreground">No line items stored on this invoice.</td>
+                </tr>
+              ) : items.map((item, index) => {
+                const making = invoiceLineMaking(item)
+                return (
+                  <tr key={item.sku + String(index)} className="border-t border-border/60">
+                    <td className="px-2 py-2">
+                      <p className="font-medium text-foreground">{item.product || '—'}</p>
+                      <p className="text-[10.5px] text-muted-foreground">Qty {item.qty || 0}{item.huid ? ` · HUID ${item.huid}` : ''}</p>
+                    </td>
+                    <td className="px-2 py-2 font-mono text-muted-foreground">{item.sku || '—'}</td>
+                    <td className="px-2 py-2 text-muted-foreground">{item.hsn || '—'}</td>
+                    <td className="px-2 py-2 text-muted-foreground">—</td>
+                    <td className="px-2 py-2 text-right tabular-nums text-muted-foreground">—</td>
+                    <td className="px-2 py-2 text-right tabular-nums">{formatWeight(item.weight, { decimals: 3 })}</td>
+                    <td className="px-2 py-2 text-right tabular-nums">{Number(item.silverRate) > 0 ? formatCurrency(item.silverRate, { decimals: true }) : '—'}</td>
+                    <td className="px-2 py-2 text-right tabular-nums">
+                      {Number(item.makingCharge) > 0 ? `${formatCurrency(item.makingCharge, { decimals: true })}/g` : '—'}
+                      {making != null ? <span className="block text-[10.5px] text-muted-foreground">{formatCurrency(making, { decimals: true })}</span> : null}
+                    </td>
+                    <td className="px-2 py-2 text-right tabular-nums text-muted-foreground">—</td>
+                    <td className="px-2 py-2 text-right tabular-nums">{Number(item.discount) > 0 ? formatCurrency(Number(item.discount), { decimals: true }) : '—'}</td>
+                    <td className="px-2 py-2 text-right font-medium tabular-nums">{formatCurrency(item.amount, { decimals: true })}</td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="space-y-0.5">
+        <DetailRow label="Subtotal" value={formatCurrency(invoice.subtotal, { decimals: true })} />
+        <DetailRow label="Discount" value={Number(invoice.discount) > 0 ? `− ${formatCurrency(invoice.discount, { decimals: true })}` : '—'} />
+        {tax.kind === 'igst' ? (
+          <DetailRow label={`IGST (${tax.rate}%)`} value={formatCurrency(tax.igst, { decimals: true })} />
+        ) : (
+          <>
+            <DetailRow label={`CGST (${tax.rate / 2}%)`} value={formatCurrency(tax.cgst, { decimals: true })} />
+            <DetailRow label={`SGST (${tax.rate / 2}%)`} value={formatCurrency(tax.sgst, { decimals: true })} />
+          </>
+        )}
+        <DetailRow label="Grand Total" value={formatCurrency(invoice.grandTotal, { decimals: true })} />
+        <DetailRow label="Paid amount" value={moneyOrDash(paid)} />
+        <DetailRow label="Balance" value={formatCurrency(invoiceViewBalance(invoice), { decimals: true })} />
+        <DetailRow label="Payment date" value={paymentDate ? formatDateTime(paymentDate) : '—'} />
+        <DetailRow label="Payment Method" value={invoice.paymentMethod || '—'} />
+        <DetailRow label="Payment Status" value={paymentBadge[invoice.paymentStatus]?.label ?? invoice.paymentStatus} />
+        <DetailRow label="Invoice Status" value={statusBadge[invoice.status]?.label ?? invoice.status} />
+      </div>
+
+      <div>
+        <p className="mb-1.5 font-medium text-foreground">History</p>
+        {history.length === 0 ? (
+          <p className="text-xs text-muted-foreground">No activity log rows name this invoice.</p>
+        ) : (
+          <ul className="space-y-1.5">
+            {history.map((row) => (
+              <li key={row.id} className="rounded-md border border-border/60 px-2.5 py-1.5 text-xs">
+                <p className="font-medium text-foreground">{row.action} · {row.user || '—'}</p>
+                <p className="text-muted-foreground">{formatDateTime(row.timestamp)}{row.details ? ` · ${row.details}` : ''}</p>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
     </div>
   )
 }
