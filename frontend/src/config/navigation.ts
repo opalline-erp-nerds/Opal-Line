@@ -95,6 +95,7 @@ export const navSections: NavSection[] = [
       { title: 'Loyalty', path: '/sales/loyalty', icon: Gift },
       { title: 'Returns', path: '/sales/returns', icon: Undo2 },
       { title: 'Bookings', path: '/sales/bookings', icon: ShoppingBag },
+      { title: 'QR labels', path: '/sales/labels', icon: QrCode },
     ],
   },
   {

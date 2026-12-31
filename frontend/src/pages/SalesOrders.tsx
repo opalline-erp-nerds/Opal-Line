@@ -9,7 +9,6 @@ import {
   Copy,
   Download,
   ExternalLink,
-  Eye,
   FileText,
   ListChecks,
   MessageCircle,
@@ -22,7 +21,6 @@ import {
   ScanQrCode,
   Search,
   UserRoundCheck,
-  ShoppingBag,
   Trash2,
   X,
 } from 'lucide-react'
@@ -33,7 +31,6 @@ import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
 import { SearchableSelect } from '@/components/ui/searchable-select'
 import { Badge } from '@/components/ui/badge'
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { DialogFooter } from '@/components/ui/dialog'
@@ -49,6 +46,8 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { dbApi, shopifyApi, printTemplatesApi, formatApiError, ApiError } from '@/lib/api'
 import { ShopSaleDialog } from '@/components/shop-sale-dialog'
+import { SalesKpiStrip, salesStickyActionsMeta, salesTableCellClass, salesTableHeadClass } from '@/components/sales/sales-kpi-strip'
+import { inDateRange, orderNetWeight, orderSource, type DateRangeFilter } from '@/lib/salesList'
 import { computeLineStockErrors, stockErrorsFromApiError } from '@/lib/orderStock'
 import { useOrderAutoRefresh } from '@/hooks/use-order-auto-refresh'
 import { newOrdersMessage } from '@/lib/orderAutoRefresh'
@@ -66,7 +65,7 @@ import { printDocument, printDocuments, mergePrintConfig, DEFAULT_PRINT_CONFIG, 
 import { exportTable } from '@/lib/export'
 import type { Customer, Customer360, InventoryLocation, OrderEvent, OrderFullDetail, OrderStatus, Product, ProductVariant, SalesOrder } from '@/types'
 import { cn } from '@/lib/utils'
-import { formatCurrency, formatDate, formatDateTime, todayIST } from '@/lib/format'
+import { formatCurrency, formatDate, formatDateTime, formatWeight, todayIST } from '@/lib/format'
 import { perUnitLinePrice, orderLinesTotal, orderLinePriceBreakdown } from '@/lib/orderPricing'
 import { additiveVariantSalePrice } from '@/lib/variantSalePricing'
 
@@ -239,6 +238,10 @@ export default function SalesOrdersPage() {
   const [loading, setLoading] = useState(true)
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState('')
+  const [fulfillmentFilter, setFulfillmentFilter] = useState('')
+  const [sourceFilter, setSourceFilter] = useState('')
+  const [dateRange, setDateRange] = useState<DateRangeFilter>('')
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null)
   const [colVis, setColVis] = useState<Record<string, boolean>>(() => {
     try {
       return JSON.parse(localStorage.getItem('ordervis-cols') ?? '{}')
@@ -424,6 +427,7 @@ export default function SalesOrdersPage() {
         setLoading(false)
       })
       .catch(() => setLoading(false))
+    shopifyApi.getStatus().then((s) => setLastSyncedAt(s.lastSync?.orders ?? s.lastSyncAt ?? null)).catch(() => undefined)
     printTemplatesApi.getDefault('order').then((r) => setPrintConfig(r.config)).catch(() => {})
     printTemplatesApi.getDefault('packing-slip').then((r) => setPackingConfig(mergePrintConfig(r.config))).catch(() => {})
     printTemplatesApi.getDefault('pick-list').then((r) => setPickConfig(mergePrintConfig(r.config))).catch(() => {})
@@ -711,9 +715,21 @@ export default function SalesOrdersPage() {
         o.internalId.toLowerCase().includes(q) ||
         o.customer.toLowerCase().includes(q)
       const matchS = !status || o.status === status
-      return matchQ && matchS
+      const matchF = !fulfillmentFilter || o.fulfillment === fulfillmentFilter
+      const matchSource = !sourceFilter || orderSource(o) === sourceFilter
+      const matchDate = inDateRange(o.date, dateRange)
+      const matchPhone = !q || (o.customerPhone ?? '').toLowerCase().includes(q)
+      return (matchQ || matchPhone) && matchS && matchF && matchSource && matchDate
     })
-  }, [orders, query, status])
+  }, [orders, query, status, fulfillmentFilter, sourceFilter, dateRange])
+
+  const orderKpis = useMemo(() => {
+    const today = todayIST()
+    const awaiting = orders.filter((o) => o.fulfillment === 'unfulfilled' || o.fulfillment === 'partial' || o.fulfillment === 'processing').length
+    const dueToday = orders.filter((o) => String(o.expectedDelivery ?? '').slice(0, 10) === today).length
+    const advance = orders.reduce((sum, o) => sum + Number(o.advanceCollected ?? o.advancePaid ?? 0), 0)
+    return { count: orders.length, awaiting, dueToday, advance }
+  }, [orders])
 
   /**
    * Saved line items → editable rows. The weight snapshotted on the line wins;
@@ -821,27 +837,27 @@ export default function SalesOrdersPage() {
     () => [
       {
         accessorKey: 'shopifyId',
-        header: 'Shopify Order',
-        meta: { headerClassName: 'min-w-[170px]' },
+        header: 'Order / date',
+        meta: { headerClassName: 'min-w-[150px]' },
         cell: ({ row }) => (
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-info-50 text-info-700">
-              <ShoppingBag className="h-4 w-4" />
-            </div>
-            <div>
-              <p className="font-mono font-medium text-foreground">{row.original.shopifyId}</p>
-              <p className="text-[11px] text-muted-foreground">{row.original.internalId}</p>
-            </div>
+          <div>
+            <p className="whitespace-nowrap font-mono font-medium text-foreground">{row.original.shopifyId || row.original.internalId}</p>
+            <p className="text-[11px] text-muted-foreground">{formatDate(row.original.date)}</p>
           </div>
         ),
       },
       {
+        id: 'source',
+        header: 'Source',
+        cell: ({ row }) => <span className="text-muted-foreground">{orderSource(row.original)}</span>,
+      },
+      {
         accessorKey: 'customer',
-        header: 'Customer',
+        header: 'Customer / phone',
         cell: ({ row }) => (
           <div>
             <p className="font-medium text-foreground">{row.original.customer}</p>
-            <p className="text-[11px] text-muted-foreground">{row.original.items} items · {formatDate(row.original.date)}</p>
+            {row.original.customerPhone ? <p className="text-[11px] text-muted-foreground">{row.original.customerPhone}</p> : null}
           </div>
         ),
       },
@@ -856,7 +872,7 @@ export default function SalesOrdersPage() {
           if (items.length === 0) return <span className="text-xs text-muted-foreground">—</span>
           const first = items[0]
           return (
-            <div className="min-w-0 max-w-[280px]">
+            <div className="min-w-0 max-w-[200px]">
               <p className="truncate text-[12.5px] text-foreground">
                 <span className="font-medium">{first.title || first.sku || 'Item'}</span> ×{first.quantity ?? 1}
               </p>
@@ -871,10 +887,34 @@ export default function SalesOrdersPage() {
         },
       },
       {
-        accessorKey: 'value',
-        header: 'Order Value',
+        id: 'netWeight',
+        header: 'Net wt',
         meta: { align: 'right' as const },
-        cell: ({ row }) => <span className="font-semibold tabular-nums text-foreground">{formatCurrency(row.original.value)}</span>,
+        cell: ({ row }) => {
+          const weight = orderNetWeight(row.original)
+          return <span className="whitespace-nowrap tabular-nums text-muted-foreground">{weight == null ? '— g' : formatWeight(weight, { decimals: 3 }).replace(' gm', ' g')}</span>
+        },
+      },
+      {
+        accessorKey: 'value',
+        header: 'Value',
+        meta: { align: 'right' as const },
+        cell: ({ row }) => <span className="font-semibold tabular-nums text-foreground">{formatCurrency(row.original.value, { decimals: true })}</span>,
+      },
+      {
+        id: 'advance',
+        header: 'Advance / balance',
+        cell: ({ row }) => {
+          const advance = Number(row.original.advanceCollected ?? row.original.advancePaid ?? 0)
+          if (row.original.payment === 'paid') return <span className="text-muted-foreground">Paid in full</span>
+          const balance = Math.max(0, Number(row.original.value ?? 0) - advance)
+          return <span className="text-muted-foreground">{formatCurrency(advance, { decimals: true })} / {formatCurrency(balance, { decimals: true })}</span>
+        },
+      },
+      {
+        id: 'delivery',
+        header: 'Delivery date',
+        cell: ({ row }) => <span className="text-muted-foreground">{row.original.expectedDelivery ? formatDate(row.original.expectedDelivery) : '—'}</span>,
       },
       {
         id: 'payment',
@@ -914,58 +954,12 @@ export default function SalesOrdersPage() {
           ),
       },
       {
-        id: 'status',
-        header: 'Status',
-        meta: { align: 'center' as const },
-        cell: ({ row }) => {
-          const s = statusMeta[row.original.status as OrderStatus] ?? { label: row.original.status || 'Unknown', variant: 'muted' as const }
-          return <Badge variant={s.variant} dot>{s.label}</Badge>
-        },
-      },
-      {
         id: 'actions',
         header: 'Actions',
-        meta: { align: 'right' as const },
+        meta: salesStickyActionsMeta,
         cell: ({ row }) => (
-          <div className="flex items-center justify-end gap-0.5">
-            <TooltipProvider delayDuration={200}>
-            <Tooltip>
-              <TooltipTrigger asChild>
-              <Button variant="ghost" size="icon-sm" aria-label={`View order ${row.original.shopifyId}`} onClick={() => setViewOrder(row.original)}>
-                <Eye className="h-3.5 w-3.5" />
-              </Button>
-              </TooltipTrigger>
-              <TooltipContent>View order</TooltipContent>
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-              <Button variant="ghost" size="icon-sm" aria-label={`Edit order ${row.original.shopifyId}`} onClick={() => startEdit(row.original)}>
-                <Pencil className="h-3.5 w-3.5" />
-              </Button>
-              </TooltipTrigger>
-              <TooltipContent>Edit order</TooltipContent>
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-              <Button variant="ghost" size="icon-sm" aria-label={`Duplicate order ${row.original.shopifyId}`} onClick={() => duplicateOrder(row.original)}>
-                <Copy className="h-3.5 w-3.5" />
-              </Button>
-              </TooltipTrigger>
-              <TooltipContent>Duplicate as new order</TooltipContent>
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                disabled={Boolean(row.original.invoice) || invoiceSavingId === row.original.id}
-                onClick={() => createInvoiceFor(row.original)}
-              >
-                {invoiceSavingId === row.original.id ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <FileText className="h-3.5 w-3.5" />}
-              </Button>
-              </TooltipTrigger>
-              <TooltipContent>{row.original.invoice ? 'Invoice raised' : 'Create invoice'}</TooltipContent>
-            </Tooltip>
+          <div className="flex items-center justify-end gap-1">
+            <Button variant="outline" size="sm" onClick={() => setViewOrder(row.original)}>View</Button>
             <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button variant="ghost" size="icon-sm">
@@ -974,6 +968,11 @@ export default function SalesOrdersPage() {
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               <DropdownMenuLabel className="text-xs text-muted-foreground">More actions</DropdownMenuLabel>
+              <DropdownMenuItem onClick={() => startEdit(row.original)}><Pencil className="h-3.5 w-3.5" /> Edit order</DropdownMenuItem>
+              <DropdownMenuItem onClick={() => duplicateOrder(row.original)}><Copy className="h-3.5 w-3.5" /> Duplicate as new order</DropdownMenuItem>
+              <DropdownMenuItem disabled={Boolean(row.original.invoice) || invoiceSavingId === row.original.id} onClick={() => createInvoiceFor(row.original)}>
+                <FileText className="h-3.5 w-3.5" /> {row.original.invoice ? 'Invoice raised' : 'Create invoice'}
+              </DropdownMenuItem>
               <DropdownMenuItem onClick={() => viewOnShopify(row.original)}>
                 <ExternalLink className="h-3.5 w-3.5" /> View on Shopify
               </DropdownMenuItem>
@@ -992,7 +991,6 @@ export default function SalesOrdersPage() {
               <DropdownMenuItem className="text-red-600 dark:text-red-400 focus:text-red-600 dark:text-red-400" onClick={() => cancelOrder(row.original)}>Cancel Order</DropdownMenuItem>
             </DropdownMenuContent>
             </DropdownMenu>
-            </TooltipProvider>
           </div>
         ),
       },
@@ -1515,7 +1513,7 @@ export default function SalesOrdersPage() {
     <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-6 lg:px-7">
       <PageHeader
         title="Sales Orders"
-        subtitle="Shopify orders imported into the ERP — tracked through confirmation, fulfillment and invoicing."
+        subtitle="Track confirmation, fulfilment and invoicing."
         actions={
           <>
             <Button variant="outline" size="sm" onClick={() => exportTable('sales-orders.csv', columns, filtered)}>
@@ -1525,6 +1523,7 @@ export default function SalesOrdersPage() {
               {syncingOrders ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
               {syncingOrders ? 'Syncing...' : 'Sync Orders'}
             </Button>
+            {lastSyncedAt ? <span className="self-center text-xs text-muted-foreground">last synced {formatDateTime(lastSyncedAt)}</span> : null}
             <Button variant="outline" size="sm" onClick={repairPii} disabled={syncingOrders}>
               <UserRoundCheck className="h-3.5 w-3.5" /> Repair customer info
             </Button>
@@ -1533,6 +1532,15 @@ export default function SalesOrdersPage() {
             </Button>
           </>
         }
+      />
+
+      <SalesKpiStrip
+        items={[
+          { label: 'Orders', value: String(orderKpis.count) },
+          { label: 'Awaiting fulfilment', value: String(orderKpis.awaiting) },
+          { label: 'Delivery due today', value: String(orderKpis.dueToday) },
+          { label: 'Advance received', value: formatCurrency(orderKpis.advance, { decimals: true }) },
+        ]}
       />
 
       {syncMsg ? (
@@ -1563,7 +1571,7 @@ export default function SalesOrdersPage() {
             <div className="relative min-w-[240px] flex-1">
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
-                placeholder="Search order ID, customer..."
+                placeholder="Search name, phone, number"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 className="pl-9"
@@ -1571,7 +1579,17 @@ export default function SalesOrdersPage() {
             </div>
             <Select
               options={[
-                { value: '', label: 'All Status' },
+                { value: '', label: 'Date range' },
+                { value: 'month', label: 'This month' },
+                { value: '30d', label: 'Last 30 days' },
+              ]}
+              value={dateRange}
+              onValueChange={(value) => setDateRange(value as DateRangeFilter)}
+              className="w-[140px]"
+            />
+            <Select
+              options={[
+                { value: '', label: 'Status' },
                 { value: 'imported', label: 'Imported' },
                 { value: 'confirmed', label: 'Confirmed' },
                 { value: 'processing', label: 'Processing' },
@@ -1582,11 +1600,31 @@ export default function SalesOrdersPage() {
               ]}
               value={status}
               onValueChange={setStatus}
-              className="w-[150px]"
+              className="w-[130px]"
             />
-            <div className="ml-auto text-xs text-muted-foreground">
-              <span className="font-semibold text-foreground">{filtered.length}</span> of {orders.length} orders
-            </div>
+            <Select
+              options={[
+                { value: '', label: 'Fulfilment' },
+                { value: 'unfulfilled', label: 'Unfulfilled' },
+                { value: 'partial', label: 'Partial' },
+                { value: 'processing', label: 'Processing' },
+                { value: 'fulfilled', label: 'Fulfilled' },
+                { value: 'returned', label: 'Returned' },
+              ]}
+              value={fulfillmentFilter}
+              onValueChange={setFulfillmentFilter}
+              className="w-[140px]"
+            />
+            <Select
+              options={[
+                { value: '', label: 'Source' },
+                { value: 'Shopify', label: 'Shopify' },
+                { value: 'Manual', label: 'Manual' },
+              ]}
+              value={sourceFilter}
+              onValueChange={setSourceFilter}
+              className="w-[120px]"
+            />
           </div>
 
           {selectedOrders.length > 0 && (
@@ -1640,8 +1678,11 @@ export default function SalesOrdersPage() {
             loading={loading}
             columnVisibility={colVis}
             onColumnVisibilityChange={handleColVis}
+            headClassName={salesTableHeadClass}
+            cellClassName={salesTableCellClass}
             emptyMessage="No orders match your filters"
           />
+          <p className="text-[11px] text-muted-foreground">Click a row to open a side panel: line photos, log, weight, courier tracking and status history.</p>
         </CardContent>
       </Card>
 

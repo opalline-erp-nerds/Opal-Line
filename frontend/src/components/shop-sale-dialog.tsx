@@ -604,24 +604,24 @@ export function ShopSaleDialog({
             ) : null}
           </div>
           {scanNote ? <p className="text-xs text-muted-foreground">{scanNote}</p> : null}
-          <div className="max-h-[120px] overflow-auto">
-            <table className="w-full text-xs">
+          <div className="max-h-[220px] overflow-auto">
+            <table className="w-full text-sm">
               <thead className="text-muted-foreground">
                 <tr>
                   <th className="pb-1 text-left font-medium">Product</th>
-                  <th className="w-14 pb-1 text-left font-medium">Qty</th>
-                  <th className="w-16 pb-1 text-left font-medium">Wt/pc</th>
-                  <th className="w-16 pb-1 text-left font-medium">Total g</th>
-                  <th className="w-16 pb-1 text-left font-medium">Making/g</th>
-                  <th className="w-24 pb-1 text-left font-medium">HUID</th>
-                  <th className="w-24 pb-1 text-right font-medium">Amount</th>
+                  <th className="w-20 pb-1 text-left font-medium">Qty</th>
+                  <th className="w-28 pb-1 text-left font-medium">Wt/pc</th>
+                  <th className="w-28 pb-1 text-left font-medium">Total g</th>
+                  <th className="w-28 pb-1 text-left font-medium">Making/g</th>
+                  <th className="w-28 pb-1 text-left font-medium">HUID</th>
+                  <th className="w-32 pb-1 text-right font-medium">Amount</th>
                   <th className="w-8" />
                 </tr>
               </thead>
               <tbody>
                 {lines.map((li) => (
                   <tr key={li.key}>
-                    <td className="py-0.5 pr-1">
+                    <td className="py-1 pr-1.5">
                       <SearchableSelect
                         options={productOptions}
                         value={li.productId ? sellableItemValue({ productId: li.productId, variantId: li.variantId ?? null }) : ''}
@@ -634,12 +634,12 @@ export function ShopSaleDialog({
                       />
                       {(stockErrors[li.key] || liveStockErrors[li.key]) ? <p className="text-[11px] text-red-600">{stockErrors[li.key] || liveStockErrors[li.key]}</p> : null}
                     </td>
-                    <td className="py-0.5 pr-1"><Input className="h-8" type="number" min={1} value={li.qty} onChange={(e) => patchLine(li.key, { qty: Math.max(1, Number(e.target.value) || 1) })} /></td>
-                    <td className="py-0.5 pr-1"><Input className="h-8" type="number" value={li.netWeight ?? ''} onChange={(e) => patchLine(li.key, { netWeight: e.target.value === '' ? undefined : Number(e.target.value) })} /></td>
-                    <td className="py-0.5 pr-1"><Input className="h-8" type="number" value={li.totalWeight ?? ''} onChange={(e) => patchLine(li.key, { totalWeight: e.target.value === '' ? null : Number(e.target.value) })} /></td>
-                    <td className="py-0.5 pr-1"><Input className="h-8" type="number" value={li.makingCharge ?? ''} onChange={(e) => patchLine(li.key, { makingCharge: e.target.value === '' ? undefined : Number(e.target.value) })} /></td>
-                    <td className="py-0.5 pr-1"><Input className="h-8" value={li.huid} onChange={(e) => patchLine(li.key, { huid: e.target.value })} /></td>
-                    <td className="py-0.5 text-right font-medium">{formatCurrency(lineAmount(li, silverRate), { decimals: true })}</td>
+                    <td className="py-1 pr-1.5"><Input className="h-9 px-2 text-sm tabular-nums" type="number" min={1} value={li.qty} onChange={(e) => patchLine(li.key, { qty: Math.max(1, Number(e.target.value) || 1) })} /></td>
+                    <td className="py-1 pr-1.5"><Input className="h-9 bg-muted/40 px-2 text-sm tabular-nums" readOnly tabIndex={-1} value={li.netWeight != null ? String(Math.round(li.netWeight * 1000) / 1000) : ''} aria-label="Weight per piece from the product" /></td>
+                    <td className="py-1 pr-1.5"><Input className="h-9 bg-muted/40 px-2 text-sm tabular-nums" readOnly tabIndex={-1} value={li.totalWeight != null ? String(Math.round(li.totalWeight * 1000) / 1000) : ''} aria-label="Total weight from the product" /></td>
+                    <td className="py-1 pr-1.5"><Input className="h-9 bg-muted/40 px-2 text-sm tabular-nums" readOnly tabIndex={-1} value={li.makingCharge ?? ''} aria-label="Making charge from the product" /></td>
+                    <td className="py-1 pr-1.5"><Input className="h-9 px-2 text-sm" value={li.huid} onChange={(e) => patchLine(li.key, { huid: e.target.value })} /></td>
+                    <td className="py-1 text-right text-sm font-medium tabular-nums">{formatCurrency(lineAmount(li, silverRate), { decimals: true })}</td>
                     <td><button type="button" className="p-1 text-muted-foreground" onClick={() => setLines((prev) => prev.length === 1 ? [emptyLine()] : prev.filter((x) => x.key !== li.key))}><Trash2 className="h-3.5 w-3.5" /></button></td>
                   </tr>
                 ))}
