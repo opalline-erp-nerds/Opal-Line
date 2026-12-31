@@ -287,6 +287,7 @@ export const backupApi = {
       showSku?: boolean
       showCategory?: boolean
       brandName?: string
+      fontScale?: number
     },
   ): Promise<string> => {
     const text = await requestText('/db/products/labels/zpl', {

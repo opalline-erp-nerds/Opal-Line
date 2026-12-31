@@ -542,6 +542,32 @@ test('print sheets use exact physical page, grid and label dimensions', () => {
   assert.ok(letter.includes('width:215.9mm;height:279.4mm'), 'Letter page box')
 })
 
+test('reference label text size follows the text size setting', () => {
+  const fieldFonts = (html: string) => [...html.matchAll(/top:([0-9.]+)mm;font-size:([0-9.]+)mm/g)].map((m) => ({
+    top: Number(m[1]),
+    font: Number(m[2]),
+  }))
+  const sizeOf = (html: string) => fieldFonts(html)[0]?.font ?? 0
+
+  const slim = configFromPreset('label-50x10')
+  const base = buildLabelSheet([product], slim, { paper: 'label' }).html
+  const smaller = buildLabelSheet([product], { ...slim, fontScale: 0.7 }, { paper: 'label' }).html
+  const larger = buildLabelSheet([product], { ...slim, fontScale: 1.5 }, { paper: 'label' }).html
+  assert.ok(sizeOf(smaller) < sizeOf(base), 'smaller text size draws smaller type')
+  assert.ok(sizeOf(larger) > sizeOf(base), 'larger text size draws bigger type')
+
+  const grown = fieldFonts(larger)
+  assert.ok(grown.length >= 4, 'slim label still prints its four lines')
+  const code = grown[2]
+  const rate = grown[3]
+  assert.ok(rate.top >= code.top + code.font * 0.718 - 0.05, 'enlarged rate stays below the SKU baseline')
+
+  const tall = configFromPreset('label-50x40')
+  const tallBase = buildLabelSheet([product], tall, { paper: 'label' }).html
+  const tallLarger = buildLabelSheet([product], { ...tall, fontScale: 1.5 }, { paper: 'label' }).html
+  assert.ok(sizeOf(tallLarger) > sizeOf(tallBase) * 1.4, 'taller labels can use the full text-size range')
+})
+
 test('reference labels print borderless; the legacy layout keeps the border toggle', () => {
   const design = buildLabelSheet(
     [product],

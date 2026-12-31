@@ -337,3 +337,15 @@ test('each fallback visibility flag hides only its own field', () => {
     assert.ok(zpl!.includes('^FH\\^FDOL-RNG-001^FS'), `${flag}=false keeps barcode payload`)
   }
 })
+
+test('ZPL text height follows the text size setting', () => {
+  const heightOf = (zpl: string | null) => {
+    const match = zpl?.match(/\^A0N,(\d+),/)
+    return match ? Number(match[1]) : 0
+  }
+  const base = zplLabel(product, zplOptionsForPreset('label-50x40'))
+  const smaller = zplLabel(product, zplOptionsForPreset('label-50x40', { fontScale: 0.7 }))
+  const larger = zplLabel(product, zplOptionsForPreset('label-50x40', { fontScale: 1.5 }))
+  assert.ok(heightOf(smaller) < heightOf(base), 'smaller text size lowers ZPL cap height')
+  assert.ok(heightOf(larger) > heightOf(base), 'larger text size raises ZPL cap height')
+})
