@@ -506,6 +506,7 @@ export default function ProductFormPage() {
   const skuRequest = useRef(0)
   const salesMarginTyped = useRef(false)
   const mrpMarginTyped = useRef(false)
+  const marginInputs = useRef<{ selling: number | null; cost: number | null; mrp: number | null } | null>(null)
   // True after the user types a selling price. Cleared when net weight, silver rate or making charge changes.
   const sellingPriceTyped = useRef(false)
   const formBodyRef = useRef<HTMLDivElement>(null)
@@ -1182,28 +1183,33 @@ export default function ProductFormPage() {
   const avgPurCost = pricingMoneyText(pricing.avgPurchaseCost)
   const pricingSelling = num(pieceRateOn ? pieceRate : form.salesRate)
   const avgCostValue = pricing.avgPurchaseCost
+  const pricingMrp = num(form.mrp)
   const calcSalesMargin =
     avgCostValue != null && pricingSelling != null && pricingSelling > 0
       ? String(Math.round(((pricingSelling - avgCostValue) / pricingSelling) * 10000) / 100)
       : ''
   const calcMrpMargin = pricingPercentText(pricing.mrpMargin)
 
-  const recalcMargins = (targets: { sales?: boolean; mrp?: boolean }) => {
-    const fillSales = Boolean(targets.sales) && !salesMarginTyped.current
-    const fillMrp = Boolean(targets.mrp) && !mrpMarginTyped.current
-    if (!fillSales && !fillMrp) return
-    setForm((current) => ({
-      ...current,
-      ...(fillSales ? { salesMargin: calcSalesMargin } : {}),
-      ...(fillMrp ? { mrpMargin: calcMrpMargin } : {}),
-    }))
-  }
-
-  const onPricingKeyDown =
-    (targets: { sales?: boolean; mrp?: boolean }) =>
-    (event: ReactKeyboardEvent<HTMLInputElement>) => {
-      if (event.key === 'Enter') recalcMargins(targets)
+  // Fill each margin as soon as its inputs change. A margin the user typed
+  // stays until Selling price, Avg pur cost or M.R.P changes again.
+  useEffect(() => {
+    const prev = marginInputs.current
+    if (prev) {
+      if (prev.selling !== pricingSelling) {
+        salesMarginTyped.current = false
+        mrpMarginTyped.current = false
+      }
+      if (prev.cost !== avgCostValue) salesMarginTyped.current = false
+      if (prev.mrp !== pricingMrp) mrpMarginTyped.current = false
     }
+    marginInputs.current = { selling: pricingSelling, cost: avgCostValue, mrp: pricingMrp }
+    setForm((current) => {
+      const salesMargin = salesMarginTyped.current ? current.salesMargin : calcSalesMargin
+      const mrpMargin = mrpMarginTyped.current ? current.mrpMargin : calcMrpMargin
+      if (salesMargin === current.salesMargin && mrpMargin === current.mrpMargin) return current
+      return { ...current, salesMargin, mrpMargin }
+    })
+  }, [pricingSelling, avgCostValue, pricingMrp, calcSalesMargin, calcMrpMargin])
 
   // Fill selling price when net weight, silver rate, making charge or GST changes.
   // A price the user typed stays until one of those inputs changes again.
@@ -1531,13 +1537,13 @@ export default function ProductFormPage() {
               <Field label="GST % *">
                 <div data-enter-field="gst" className="relative">
                   <IconSlot icon={Percent} />
-                  <Input type="number" step="0.1" min="0" max="100" value={form.tax} onChange={(e) => set('tax', e.target.value)} onKeyDown={onPricingKeyDown({ sales: true })} placeholder="Enter GST %" aria-label="GST" className={CONTROL} />
+                  <Input type="number" step="0.1" min="0" max="100" value={form.tax} onChange={(e) => set('tax', e.target.value)} placeholder="Enter GST %" aria-label="GST" className={CONTROL} />
                 </div>
               </Field>
               <Field label="Pur base cost *">
                 <div data-enter-field="purBaseCost" className="relative">
                   <IconSlot icon={Calculator} />
-                  <Input type="number" step="0.01" min="0" value={form.purBaseCost} onChange={(e) => set('purBaseCost', e.target.value)} onKeyDown={onPricingKeyDown({ sales: true })} placeholder="Enter pur base cost" aria-label="Pur base cost" className={CONTROL} />
+                  <Input type="number" step="0.01" min="0" value={form.purBaseCost} onChange={(e) => set('purBaseCost', e.target.value)} placeholder="Enter pur base cost" aria-label="Pur base cost" className={CONTROL} />
                 </div>
               </Field>
               <Field label="Avg pur cost *">
@@ -1548,7 +1554,6 @@ export default function ProductFormPage() {
                     value={avgPurCost}
                     placeholder="Enter avg pur cost"
                     aria-label="Avg pur cost"
-                    onKeyDown={onPricingKeyDown({ sales: true })}
                     title="Purchase cost including GST only when Charge on tax is on"
                     className={CONTROL}
                   />
@@ -1568,7 +1573,6 @@ export default function ProductFormPage() {
                       mrpMarginTyped.current = false
                       set('salesRate', e.target.value)
                     }}
-                    onKeyDown={onPricingKeyDown({ sales: true })}
                     readOnly={pieceRateOn}
                     title={pieceRateOn ? 'Piece rate product uses the piece rate as the selling price' : undefined}
                     placeholder={!pieceRateOn && (!form.nettWeight.trim() || !form.silverRate.trim()) ? '—' : 'Enter selling price'}
@@ -1586,7 +1590,7 @@ export default function ProductFormPage() {
                       salesMarginTyped.current = true
                       set('salesMargin', e.target.value)
                     }}
-                    placeholder="Enter sales margin %"
+                    placeholder={!form.salesMargin && avgCostValue == null ? '—' : 'Enter sales margin %'}
                     aria-label="Sales margin"
                     title="Sales margin % = (Selling price − Avg pur cost) ÷ Selling price × 100"
                     className={CONTROL}
@@ -1599,7 +1603,7 @@ export default function ProductFormPage() {
                   <Input type="number" step="0.01" min="0" value={form.mrp} onChange={(e) => {
                       mrpMarginTyped.current = false
                       set('mrp', e.target.value)
-                    }} onKeyDown={onPricingKeyDown({ mrp: true })} placeholder="Enter M.R.P" aria-label="MRP" className={CONTROL} />
+                    }} placeholder="Enter M.R.P" aria-label="MRP" className={CONTROL} />
                 </div>
               </Field>
               <Field label="M.R.P margin % *">

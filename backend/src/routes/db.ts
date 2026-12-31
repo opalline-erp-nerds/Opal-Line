@@ -1268,7 +1268,12 @@ dbRouter.get('/inventory/stock-anomalies', requirePermission('inventory', 'view'
       })
     }
 
-    const attributedUnits = [...variantLedgerByVariant.values()].reduce((sum, v) => sum + v, 0)
+    // Attributed means variant balances owned by an existing product. An orphan
+    // row that still carries a variant id is reported only under `orphaned`, so
+    // attributed + unattributed + product-level + orphaned equals the ledger.
+    const attributedUnits = levelRows
+      .filter((r) => r.variantId && productById.has(r.productId))
+      .reduce((sum, r) => sum + Math.floor(Number(r.qty ?? 0)), 0)
     const unattributedUnits = unattributed.reduce((sum, r) => sum + Number(r.qty), 0)
     const productLevelUnits = productLevel.reduce((sum, r) => sum + Number(r.qty), 0)
 
@@ -1469,6 +1474,10 @@ dbRouter.post('/inventory/stock-count', requirePermission('inventory', 'edit'), 
 
     let applied = 0
     for (const c of rows) {
+      // The row key the page uses: product id, or product::variant for a
+      // variant row. Failed rows are reported under this key so the page can
+      // keep exactly those rows on the sheet.
+      const rowKey = c.variantId ? `${c.id}::${c.variantId}` : c.id
       try {
         const [product] = await db!
           .select({ id: s.products.id, sku: s.products.sku })
@@ -1476,7 +1485,7 @@ dbRouter.post('/inventory/stock-count', requirePermission('inventory', 'edit'), 
           .where(eq(s.products.id, c.id))
           .limit(1)
         if (!product) {
-          errors.push(`${c.id}: product not found`)
+          errors.push(`${rowKey}: product not found`)
           continue
         }
         // What is on hand AT the counted location: for a variant count, that
@@ -1509,7 +1518,7 @@ dbRouter.post('/inventory/stock-count', requirePermission('inventory', 'edit'), 
         })
         applied++
       } catch (err) {
-        errors.push(`${c.id}: ${err instanceof Error ? err.message : 'update failed'}`)
+        errors.push(`${rowKey}: ${err instanceof Error ? err.message : 'update failed'}`)
       }
     }
     // Optional round-trip: push the (already-applied) local stock to Shopify so

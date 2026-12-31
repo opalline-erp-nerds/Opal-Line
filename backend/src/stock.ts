@@ -32,7 +32,7 @@ export type MovementType =
   | 'manual'
 
 export const DEFAULT_LOCATION_ID = 'LOC-DEFAULT'
-export const DEFAULT_LOCATION_NAME = 'Main Store'
+export const DEFAULT_LOCATION_NAME = 'Main Store - Colaba (Default)'
 
 export type Tx = Parameters<Parameters<NonNullable<typeof db>['transaction']>[0]>[0]
 type Client = Tx | NonNullable<typeof db>

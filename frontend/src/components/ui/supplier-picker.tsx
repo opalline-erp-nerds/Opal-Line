@@ -10,7 +10,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { SupplierDialog, type SupplierFormPayload } from '@/components/supplier-dialog'
-import { dbApi } from '@/lib/api'
+import { dbApi, formatApiError } from '@/lib/api'
 import type { Supplier } from '@/types'
 
 export interface SupplierPickerProps {
@@ -93,7 +93,7 @@ export function SupplierPicker({
       setDialogOpen(false)
       setOpen(false)
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Failed to add supplier')
+      setError(formatApiError(e, 'Could not add the supplier'))
     } finally {
       setSaving(false)
     }

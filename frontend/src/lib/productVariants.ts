@@ -87,6 +87,19 @@ export function independentVariantPrice(
   return Math.round((r + m) * w * (1 + g / 100) * 100) / 100
 }
 
+/** Variant's own price without GST: (silver rate + making charge) × weight. */
+export function variantPriceExGst(
+  weight: number | null | undefined,
+  makingCharge: number | null | undefined,
+  silverRate: number | null | undefined,
+): number | null {
+  const w = Number(weight)
+  const m = Number(makingCharge ?? 0)
+  const r = Number(silverRate)
+  if (![w, m, r].every(Number.isFinite) || w <= 0 || r <= 0) return null
+  return Math.round((r + m) * w * 100) / 100
+}
+
 /** The product's variants, normalized; empty when the product is flat. */
 export function productVariants(product: Pick<Product, 'variants'> | null | undefined): ProductVariant[] {
   const raw = product?.variants

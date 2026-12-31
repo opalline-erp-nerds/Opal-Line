@@ -7,7 +7,7 @@ import { computeInputGst, computeTcs, netPayable } from '../gst'
 import { splitGstEvenly } from '../invoiceTotals'
 import { expectedInvoiceGst, gstr1ExportSummary, hsnGstBreakup, reportTaxableValue } from '../gstReports'
 import { getLockoutPolicy } from './auth'
-import { computeUserPermissions } from '../rbac'
+import { computeUserPermissions, requirePermission } from '../rbac'
 import { routeParam } from '../lib/routeParams'
 import { resolveDashboardRange, enumerateBuckets, type DashboardRange } from '../lib/dashboardRange'
 import { DEFAULT_REORDER_LEVEL, lowStockWhere } from '../lib/lowStock'
@@ -2121,7 +2121,7 @@ dashboardRouter.get('/dashboard/silver-history', async (req, res) => {
   }
 })
 
-dashboardRouter.get('/dashboard/low-stock', async (_req, res) => {
+dashboardRouter.get('/dashboard/low-stock', requirePermission('inventory', 'view'), async (_req, res) => {
   if (!requireDb(res)) return
   try {
     // Out-of-stock (0) sorts first with `stock asc`; NULL reorder levels fall
@@ -3239,7 +3239,7 @@ dashboardRouter.get('/dashboard/profit', async (req, res) => {
   }
 })
 
-dashboardRouter.get('/dashboard/stock-categories', async (_req, res) => {
+dashboardRouter.get('/dashboard/stock-categories', requirePermission('inventory', 'view'), async (_req, res) => {
   if (!requireDb(res)) return
   try {
     const rows = await db!
@@ -3579,13 +3579,15 @@ dashboardRouter.get('/dashboard/stock-running', async (_req, res) => {
     })
 
     results.sort((a, b) => b.avgDailySales - a.avgDailySales)
-    const top50 = results.slice(0, 50)
 
-    const highDemand = top50.filter((p) => p.demandLevel === 'high').length
-    const mediumDemand = top50.filter((p) => p.demandLevel === 'medium').length
-    const atRisk = top50.filter((p) => p.avgDailySales > 0 && p.daysOfStock <= 7).length
-    const totalStockValue = round2(top50.reduce((a, p) => a + p.stockValue, 0))
-    const totalStockValueAtCost = round2(top50.reduce((a, p) => a + p.stockValueAtCost, 0))
+    // Summary figures cover the whole catalogue, so "Products Analyzed" and
+    // "Inventory Value at Cost" agree with Stock Overview and Stock Locations.
+    // The page's own chart trims to its top 10.
+    const highDemand = results.filter((p) => p.demandLevel === 'high').length
+    const mediumDemand = results.filter((p) => p.demandLevel === 'medium').length
+    const atRisk = results.filter((p) => p.avgDailySales > 0 && p.daysOfStock > 0 && p.daysOfStock <= 7).length
+    const totalStockValue = round2(results.reduce((a, p) => a + p.stockValue, 0))
+    const totalStockValueAtCost = round2(results.reduce((a, p) => a + p.stockValueAtCost, 0))
     const totalPotentialMargin = round2(totalStockValue - totalStockValueAtCost)
 
     res.setHeader('Cache-Control', 'no-store')
@@ -3604,24 +3606,28 @@ dashboardRouter.get('/dashboard/stock-running', async (_req, res) => {
     // label — the report shows the same fallback the rest of the inventory
     // module uses, and an unknown type rather than a guessed 'store'.
     const UNAVAILABLE = 'Location unavailable'
-    const acc = new Map<string, { name: string; type: string; city: string | null; products: number; quantity: number; valueAtCost: number; valueAtRetail: number }>()
+    const acc = new Map<string, { name: string; type: string; city: string | null; productIds: Set<string>; quantity: number; valueAtCost: number; valueAtRetail: number }>()
     for (const lv of levels) {
+      // A balance whose product row is gone is orphaned evidence. Stock
+      // Locations and Stock Overview leave it out of product totals, so this
+      // breakdown leaves it out too (Stock Count reconciliation reports it).
       const product = byProductId.get(lv.productId)
+      if (!product) continue
       const qty = num(lv.qty)
       const meta = locationMeta.get(lv.locationId)
       const cur = acc.get(lv.locationId) ?? {
         name: meta?.name ?? UNAVAILABLE,
         type: meta?.type ?? '',
         city: meta?.city ?? null,
-        products: 0,
+        productIds: new Set<string>(),
         quantity: 0,
         valueAtCost: 0,
         valueAtRetail: 0,
       }
-      if (qty > 0) cur.products += 1
+      cur.productIds.add(product.id)
       cur.quantity += qty
-      cur.valueAtCost += qty * num(product?.costPrice)
-      cur.valueAtRetail += qty * num(product?.sellingPrice)
+      cur.valueAtCost += qty * num(product.costPrice)
+      cur.valueAtRetail += qty * num(product.sellingPrice)
       acc.set(lv.locationId, cur)
     }
     const byLocation = [...acc.entries()]
@@ -3633,7 +3639,7 @@ dashboardRouter.get('/dashboard/stock-running', async (_req, res) => {
           name: v.name,
           type: v.type,
           city: v.city,
-          products: v.products,
+          products: v.productIds.size,
           quantity: v.quantity,
           valueAtCost,
           valueAtRetail,
@@ -3644,10 +3650,10 @@ dashboardRouter.get('/dashboard/stock-running', async (_req, res) => {
       .sort((a, b) => b.valueAtCost - a.valueAtCost)
 
     res.json({
-      products: top50,
+      products: results,
       byLocation,
       summary: {
-        totalProducts: top50.length,
+        totalProducts: results.length,
         highDemand,
         mediumDemand,
         atRisk,
