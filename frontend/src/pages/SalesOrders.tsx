@@ -66,7 +66,7 @@ import { exportTable } from '@/lib/export'
 import type { Customer, Customer360, InventoryLocation, OrderEvent, OrderFullDetail, OrderStatus, Product, ProductVariant, SalesOrder } from '@/types'
 import { cn } from '@/lib/utils'
 import { formatCurrency, formatDate, formatDateTime, formatWeight, todayIST } from '@/lib/format'
-import { perUnitLinePrice, orderLinesTotal, orderLinePriceBreakdown } from '@/lib/orderPricing'
+import { perUnitLinePrice, orderLinesTotal } from '@/lib/orderPricing'
 import { additiveVariantSalePrice } from '@/lib/variantSalePricing'
 
 const statusMeta: Record<OrderStatus, { label: string; variant: 'success' | 'warning' | 'danger' | 'muted' | 'info' | 'brand' }> = {
@@ -734,8 +734,9 @@ export default function SalesOrdersPage() {
   /**
    * Saved line items → editable rows. The weight snapshotted on the line wins;
    * older lines fall back to the catalogue (SKU match, variant SKUs included)
-   * so their weight per piece and making charge still show. productId stays
-   * empty exactly as before — re-selecting a product remains an explicit act.
+   * so their weight per piece and making charge still show. Catalogue identity
+   * is restored from the saved product/variant ids, then from the SKU, so the
+   * Product field shows the name instead of an empty picker.
    */
   const mapSavedLines = useCallback(
     (o: SalesOrder): OrderLineItem[] => {
@@ -743,14 +744,25 @@ export default function SalesOrdersPage() {
       return o.lineItems.map((li) => {
         const sku = li.sku ?? ''
         const product =
+          (li.productId ? products.find((p) => p.id === li.productId) : undefined) ??
           products.find((p) => p.sku === sku) ??
           products.find((p) => productVariants(p).some((v) => v.sku === sku))
+        const variant =
+          (li.variantId && product
+            ? productVariants(product).find((v) => v.id === li.variantId)
+            : undefined) ??
+          (product ? productVariants(product).find((v) => v.sku === sku) : undefined)
         const weightPerPiece = positiveOrNull(li.netWeight) ?? positiveOrNull(product?.netWeight)
         const makingCharge = finiteOrNull(li.makingCharge) ?? finiteOrNull(product?.makingCharge)
+        const title =
+          li.title ||
+          (variant && product ? `${product.name} — ${variant.name}` : product?.name) ||
+          sku
         return {
           key: crypto.randomUUID(),
-          productId: '',
-          title: li.title,
+          productId: product?.id ?? li.productId ?? '',
+          variantId: variant?.id ?? li.variantId ?? null,
+          title,
           sku,
           qty: li.quantity,
           price: li.price,
@@ -1058,18 +1070,29 @@ export default function SalesOrdersPage() {
   const productOptions = useMemo(() => {
     const options = sellableItemOptions(sellables)
     for (const li of lineItems) {
-      if (!li.productId) continue
-      const value = sellableItemValue({ productId: li.productId, variantId: li.variantId ?? null })
-      if (options.some((o) => o.value === value)) continue
-      const p = products.find((x) => x.id === li.productId)
-      if (p) {
-        options.push({
-          value,
-          label: p.name,
-          subtitle: p.sku || undefined,
-          keywords: [p.sku, p.name].filter(Boolean).join(' '),
-        })
+      if (li.productId) {
+        const value = sellableItemValue({ productId: li.productId, variantId: li.variantId ?? null })
+        if (options.some((o) => o.value === value)) continue
+        const p = products.find((x) => x.id === li.productId)
+        if (p) {
+          options.push({
+            value,
+            label: p.name,
+            subtitle: p.sku || undefined,
+            keywords: [p.sku, p.name].filter(Boolean).join(' '),
+          })
+        }
+        continue
       }
+      if (!li.title && !li.sku) continue
+      const value = `saved:${li.key}`
+      if (options.some((o) => o.value === value)) continue
+      options.push({
+        value,
+        label: li.title || li.sku,
+        subtitle: li.sku || undefined,
+        keywords: [li.sku, li.title].filter(Boolean).join(' '),
+      })
     }
     options.push({
       value: NEW_PRODUCT,
@@ -1708,7 +1731,7 @@ export default function SalesOrdersPage() {
           if (!open && custEditOpen) return
           setDialogOpen(open)
         }}
-        size="lg"
+        size="xl"
         isDirty={dialogOpen && snapshotForm() !== formBaseline}
         title={editing ? `Edit Order ${editing.shopifyId}` : 'Create Manual Order'}
         description={
@@ -1716,6 +1739,7 @@ export default function SalesOrdersPage() {
             ? 'Update the order in the ERP. If syncing is on, Shopify is updated with the note, email and shipping address.'
             : 'Create an order in the ERP and push it to Shopify. The order is created on Shopify with the same payment status you select below.'
         }
+        bodyClassName="px-4 py-3 sm:px-5"
         footer={
           created ? (
             <Button onClick={() => setDialogOpen(false)}>Done</Button>
@@ -1781,7 +1805,7 @@ export default function SalesOrdersPage() {
             </div>
           ) : (
             <>
-              <div className="space-y-5">
+              <div className="space-y-3">
                 <div>
                   <div className="mb-2 flex items-center justify-between">
                     <Label className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Customer Details</Label>
@@ -1861,20 +1885,19 @@ export default function SalesOrdersPage() {
               </div>
 
               <div>
-                <div className="mb-2 flex items-center justify-between">
+                <div className="mb-1.5 flex items-center justify-between">
                   <Label className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Product Details</Label>
                   <Button variant="outline" size="sm" onClick={() => setLineItems((prev) => [...prev, emptyLine()])}>
                     <Plus className="h-3.5 w-3.5" /> Add Item
                   </Button>
                 </div>
-                {/* Silver rate indicator */}
                 {silverRateLoading ? (
-                  <div className="mb-2 flex items-center gap-2 text-xs text-muted-foreground">
+                  <div className="mb-1.5 flex items-center gap-2 text-xs text-muted-foreground">
                     <span className="animate-pulse">Loading current silver rate…</span>
                   </div>
                 ) : silverRate ? (
-                  <div className="mb-2 flex items-center justify-between text-xs">
-                    <span className="text-success-700">Current Silver Rate: ₹{silverRate.toFixed(2)}/g (from Silver Rate Management)</span>
+                  <div className="mb-1.5 flex items-center justify-between text-xs">
+                    <span className="text-success-700">Current Silver Rate: ₹{silverRate.toFixed(2)}/g</span>
                     <Button variant="ghost" size="icon-sm" onClick={() => {
                       setSilverRateLoading(true)
                       dbApi.getSilverRate()
@@ -1890,12 +1913,12 @@ export default function SalesOrdersPage() {
                     </Button>
                   </div>
                 ) : (
-                  <div className="mb-2 flex items-center gap-2 text-xs text-destructive">
+                  <div className="mb-1.5 flex items-center gap-2 text-xs text-destructive">
                     <span>Silver rate unavailable — prices will be calculated after fetching rate</span>
                   </div>
                 )}
                 {!editing ? (
-                  <div className="mb-3">
+                  <div className="mb-2">
                     <div className="flex items-end gap-2">
                       <div className="min-w-0 flex-1">
                         <Label className="text-xs text-muted-foreground">Scan QR / SKU</Label>
@@ -1913,47 +1936,41 @@ export default function SalesOrdersPage() {
                     </div>
                     {scanFeedback ? (
                       <p className={`mt-1.5 text-[11px] ${scanFeedback.ok ? 'text-success-700' : 'text-destructive'}`}>{scanFeedback.text}</p>
-                    ) : (
-                      <p className="mt-1.5 text-[11px] text-muted-foreground">Re-scanning an item increases its quantity.</p>
-                    )}
+                    ) : null}
                   </div>
                 ) : null}
-                  {editing ? (
-                    <p className="mb-2 text-[11px] text-muted-foreground">
-                      Saved line items load below with their original weight and price. Change a quantity or weight to recalculate, or leave them untouched to keep the current value.
-                    </p>
-                  ) : null}
                   <div className="space-y-2">
-                    {lineItems.map((li) => {
+                    {lineItems.map((li, idx) => {
                       const rowProduct = products.find((p) => p.id === li.productId)
                       const rowVariants = rowProduct ? variantOptions(rowProduct) : []
+                      const stockError = lineStockErrors[li.key]
+                      const productValue = li.productId
+                        ? sellableItemValue({ productId: li.productId, variantId: li.variantId ?? null })
+                        : li.title || li.sku
+                          ? `saved:${li.key}`
+                          : ''
                       return (
-                      <div key={li.key} className="flex items-end gap-2">
+                      <div key={li.key} className="rounded-lg border bg-muted/30 p-2">
+                        <div className="flex flex-nowrap items-end gap-2">
                         <div className="min-w-0 flex-1">
                           <Label className="text-xs text-muted-foreground">Product</Label>
                           <SearchableSelect
                             placeholder="Select product"
                             searchPlaceholder="Search name, SKU or variant…"
                             options={productOptions}
-                            value={
-                              li.productId
-                                ? sellableItemValue({ productId: li.productId, variantId: li.variantId ?? null })
-                                : ''
-                            }
+                            value={productValue}
                             onValueChange={(v) => {
-                              // Manual-entry escape hatch: open the shared
-                              // Add Product page in a new tab so the order
-                              // being written here is never lost.
                               if (v === NEW_PRODUCT) {
                                 window.open('/products/new', '_blank', 'noopener')
                                 return
                               }
+                              if (v.startsWith('saved:')) return
                               selectProduct(li.key, v)
                             }}
                            />
                         </div>
                         {rowVariants.length > 0 ? (
-                          <div className="w-36">
+                          <div className="w-32 shrink-0">
                             <Label className="text-xs text-muted-foreground">Variant</Label>
                             <SearchableSelect
                               placeholder="Select variant"
@@ -1964,86 +1981,8 @@ export default function SalesOrdersPage() {
                             />
                           </div>
                         ) : null}
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          className="mb-0.5 text-muted-foreground hover:text-red-600 dark:text-red-400"
-                          disabled={lineItems.length === 1}
-                          onClick={() => setLineItems((prev) => prev.filter((x) => x.key !== li.key))}
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </Button>
-                      </div>
-                      )
-                    })}
-                  </div>
-                </div>
-
-                <div>
-                  <div className="mb-2 flex items-center justify-between">
-                    <Label className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Weight & Pricing</Label>
-                    <span className="text-[11px] text-muted-foreground">Total Weight = Quantity × Weight Per Piece</span>
-                  </div>
-                  <div className="space-y-2">
-                    {lineItems.map((li, idx) => {
-                      const stockError = lineStockErrors[li.key]
-                      // A manually overridden total enters pricing as its per-unit
-                      // equivalent, so the breakdown always matches the line total.
-                      const effWeightPerPiece =
-                        li.qty > 0 && li.totalWeight != null && li.totalWeight > 0
-                          ? li.totalWeight / li.qty
-                          : li.netWeight ?? 0
-                      const makingCharge = li.makingCharge ?? 0
-                      const billableGrams =
-                        li.qty > 0 && li.totalWeight != null && li.totalWeight > 0
-                          ? li.totalWeight
-                          : effWeightPerPiece * li.qty
-                      // A Piece Rate line has no silver/making components to
-                      // break out: its fixed ₹/pc IS the calculation, and the
-                      // weight fields only record the physical item.
-                      const isPieceRate = Boolean(li.pieceRate && li.pieceRate > 0)
-                      const addOnPerPiece = li.priceAdjustment ?? 0
-                      // An add-on-only line (zero making charge) still has an
-                      // ex-GST variant add-on worth breaking out.
-                      const additive = li.additiveVariant
-                        ? additiveVariantSalePrice({
-                            silverRate,
-                            qty: li.qty,
-                            parentWeight: li.parentNetWeight,
-                            parentMaking: li.parentMakingCharge,
-                            variantWeight: li.variantNetWeight,
-                            variantMaking: li.variantMakingCharge,
-                          })
-                        : null
-                      const showBreakdown =
-                        Boolean(additive) ||
-                        (!isPieceRate && Boolean(silverRate && effWeightPerPiece > 0 && (makingCharge > 0 || addOnPerPiece > 0)))
-                      const breakdown = additive
-                        ? {
-                            silver: additive.silver,
-                            making: additive.making,
-                            addOn: 0,
-                            taxableAddOn: 0,
-                            taxable: additive.taxable,
-                            gst: additive.gst,
-                            total: additive.total,
-                          }
-                        : orderLinePriceBreakdown({
-                            silverRate,
-                            grams: billableGrams,
-                            makingCharge,
-                            priceAdjustment: addOnPerPiece,
-                            qty: li.qty,
-                            unitPrice: li.price,
-                          })
-                      return (
-                        <div key={li.key} className="rounded-lg border bg-muted/30 p-2.5">
-                          <p className="mb-2 truncate text-[11px] font-medium text-muted-foreground">
-                            {li.title || li.sku || 'Untitled line'}
-                          </p>
-                          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
-                            <div>
-                              <Label className="text-xs text-muted-foreground">Quantity</Label>
+                            <div className="w-[4.5rem] shrink-0">
+                              <Label className="text-xs text-muted-foreground">Qty</Label>
                               <Input
                                 type="number"
                                 min="1"
@@ -2059,12 +1998,9 @@ export default function SalesOrdersPage() {
                                 )}
                                 aria-invalid={stockError ? true : undefined}
                               />
-                              {stockError ? (
-                                <p className="mt-1 text-[11px] leading-snug text-red-600 dark:text-red-400">{stockError}</p>
-                              ) : null}
                             </div>
-                            <div>
-                              <Label className="text-xs text-muted-foreground">Weight Per Piece (g)</Label>
+                            <div className="w-[10.5rem] shrink-0">
+                              <Label className="text-xs text-muted-foreground">Wt / pc (g)</Label>
                               <Input
                                 type="number"
                                 min="0"
@@ -2075,8 +2011,8 @@ export default function SalesOrdersPage() {
                                 onChange={(e) => updateLineItem(li.key, { netWeight: parseNumberInput(e.target.value) })}
                               />
                             </div>
-                            <div>
-                              <Label className="text-xs text-muted-foreground">Total Weight (g)</Label>
+                            <div className="w-[7rem] shrink-0">
+                              <Label className="text-xs text-muted-foreground">Total wt (g)</Label>
                               <Input
                                 type="number"
                                 min="0"
@@ -2087,8 +2023,8 @@ export default function SalesOrdersPage() {
                                 onChange={(e) => updateLineItem(li.key, { totalWeight: parseNumberInput(e.target.value) })}
                               />
                             </div>
-                            <div>
-                              <Label className="text-xs text-muted-foreground">Making Charges (₹/g)</Label>
+                            <div className="w-[7rem] shrink-0">
+                              <Label className="text-xs text-muted-foreground">Making (₹/g)</Label>
                               <Input
                                 type="number"
                                 min="0"
@@ -2099,7 +2035,7 @@ export default function SalesOrdersPage() {
                                 onChange={(e) => updateLineItem(li.key, { makingCharge: parseNumberInput(e.target.value) })}
                               />
                             </div>
-                            <div>
+                            <div className="w-[7.25rem] shrink-0">
                               <Label className="text-xs text-muted-foreground">Unit Price (₹)</Label>
                               <Input
                                 type="number"
@@ -2109,49 +2045,33 @@ export default function SalesOrdersPage() {
                                 value={li.price}
                                 onChange={(e) => updateLineItem(li.key, { price: Number(e.target.value) })}
                               />
-                              {/* Price breakdown: the rate maths for a
-                                  weight-based line, the fixed ₹/pc for a
-                                  Piece Rate one (which never multiplies by
-                                  weight). */}
-                              {isPieceRate ? (
-                                <div className="mt-1 space-y-0.5 text-[10px] text-muted-foreground">
-                                  <div>
-                                    Fixed ₹{Number(li.pieceRate)}/pc × {li.qty} = ₹
-                                    {((Number(li.price) || 0) * (Number.isFinite(li.qty) ? li.qty : 0)).toFixed(2)}
-                                  </div>
-                                  <div className="font-medium text-foreground">
-                                    Total (incl. GST):{' '}
-                                    {formatCurrency((Number(li.price) || 0) * (Number.isFinite(li.qty) ? li.qty : 0))}
-                                  </div>
-                                </div>
-                              ) : showBreakdown ? (
-                                <div className="mt-1 space-y-0.5 text-[10px] text-muted-foreground">
-                                  <div>SKU: {li.sku || '—'}</div>
-                                  <div>Silver: {silverRate!.toFixed(2)} × {additive ? additive.weight : `${effWeightPerPiece} × ${li.qty}`} = ₹{breakdown.silver.toFixed(2)}</div>
-                                  <div>Making: {additive ? `₹${additive.making.toFixed(2)}` : `${makingCharge.toFixed(2)} × ${effWeightPerPiece} × ${li.qty} = ₹${breakdown.making.toFixed(2)}`}</div>
-                                  {breakdown.addOn > 0 ? (
-                                    <div>Add-on (ex-GST): ₹{breakdown.addOn.toFixed(2)} taxable</div>
-                                  ) : null}
-                                  <div>Subtotal: ₹{breakdown.taxable.toFixed(2)}</div>
-                                  <div>GST (3%): ₹{breakdown.gst.toFixed(2)}</div>
-                                  <div className="font-medium">Total: ₹{breakdown.total.toFixed(2)}</div>
-                                </div>
-                              ) : null}
                             </div>
-                            <div>
-                              <Label className="text-xs text-muted-foreground">Total Amount</Label>
+                            <div className="w-[6.5rem] shrink-0">
+                              <Label className="text-xs text-muted-foreground">Total</Label>
                               <div className="flex h-9 items-center text-sm font-semibold tabular-nums text-foreground">
                                 {formatCurrency(
                                   (Number.isFinite(li.price) ? li.price : 0) * (Number.isFinite(li.qty) ? li.qty : 0),
                                 )}
                               </div>
                             </div>
-                          </div>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          className="mb-0.5 shrink-0 text-muted-foreground hover:text-red-600 dark:text-red-400"
+                          disabled={lineItems.length === 1}
+                          onClick={() => setLineItems((prev) => prev.filter((x) => x.key !== li.key))}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </Button>
                         </div>
+                              {stockError ? (
+                                <p className="mt-1 text-[11px] leading-snug text-red-600 dark:text-red-400">{stockError}</p>
+                              ) : null}
+                      </div>
                       )
                     })}
                   </div>
-                  <div className="mt-2 flex items-center justify-between rounded-md bg-muted/50 px-3 py-2 text-xs">
+                  <div className="mt-2 flex items-center justify-between rounded-md bg-muted/50 px-3 py-1.5 text-xs">
                     <span className="text-muted-foreground">
                       Total weight: <b className="tabular-nums text-foreground">{roundWeight(totalWeight)} g</b>
                     </span>
@@ -2162,11 +2082,6 @@ export default function SalesOrdersPage() {
                       </b>
                     </span>
                   </div>
-                  <p className="mt-1.5 text-[11px] text-muted-foreground">
-                    Changing Quantity or Weight Per Piece recalculates Total Weight as Qty × Weight Per Piece. Editing
-                    Total Weight directly keeps your value until either changes. Products without a configured weight
-                    need the weight entered here.
-                  </p>
                 </div>
 
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">

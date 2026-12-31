@@ -670,6 +670,7 @@ async function labelRequestOptions(source: Record<string, unknown>) {
     showCategory: source.category !== 'false' && source.showCategory !== false,
     copies: copiesRaw == null ? 1 : Number(copiesRaw),
     page: source.page === 'letter' || source.pageSize === 'letter' ? 'letter' : (source.page === 'a4' ? 'a4' : undefined),
+    fontScale: source.fontScale == null ? 1 : Number(source.fontScale),
   })
   const brand = source.brandName
   if (typeof brand === 'string' && brand.trim()) opts.brand = brand.trim()
@@ -748,6 +749,7 @@ dbRouter.post('/products/labels/zpl', requireAnyPermission(['products', 'invento
       showName: req.body?.showName !== false && req.body?.name !== 'false',
       showSku: req.body?.showSku !== false && req.body?.sku !== 'false',
       showCategory: req.body?.showCategory !== false && req.body?.category !== 'false',
+      fontScale: req.body?.fontScale == null ? 1 : Number(req.body.fontScale),
       ...(brandName ? { brand: brandName } : {}),
     })
     const zpl = renderZpl(products, opts)
