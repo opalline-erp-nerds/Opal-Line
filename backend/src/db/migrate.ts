@@ -260,13 +260,10 @@ async function main() {
   await client.unsafe(`CREATE INDEX IF NOT EXISTS "stock_movements_date_idx" ON "stock_movements" ("date");`)
   await client.unsafe(`CREATE INDEX IF NOT EXISTS "stock_movements_ref_idx" ON "stock_movements" ("ref_type", "ref_id");`)
   await client.unsafe(`INSERT INTO "inventory_locations" ("id", "name", "type") VALUES ('LOC-DEFAULT', 'Main Store - Colaba (Default)', 'store') ON CONFLICT DO NOTHING;`)
-  // Existing installs: rename the default location only (same id, stock and ledger).
-  await client.unsafe(`UPDATE inventory_locations SET name = 'Main Store - Colaba (Default)' WHERE id = 'LOC-DEFAULT' AND name = 'Main Store';`)
-  await client.unsafe(`ALTER TABLE "stock_transfers" ADD COLUMN IF NOT EXISTS "received_qty" integer;`)
-  await client.unsafe(`ALTER TABLE "stock_transfers" ADD COLUMN IF NOT EXISTS "variance" integer;`)
   // Mirror of the transfer location backfill in bootstrap.ts STOCK_LEDGER_DDL:
   // legacy rows store display names; migrate them to canonical location IDs.
   // Rows that are already an ID, or unresolvable, are left untouched.
+  // Run before the rename so the legacy name 'Main Store' still resolves.
   await client.unsafe(`UPDATE stock_transfers t SET "from" = l.id FROM inventory_locations l
      WHERE t."from" IS NOT NULL AND t."from" <> ''
        AND l.name = t."from"
@@ -275,6 +272,10 @@ async function main() {
      WHERE t."to" IS NOT NULL AND t."to" <> ''
        AND l.name = t."to"
        AND NOT EXISTS (SELECT 1 FROM inventory_locations i WHERE i.id = t."to");`)
+  // Existing installs: rename the default location only (same id, stock and ledger).
+  await client.unsafe(`UPDATE inventory_locations SET name = 'Main Store - Colaba (Default)' WHERE id = 'LOC-DEFAULT' AND name = 'Main Store';`)
+  await client.unsafe(`ALTER TABLE "stock_transfers" ADD COLUMN IF NOT EXISTS "received_qty" integer;`)
+  await client.unsafe(`ALTER TABLE "stock_transfers" ADD COLUMN IF NOT EXISTS "variance" integer;`)
   await client.unsafe(`ALTER TABLE "sales_orders" ADD COLUMN IF NOT EXISTS "location_id" text;`)
   // Shopify shop an order belongs to (a previous connection's rows must not be
   // counted as the connected shop's orders).
