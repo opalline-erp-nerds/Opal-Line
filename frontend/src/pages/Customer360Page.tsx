@@ -108,6 +108,9 @@ export default function Customer360Page() {
               {customer?.phone ? (
                 <p className="flex items-center gap-1.5 text-muted-foreground"><Phone className="h-3 w-3 shrink-0" /> {customer.phone}</p>
               ) : null}
+              {customer?.address ? (
+                <p className="flex items-center gap-1.5 text-muted-foreground"><MapPin className="h-3 w-3 shrink-0" /> {customer.address}</p>
+              ) : null}
               {customer?.city ? (
                 <p className="flex items-center gap-1.5 text-muted-foreground"><MapPin className="h-3 w-3 shrink-0" /> {[customer.city, customer.province].filter(Boolean).join(', ')}</p>
               ) : null}

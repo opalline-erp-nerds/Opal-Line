@@ -15,16 +15,23 @@ export function invoiceItemCount(invoice: Pick<Invoice, 'items'>): number | null
   return invoice.items.reduce((sum, item) => sum + (Number(item.qty) || 0), 0)
 }
 
-export function invoiceSource(invoice: Pick<Invoice, 'shopifyOrder'>): 'Shopify' | 'Manual' {
+function isManualOrderMark(tags: string | null | undefined, internalId?: string | null, shopifyId?: string | null): boolean {
+  const tagText = String(tags ?? '').toLowerCase()
+  if (tagText.includes('manual-order') || tagText.split(/[,\s]+/).includes('manual')) return true
+  if (String(internalId ?? '').startsWith('MO-')) return true
+  return String(shopifyId ?? '').trim().startsWith('MO-')
+}
+
+export function invoiceSource(invoice: Pick<Invoice, 'shopifyOrder'> & { orderTags?: string | null; orderInternalId?: string | null }): 'Shopify' | 'Manual' {
   const order = String(invoice.shopifyOrder ?? '').trim()
+  if (isManualOrderMark(invoice.orderTags, invoice.orderInternalId, order)) return 'Manual'
   return order.startsWith('#') ? 'Shopify' : 'Manual'
 }
 
 export function orderSource(order: Pick<SalesOrder, 'shopifyId' | 'internalId' | 'tags'>): 'Shopify' | 'Manual' {
+  if (isManualOrderMark(order.tags, order.internalId, order.shopifyId)) return 'Manual'
   const shopifyId = String(order.shopifyId ?? '').trim()
   if (shopifyId.startsWith('#')) return 'Shopify'
-  const tags = String(order.tags ?? '').toLowerCase()
-  if (tags.includes('manual') || String(order.internalId ?? '').startsWith('MO-')) return 'Manual'
   return shopifyId ? 'Shopify' : 'Manual'
 }
 

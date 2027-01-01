@@ -7,6 +7,7 @@ import { PageHeader } from '@/components/ui/page-header'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
 import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import { Badge } from '@/components/ui/badge'
@@ -37,6 +38,25 @@ function customerLabel(name: string | null | undefined, email?: string | null, p
   return String(email ?? '').trim() || String(phone ?? '').trim() || '—'
 }
 
+type LastOrderInfo = { date: string; number: string }
+
+function shopifyCustomerKey(id: string | null | undefined): string {
+  const value = String(id ?? '').trim()
+  return value ? `s:${value}` : ''
+}
+
+function rememberLastOrder(map: Map<string, LastOrderInfo>, key: string, info: LastOrderInfo) {
+  if (!key) return
+  const prev = map.get(key)
+  if (!prev || info.date > prev.date) map.set(key, info)
+}
+
+function lookupLastOrder(map: Map<string, LastOrderInfo>, customer: Customer): LastOrderInfo | undefined {
+  const shopify = shopifyCustomerKey(customer.shopifyId)
+  if (shopify && map.has(shopify)) return map.get(shopify)
+  return lookupCustomerValue(map, customer)
+}
+
 export default function CustomersPage() {
   const navigate = useNavigate()
   const [customers, setCustomers] = useState<Customer[]>([])
@@ -45,6 +65,7 @@ export default function CustomersPage() {
   const [cityFilter, setCityFilter] = useState('')
   const [balanceFilter, setBalanceFilter] = useState('')
   const [missingFilter, setMissingFilter] = useState('')
+  const [columnsHost, setColumnsHost] = useState<HTMLDivElement | null>(null)
   const [invoices, setInvoices] = useState<Invoice[]>([])
   const [orders, setOrders] = useState<SalesOrder[]>([])
   const [loyaltyRows, setLoyaltyRows] = useState<LoyaltyCustomerRow[]>([])
@@ -66,6 +87,7 @@ export default function CustomersPage() {
   const [addEmail, setAddEmail] = useState('')
   const [addPhone, setAddPhone] = useState('')
   const [addCity, setAddCity] = useState('')
+  const [addAddress, setAddAddress] = useState('')
   const [viewCustomer, setViewCustomer] = useState<Customer | null>(null)
   const [customerOrders, setCustomerOrders] = useState<SalesOrder[]>([])
   const [customerInvoices, setCustomerInvoices] = useState<Invoice[]>([])
@@ -153,7 +175,7 @@ export default function CustomersPage() {
   // orders/invoices, so it stays required here.
   const [editTarget, setEditTarget] = useState<Customer | null>(null)
   const [editSaving, setEditSaving] = useState(false)
-  const [editForm, setEditForm] = useState({ name: '', email: '', phone: '', city: '', province: '', status: 'active' as 'active' | 'inactive' })
+  const [editForm, setEditForm] = useState({ name: '', email: '', phone: '', city: '', province: '', address: '', status: 'active' as 'active' | 'inactive' })
   // Snapshot of the edit form as it opened, for the unsaved-changes close guard.
   const [editBaseline, setEditBaseline] = useState('')
 
@@ -164,6 +186,7 @@ export default function CustomersPage() {
       phone: c.phone ?? '',
       city: c.city ?? '',
       province: c.province ?? '',
+      address: c.address ?? '',
       status: (c.status === 'inactive' ? 'inactive' : 'active') as 'active' | 'inactive',
     }
     setEditTarget(c)
@@ -182,6 +205,7 @@ export default function CustomersPage() {
         phone: editForm.phone.trim(),
         city: editForm.city.trim(),
         province: editForm.province.trim(),
+        address: editForm.address.trim(),
         status: editForm.status,
       }
       await dbApi.update('customers', editTarget.id, patch)
@@ -324,6 +348,7 @@ export default function CustomersPage() {
         email: addEmail.trim(),
         phone: addPhone.trim(),
         city: addCity.trim(),
+        address: addAddress.trim(),
         status: 'active',
         orders: 0,
         totalSpent: 0,
@@ -335,6 +360,7 @@ export default function CustomersPage() {
       setAddEmail('')
       setAddPhone('')
       setAddCity('')
+      setAddAddress('')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Could not create customer')
     } finally {
@@ -354,12 +380,13 @@ export default function CustomersPage() {
         if (inv.buyerGstin && !gstin.has(key)) gstin.set(key, inv.buyerGstin)
       }
     }
-    const lastOrder = new Map<string, string>()
+    const lastOrder = new Map<string, LastOrderInfo>()
     for (const order of orders) {
       if (!order.date) continue
+      const info = { date: String(order.date), number: String(order.shopifyId || order.internalId || '').trim() }
+      rememberLastOrder(lastOrder, shopifyCustomerKey(order.customerShopifyId), info)
       for (const key of customerRecordKeys({ name: order.customer, phone: order.customerPhone, email: order.customerEmail })) {
-        const prev = lastOrder.get(key)
-        if (!prev || String(order.date) > prev) lastOrder.set(key, String(order.date))
+        rememberLastOrder(lastOrder, key, info)
       }
     }
     const loyalty = new Map(loyaltyRows.map((row) => [row.id, row.balance]))
@@ -374,13 +401,18 @@ export default function CustomersPage() {
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     return customers.filter((c) => {
-      const matchQ = !q || c.name.toLowerCase().includes(q) || (c.email ?? '').toLowerCase().includes(q) || (c.phone ?? '').toLowerCase().includes(q)
+      const matchQ = !q || c.name.toLowerCase().includes(q) || (c.email ?? '').toLowerCase().includes(q) || (c.phone ?? '').toLowerCase().includes(q) || (c.address ?? '').toLowerCase().includes(q)
       const city = c.city || c.province || ''
       const matchCity = !cityFilter || city === cityFilter
       const balance = lookupCustomerValue(customerMoney.balance, c) ?? 0
       const matchBalance = !balanceFilter || (balanceFilter === 'yes' ? balance > 0 : balance <= 0)
       const matchMissing = !missingFilter || customerMissingContact(c)
       return matchQ && matchCity && matchBalance && matchMissing
+    }).sort((a, b) => {
+      const aDate = lookupLastOrder(customerMoney.lastOrder, a)?.date || ''
+      const bDate = lookupLastOrder(customerMoney.lastOrder, b)?.date || ''
+      if (aDate !== bDate) return bDate.localeCompare(aDate)
+      return String(b.joined ?? '').localeCompare(String(a.joined ?? ''))
     })
   }, [customers, query, cityFilter, balanceFilter, missingFilter, customerMoney])
 
@@ -391,14 +423,19 @@ export default function CustomersPage() {
     () => [
       {
         accessorKey: 'name',
-        header: 'Customer',
-        meta: { headerClassName: 'min-w-[200px]' },
+        header: 'Recent order / customer',
+        meta: { headerClassName: 'min-w-[220px]' },
         cell: ({ row }) => {
           const missingName = !String(row.original.name ?? '').trim()
           const label = missingName ? 'Name missing' : customerLabel(row.original.name, row.original.email, row.original.phone)
+          const last = lookupLastOrder(customerMoney.lastOrder, row.original)
           return (
             <div>
-              <p className="font-medium text-foreground">{label}</p>
+              <p className="whitespace-nowrap font-mono text-[12.5px] font-medium text-foreground">{last?.number || 'No recent order'}</p>
+              <p className="text-[11px] text-muted-foreground">{last?.date ? formatDate(last.date) : '—'}</p>
+              <p className="mt-0.5 font-medium text-foreground">{label}</p>
+              {row.original.phone ? <p className="text-[11px] text-muted-foreground">{row.original.phone}</p> : null}
+              {row.original.email ? <p className="text-[11px] text-muted-foreground">{row.original.email}</p> : null}
               {missingName || customerMissingContact(row.original) ? (
                 <button type="button" className="text-[11px] text-primary-700 hover:underline" onClick={(e) => { e.stopPropagation(); openEdit(row.original) }}>+ Add details</button>
               ) : null}
@@ -451,8 +488,8 @@ export default function CustomersPage() {
         id: 'lastOrder',
         header: 'Last order',
         cell: ({ row }) => {
-          const date = lookupCustomerValue(customerMoney.lastOrder, row.original)
-          return <span className="text-muted-foreground">{date ? formatDate(date) : '—'}</span>
+          const last = lookupLastOrder(customerMoney.lastOrder, row.original)
+          return <span className="text-muted-foreground">{last?.date ? formatDate(last.date) : '—'}</span>
         },
       },
       {
@@ -528,7 +565,7 @@ export default function CustomersPage() {
             <Button variant="outline" size="sm" onClick={importFromShopify} disabled={importing}>
               <UserPlus className="h-3.5 w-3.5" /> {importing ? 'Importing...' : 'Import from Shopify'}
             </Button>
-            <Button size="sm" onClick={() => { setAddName(''); setAddEmail(''); setAddPhone(''); setAddCity(''); setShowAdd(true) }}>
+            <Button size="sm" onClick={() => { setAddName(''); setAddEmail(''); setAddPhone(''); setAddCity(''); setAddAddress(''); setShowAdd(true) }}>
               <Plus className="h-4 w-4" /> Add Customer
             </Button>
           </>
@@ -570,7 +607,7 @@ export default function CustomersPage() {
       <Card>
         <CardContent className="space-y-4 p-4">
           <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
-            <div className="relative min-w-[240px] flex-1">
+            <div className="relative w-full sm:w-[260px] sm:shrink-0">
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
                 placeholder="Search name, phone, number"
@@ -599,6 +636,7 @@ export default function CustomersPage() {
               onValueChange={setMissingFilter}
               className="w-[160px]"
             />
+            <div ref={setColumnsHost} className="flex items-center" />
           </div>
 
           {selected.length > 0 && (
@@ -618,6 +656,7 @@ export default function CustomersPage() {
             columns={columns}
             data={filtered}
             loading={loading}
+            columnsPortal={columnsHost}
             headClassName={salesTableHeadClass}
             cellClassName={salesTableCellClass}
             emptyMessage="No customers found"
@@ -670,6 +709,7 @@ export default function CustomersPage() {
             <div className="space-y-0.5 text-sm">
               <DetailRow label="Email" value={viewCustomer.email || '—'} />
               <DetailRow label="Phone" value={viewCustomer.phone || '—'} />
+              <DetailRow label="Address" value={viewCustomer.address || '—'} />
               <DetailRow label="City" value={[viewCustomer.city, viewCustomer.province].filter(Boolean).join(', ') || '—'} />
               <DetailRow label="Total Orders" value={formatNumber(viewCustomer.orders)} />
               <DetailRow label="Total Spent" value={formatCurrency(viewCustomer.totalSpent)} />
@@ -842,13 +882,17 @@ export default function CustomersPage() {
             <Label htmlFor="cust-city">City</Label>
             <Input id="cust-city" value={addCity} onChange={(e) => setAddCity(e.target.value)} placeholder="City" />
           </div>
+          <div className="space-y-2">
+            <Label htmlFor="cust-address">Address</Label>
+            <Textarea id="cust-address" value={addAddress} onChange={(e) => setAddAddress(e.target.value)} placeholder="Street address" />
+          </div>
         </form>
       </AppDialog>
 
       <AppDialog
         open={editTarget !== null}
         onOpenChange={(open) => { if (!open) setEditTarget(null) }}
-        size="sm"
+        size="md"
         isDirty={editTarget !== null && JSON.stringify(editForm) !== editBaseline}
         title="Edit Customer"
         description="Update contact details and status."
@@ -885,6 +929,10 @@ export default function CustomersPage() {
               <Label htmlFor="edit-cust-province">State / Province</Label>
               <Input id="edit-cust-province" value={editForm.province} onChange={(e) => setEditForm((f) => ({ ...f, province: e.target.value }))} placeholder="State" />
             </div>
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="edit-cust-address">Address</Label>
+            <Textarea id="edit-cust-address" value={editForm.address} onChange={(e) => setEditForm((f) => ({ ...f, address: e.target.value }))} placeholder="Street address" />
           </div>
           <div className="space-y-2">
             <Label>Status</Label>

@@ -15,8 +15,13 @@ test('invoice item count adds the line quantities', () => {
 test('a hash order number is Shopify and a blank order is Manual', () => {
   assert.equal(invoiceSource({ shopifyOrder: '#1043' }), 'Shopify')
   assert.equal(invoiceSource({ shopifyOrder: '' }), 'Manual')
-  assert.equal(orderSource({ shopifyId: '#1043', internalId: 'MO-1', tags: 'manual-order' }), 'Shopify')
   assert.equal(orderSource({ shopifyId: 'MO-684281', internalId: 'MO-684281', tags: null }), 'Manual')
+})
+
+test('an ERP manual order stays Manual after it is synced to Shopify', () => {
+  assert.equal(orderSource({ shopifyId: '#1044', internalId: 'MO-1', tags: 'manual-order' }), 'Manual')
+  assert.equal(invoiceSource({ shopifyOrder: '#1044', orderTags: 'manual-order', orderInternalId: 'MO-1' }), 'Manual')
+  assert.equal(invoiceSource({ shopifyOrder: 'MO-684281' }), 'Manual')
 })
 
 test('order net weight sums the line weights', () => {

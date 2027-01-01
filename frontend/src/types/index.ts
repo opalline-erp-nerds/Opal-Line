@@ -1091,6 +1091,10 @@ export interface Invoice {
   id: string
   number: string
   shopifyOrder: string
+  /** Tags from the linked sales order, used to keep ERP sales marked Manual. */
+  orderTags?: string | null
+  /** ERP reference of the linked sales order, e.g. MO-202701-123456. */
+  orderInternalId?: string | null
   customer: string
   customerEmail: string
   customerPhone?: string
@@ -1275,6 +1279,7 @@ export interface SalesOrder {
   customer: string
   customerEmail?: string | null
   customerPhone?: string | null
+  customerShopifyId?: string | null
   value: number
   payment: 'paid' | 'pending' | 'refunded'
   fulfillment: 'unfulfilled' | 'partial' | 'fulfilled' | 'processing' | 'returned'
@@ -1962,6 +1967,7 @@ export interface Customer {
   phone: string
   city: string
   province?: string | null
+  address?: string | null
   shopifyId?: string | null
   emailVerified?: boolean | null
   orders: number

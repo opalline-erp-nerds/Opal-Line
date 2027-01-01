@@ -284,6 +284,11 @@ app.get('/api/v1/public/invoices/:token', async (req, res) => {
   const [invoice] = await db.select().from(schema.salesInvoices).where(eq(schema.salesInvoices.publicToken, token)).limit(1)
   if (!invoice) return res.status(404).json({ error: 'Invoice not found' })
   const items = await db.select().from(schema.salesInvoiceItems).where(eq(schema.salesInvoiceItems.invoiceId, invoice.id))
+  const missingSkus = [...new Set(items.filter((item) => !String(item.huid ?? '').trim()).map((item) => String(item.sku ?? '').trim()).filter(Boolean))]
+  const productHuids = missingSkus.length > 0
+    ? await db.select({ sku: schema.products.sku, huid: schema.products.huid }).from(schema.products).where(inArray(schema.products.sku, missingSkus))
+    : []
+  const huidBySku = new Map(productHuids.map((row) => [String(row.sku ?? ''), String(row.huid ?? '').trim()]))
   const [settings] = await db.select().from(schema.settings).limit(1)
   res.json({
     number: invoice.number,
@@ -291,6 +296,8 @@ app.get('/api/v1/public/invoices/:token', async (req, res) => {
     customer: invoice.customer,
     billType: invoice.billType === 'estimate' ? 'estimate' : 'tax',
     paymentStatus: invoice.paymentStatus,
+    paymentMethod: invoice.paymentMethod,
+    shopifyOrder: invoice.shopifyOrder,
     subtotal: invoice.subtotal,
     gst: invoice.gst,
     gstAmount: invoice.gstAmount,
@@ -298,14 +305,18 @@ app.get('/api/v1/public/invoices/:token', async (req, res) => {
     grandTotal: invoice.grandTotal,
     items: items.map((item) => ({
       product: item.product,
-      huid: item.huid,
+      sku: item.sku,
+      huid: String(item.huid ?? '').trim() || huidBySku.get(String(item.sku ?? '').trim()) || null,
       qty: item.qty,
       weight: item.weight,
+      silverRate: item.silverRate,
+      makingCharge: item.makingCharge,
       amount: item.amount,
     })),
     businessName: settings?.businessName ?? null,
     businessGstin: settings?.gstin ?? null,
     businessAddress: settings?.address ?? null,
+    purity: settings?.defaultPurity ?? 92.5,
   })
 })
 

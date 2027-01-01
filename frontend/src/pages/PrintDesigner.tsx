@@ -720,7 +720,7 @@ export default function PrintDesignerPage() {
               <ToggleRow title="Info boxes" description="Number / date / payment boxes under the header" checked={config.showContactBoxes} onCheckedChange={(v) => set('showContactBoxes', v)} />
               <ToggleRow title="Payment box" description="Payment method + status box" checked={config.showPayment} onCheckedChange={(v) => set('showPayment', v)} />
               <ToggleRow title="Amount in words" description="Grand total spelled out in words" checked={config.showAmountWords} onCheckedChange={(v) => set('showAmountWords', v)} />
-              <ToggleRow title="Signature lines" description="Customer + authorised signatory" checked={config.showSignature} onCheckedChange={(v) => set('showSignature', v)} />
+              <ToggleRow title="Signature lines" description="Authorised signatory" checked={config.showSignature} onCheckedChange={(v) => set('showSignature', v)} />
               <ToggleRow title="Declaration" description="The legal declaration block" checked={config.showDeclaration} onCheckedChange={(v) => set('showDeclaration', v)} />
 
               <SectionTitle>QR code</SectionTitle>
