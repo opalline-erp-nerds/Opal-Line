@@ -289,6 +289,7 @@ export default function SalesOrdersPage() {
     setStatus(v.status)
   }
 
+  const [columnsHost, setColumnsHost] = useState<HTMLDivElement | null>(null)
   const [dialogOpen, setDialogOpen] = useState(false)
   const [shopSaleOpen, setShopSaleOpen] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -1573,7 +1574,7 @@ export default function SalesOrdersPage() {
       <Card>
         <CardContent className="space-y-4 p-4">
           <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
-            <div className="relative min-w-[240px] flex-1">
+            <div className="relative w-full sm:w-[260px] sm:shrink-0">
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
                 placeholder="Search name, phone, number"
@@ -1630,6 +1631,7 @@ export default function SalesOrdersPage() {
               onValueChange={setSourceFilter}
               className="w-[120px]"
             />
+            <div ref={setColumnsHost} className="flex items-center" />
           </div>
 
           {selectedOrders.length > 0 && (
@@ -1683,6 +1685,7 @@ export default function SalesOrdersPage() {
             loading={loading}
             columnVisibility={colVis}
             onColumnVisibilityChange={handleColVis}
+            columnsPortal={columnsHost}
             headClassName={salesTableHeadClass}
             cellClassName={salesTableCellClass}
             emptyMessage="No orders match your filters"

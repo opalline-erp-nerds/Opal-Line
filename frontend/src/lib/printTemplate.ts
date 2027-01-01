@@ -678,10 +678,8 @@ function buildSalesInvoiceHtml(doc: PrintDoc, config: PrintDesignerConfig, extra
     const perGram = Number(charge) || 0
     return grams > 0 && perGram > 0 ? `₹${fmt(Math.round(grams * perGram * 100) / 100)}` : '—'
   }
-  const purityValue = Number(doc.purity)
-  const purityText = purityValue > 0
-    ? String(purityValue <= 100 ? Math.round(purityValue * 10) : Math.round(purityValue))
-    : '—'
+  const purityValue = Number(doc.purity) > 0 ? Number(doc.purity) : 92.5
+  const purityText = String(purityValue <= 100 ? Math.round(purityValue * 10) : Math.round(purityValue))
   const payState = paymentStateLabel(invoicePaymentState(doc))
   const payMode = paymentMethodLabel(doc.paymentMethod)
   const address = [doc.customerAddress, [doc.customerCity, doc.customerState, doc.customerPincode].filter(Boolean).join(', ')]
@@ -850,7 +848,6 @@ function buildSalesInvoiceHtml(doc: PrintDoc, config: PrintDesignerConfig, extra
     <div class="bottom">
       ${qr || '<div></div>'}
       ${c.showSignature ? `<div class="signs">
-        <div><div class="line">Customer signature</div></div>
         <div><div class="line">For ${escapeHtml(signatory)}<br/>Authorised signatory</div></div>
       </div>` : ''}
     </div>

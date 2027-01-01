@@ -89,6 +89,7 @@ export interface OrderEmailData {
     amount?: number
     variantId?: string | null
     priceAdjustment?: number | null
+    huid?: string | null
   }>
   paymentMethod: string
   date: string
@@ -940,7 +941,7 @@ function isErpManualOrder(order: typeof schema.salesOrders.$inferSelect): boolea
  */
 function buildInvoiceArtifacts(
   order: typeof schema.salesOrders.$inferSelect,
-  scalars: { gstRate: number; silverRate: number; productMap: Record<string, { netWeight: number; makingCharge: number }> },
+  scalars: { gstRate: number; silverRate: number; productMap: Record<string, { netWeight: number; makingCharge: number; huid?: string | null }> },
 ): InvoiceArtifacts | null {
   const rawLineItems = Array.isArray(order.lineItems) ? (order.lineItems as OrderEmailData['items']) : []
   const isManualOrder = isErpManualOrder(order)
@@ -975,7 +976,10 @@ function buildInvoiceArtifacts(
     // weight, silverRate, makingCharge) bill from their stored components;
     // price-only lines — bookings — are billed from their price. One path for
     // both, so invoice totals always match the order's own value.
-    items = buildManualInvoiceLines(lineItems, gstRate)
+    items = buildManualInvoiceLines(lineItems, gstRate).map((item) => {
+      const huid = String(item.huid ?? '').trim() || String(productMap[item.sku]?.huid ?? '').trim()
+      return huid ? { ...item, huid } : item
+    })
     // For manual orders, ERP components come directly from stored line items
     erpSilverValue = round2(items.reduce((a, it) => a + (it.silverValue ?? 0), 0))
     erpMakingCharge = round2(items.reduce((a, it) => a + (it.makingValue ?? 0), 0))
@@ -1005,7 +1009,7 @@ function buildInvoiceArtifacts(
         const product =
           productMap[String(li.productSku ?? li.sku ?? '')] ??
           productMap[String(li.sku ?? '')] ??
-          { netWeight: 0, makingCharge: 0 }
+          { netWeight: 0, makingCharge: 0, huid: null }
         // Keep the order line's own snapshot when the ERP order form saved it
         // (variant SKUs and typed weights are missing from the catalogue map).
         const savedWeight = Number(li.weight ?? 0)
@@ -1041,6 +1045,13 @@ function buildInvoiceArtifacts(
         tax: priced.tax,
         amount: priced.amount,
         ...(li.priceAdjustment != null ? { priceAdjustment: li.priceAdjustment } : {}),
+        ...((String(li.huid ?? '').trim()
+          || String(productMap[String(li.productSku ?? li.sku ?? '')]?.huid ?? '').trim()
+          || String(productMap[String(li.sku ?? '')]?.huid ?? '').trim())
+          ? { huid: String(li.huid ?? '').trim()
+            || String(productMap[String(li.productSku ?? li.sku ?? '')]?.huid ?? '').trim()
+            || String(productMap[String(li.sku ?? '')]?.huid ?? '').trim() }
+          : {}),
       }
     })
     subtotal = amounts.subtotal
@@ -1154,6 +1165,7 @@ export async function raiseInvoiceForOrder(
       sku: schema.products.sku,
       netWeight: schema.products.netWeight,
       makingCharge: schema.products.makingCharge,
+      huid: schema.products.huid,
     })
     .from(schema.products)
   const productMap = Object.fromEntries(
@@ -1162,6 +1174,7 @@ export async function raiseInvoiceForOrder(
       {
         netWeight: Number(p.netWeight ?? 0),
         makingCharge: Number(p.makingCharge ?? 0),
+        huid: p.huid ?? null,
       },
     ])
   )

@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { eq } from 'drizzle-orm'
+import { eq, inArray } from 'drizzle-orm'
 import { db, schema } from './db/client'
 import { gstOn, roundMoney } from './invoiceTotals'
 
@@ -97,8 +97,14 @@ export async function settleShopSaleInvoice(invoiceNumber: string, sale: ShopSal
     .where(eq(schema.salesInvoices.id, invoice.id))
 
   const items = await db.select().from(schema.salesInvoiceItems).where(eq(schema.salesInvoiceItems.invoiceId, invoice.id))
+  const missingSkus = [...new Set(items.map((item) => String(item.sku ?? '').trim()).filter((sku) => sku && !sale.huidBySku[sku]))]
+  const productHuids = missingSkus.length > 0
+    ? await db.select({ sku: schema.products.sku, huid: schema.products.huid }).from(schema.products).where(inArray(schema.products.sku, missingSkus))
+    : []
+  const huidByProduct = new Map(productHuids.map((row) => [String(row.sku ?? ''), String(row.huid ?? '').trim()]))
   for (const item of items) {
-    const huid = sale.huidBySku[String(item.sku ?? '')]
+    const sku = String(item.sku ?? '')
+    const huid = sale.huidBySku[sku] || huidByProduct.get(sku) || ''
     if (!huid) continue
     await db.update(schema.salesInvoiceItems).set({ huid }).where(eq(schema.salesInvoiceItems.id, item.id))
   }

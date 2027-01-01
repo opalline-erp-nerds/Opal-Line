@@ -139,6 +139,11 @@ const INVOICE_LINE_DETAIL_DDL: string[] = [
   `ALTER TABLE sales_invoice_items ADD COLUMN IF NOT EXISTS huid text`,
 ]
 
+/** Street address on the customer record, edited from Sales → Customers. */
+const CUSTOMER_ADDRESS_DDL: string[] = [
+  `ALTER TABLE customers ADD COLUMN IF NOT EXISTS address text`,
+]
+
 /** Stored making/silver rupees so additive variant lines are not re-derived as weight × one rate. */
 const INVOICE_LINE_VALUE_DDL: string[] = [
   `ALTER TABLE sales_invoice_items ADD COLUMN IF NOT EXISTS making_value numeric`,
@@ -661,6 +666,7 @@ async function createSchema(sql: postgres.Sql): Promise<void> {
         phone text,
         city text,
         province text,
+        address text,
         shopify_id text,
         email_verified boolean,
         orders integer,
@@ -672,6 +678,7 @@ async function createSchema(sql: postgres.Sql): Promise<void> {
     await tx.unsafe(`CREATE INDEX IF NOT EXISTS customers_email_idx ON customers (email)`)
     await tx.unsafe(`CREATE INDEX IF NOT EXISTS customers_phone_idx ON customers (phone)`)
     await tx.unsafe(`CREATE INDEX IF NOT EXISTS customers_name_search_idx ON customers USING gin (to_tsvector('english', name))`)
+    for (const stmt of CUSTOMER_ADDRESS_DDL) await tx.unsafe(stmt)
 
     await tx.unsafe(`
       CREATE TABLE IF NOT EXISTS suppliers (
@@ -1804,6 +1811,7 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
     ...BOOKING_FULFILMENT_DDL,
     ...INVOICE_VARIANT_DDL,
     ...INVOICE_LINE_DETAIL_DDL,
+    ...CUSTOMER_ADDRESS_DDL,
     ...INVOICE_LINE_VALUE_DDL,
     ...SHOP_SALE_INVOICE_DDL,
     ...RAZORPAY_RECONCILIATION_DDL,

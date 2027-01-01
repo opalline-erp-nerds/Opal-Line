@@ -79,6 +79,7 @@ export default function SalesInvoicesPage() {
   const [viewPayments, setViewPayments] = useState<Payment[]>([])
   const [viewHistory, setViewHistory] = useState<ActivityLogEntry[]>([])
   const [sellerGstin, setSellerGstin] = useState<string | null>(null)
+  const [sellerPurity, setSellerPurity] = useState<number>(92.5)
   const [customers, setCustomers] = useState<Array<{ name: string; email?: string | null; phone?: string | null }>>([])
 
   // Header-field edit state (customer, payment, dates, discount, GST).
@@ -281,7 +282,10 @@ export default function SalesInvoicesPage() {
       }).catch(() => undefined)
     }).catch(() => setLoading(false))
     dbApi.getCustomers().then((d) => setCustomers(d)).catch(() => undefined)
-    dbApi.getSettings().then((settings) => setSellerGstin(settings?.gstin ?? null)).catch(() => undefined)
+    dbApi.getSettings().then((settings) => {
+      setSellerGstin(settings?.gstin ?? null)
+      setSellerPurity(Number(settings?.defaultPurity) > 0 ? Number(settings?.defaultPurity) : 92.5)
+    }).catch(() => undefined)
   }, [])
 
   const filtered = useMemo(() => {
@@ -408,6 +412,7 @@ export default function SalesInvoicesPage() {
           businessAddress: settings?.address || full.businessAddress || null,
           businessPhone: settings?.phone || full.businessPhone || null,
           businessEmail: settings?.email || full.businessEmail || null,
+          purity: Number(settings?.defaultPurity) > 0 ? Number(settings?.defaultPurity) : 92.5,
         },
       })
       printDocument(
@@ -755,6 +760,7 @@ export default function SalesInvoicesPage() {
               payments={viewPayments}
               history={viewHistory}
               sellerGstin={sellerGstin}
+              sellerPurity={sellerPurity}
             />
           ) : null}
       </AppDialog>
@@ -895,12 +901,14 @@ function InvoiceViewBody({
   payments,
   history,
   sellerGstin,
+  sellerPurity,
 }: {
   invoice: Invoice
   items: InvoiceItem[]
   payments: Payment[]
   history: ActivityLogEntry[]
   sellerGstin: string | null
+  sellerPurity: number
 }) {
   const tax = invoiceTaxSplit(invoice, sellerGstin)
   const paid = invoicePaidAmount(invoice)
@@ -933,7 +941,7 @@ function InvoiceViewBody({
                 <th className="px-2 py-2 font-semibold">Product</th>
                 <th className="px-2 py-2 font-semibold">SKU</th>
                 <th className="px-2 py-2 font-semibold">HSN</th>
-                <th className="px-2 py-2 font-semibold">Purity</th>
+                <th className="px-2 py-2 font-semibold">Purity / HUID</th>
                 <th className="px-2 py-2 text-right font-semibold">Gross wt</th>
                 <th className="px-2 py-2 text-right font-semibold">Net wt</th>
                 <th className="px-2 py-2 text-right font-semibold">Silver rate</th>
@@ -950,6 +958,8 @@ function InvoiceViewBody({
                 </tr>
               ) : items.map((item, index) => {
                 const making = invoiceLineMaking(item)
+                const purity = sellerPurity > 0 ? sellerPurity : 92.5
+                const purityText = String(purity <= 100 ? Math.round(purity * 10) : Math.round(purity))
                 return (
                   <tr key={item.sku + String(index)} className="border-t border-border/60">
                     <td className="px-2 py-2">
@@ -958,7 +968,10 @@ function InvoiceViewBody({
                     </td>
                     <td className="px-2 py-2 font-mono text-muted-foreground">{item.sku || '—'}</td>
                     <td className="px-2 py-2 text-muted-foreground">{item.hsn || '—'}</td>
-                    <td className="px-2 py-2 text-muted-foreground">—</td>
+                    <td className="px-2 py-2 text-muted-foreground">
+                      {purityText}
+                      {item.huid ? <span className="block text-[10.5px]">HUID {item.huid}</span> : null}
+                    </td>
                     <td className="px-2 py-2 text-right tabular-nums text-muted-foreground">—</td>
                     <td className="px-2 py-2 text-right tabular-nums">{formatWeight(item.weight, { decimals: 3 })}</td>
                     <td className="px-2 py-2 text-right tabular-nums">{Number(item.silverRate) > 0 ? formatCurrency(item.silverRate, { decimals: true }) : '—'}</td>

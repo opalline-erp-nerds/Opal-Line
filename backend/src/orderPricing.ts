@@ -302,6 +302,8 @@ export interface StoredOrderLine {
   variantId?: string | null
   /** The variant add-on folded into `price`; persisted for the line breakdown. */
   priceAdjustment?: number | null
+  /** Hallmark HUID typed at the counter or copied from the product. */
+  huid?: string | null
 }
 
 /** One `sales_invoice_items` row raised from a stored order line. */
@@ -322,6 +324,7 @@ export interface ManualInvoiceLine {
   variantId?: string | null
   /** The variant add-on folded into this line's price. */
   priceAdjustment?: number | null
+  huid?: string | null
 }
 
 /**
@@ -382,6 +385,7 @@ export function buildManualInvoiceLines(lines: StoredOrderLine[], gstRate: numbe
       // exact variant its stock was deducted from, not just its SKU string.
       ...(li.variantId ? { variantId: li.variantId } : {}),
       ...(li.priceAdjustment != null ? { priceAdjustment: li.priceAdjustment } : {}),
+      ...(String(li.huid ?? '').trim() ? { huid: String(li.huid).trim() } : {}),
     }
   })
 }

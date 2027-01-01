@@ -60,7 +60,7 @@ export function invoiceLineMaking(item: Pick<InvoiceItem, 'makingValue' | 'weigh
   return null
 }
 
-export function invoiceViewSource(invoice: Pick<Invoice, 'shopifyOrder'>): string {
+export function invoiceViewSource(invoice: Pick<Invoice, 'shopifyOrder' | 'orderTags' | 'orderInternalId'>): string {
   const order = String(invoice.shopifyOrder ?? '').trim()
   if (!order) return 'Manual'
   return `${invoiceSource(invoice)} · ${order}`

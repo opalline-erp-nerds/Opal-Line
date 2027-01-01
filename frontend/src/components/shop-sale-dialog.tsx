@@ -9,7 +9,7 @@ import { Select } from '@/components/ui/select'
 import { SearchableSelect } from '@/components/ui/searchable-select'
 import { Switch } from '@/components/ui/switch'
 import { toast } from '@/components/ui/confirm'
-import { dbApi, shopifyApi } from '@/lib/api'
+import { dbApi, printTemplatesApi, shopifyApi } from '@/lib/api'
 import { computeLineStockErrors, stockErrorsFromApiError } from '@/lib/orderStock'
 import { perUnitLinePrice } from '@/lib/orderPricing'
 import { additiveVariantSalePrice } from '@/lib/variantSalePricing'
@@ -25,13 +25,12 @@ import {
 import { productVariants } from '@/lib/productVariants'
 import { shopSaleTotals } from '@/lib/shopSaleTotals'
 import {
-  barcodeSvg,
+  buildShopSaleA4Html,
   buildShopSaleInvoiceHtml,
   printHtml,
   publicInvoiceUrl,
   type InvoiceShowMode,
 } from '@/lib/shopSaleInvoiceHtml'
-import { qrSvg } from '@/lib/labelSheet'
 import { exportHtmlPdf } from '@/lib/printTemplate'
 import { formatCurrency, todayIST } from '@/lib/format'
 import { round2 } from '@/lib/utils'
@@ -156,6 +155,7 @@ export function ShopSaleDialog({
   const [stockErrors, setStockErrors] = useState<Record<string, string>>({})
   const [order, setOrder] = useState<SalesOrder | null>(null)
   const [invoice, setInvoice] = useState<Invoice | null>(null)
+  const [templateConfig, setTemplateConfig] = useState<unknown>(null)
   const [show, setShow] = useState<InvoiceShowMode>('both')
 
   const sellables = useMemo(() => flattenSellableItems(products), [products])
@@ -198,6 +198,7 @@ export function ShopSaleDialog({
       setShow('both')
       dbApi.getSilverRate().then((rate) => setSilverRate(rate.rate)).catch(() => setSilverRate(null))
       dbApi.getSettings().then((s) => setSettings(s)).catch(() => setSettings(null))
+      printTemplatesApi.getDefault('invoice').then((row) => setTemplateConfig(row.config)).catch(() => setTemplateConfig(null))
       dbApi.getInventoryLocations().then((locs) => {
         setLocations(locs)
         setLocationId((prev) => prev || locs[0]?.id || '')
@@ -395,8 +396,19 @@ export function ShopSaleDialog({
         setError('Order saved, but the invoice could not be opened.')
         return
       }
+      const huidBySku = new Map(products.flatMap((product) => {
+        const rows = [[product.sku, product.huid] as const]
+        for (const variant of product.variants ?? []) rows.push([variant.sku, product.huid])
+        return rows
+      }).filter((entry): entry is [string, string] => Boolean(entry[0] && entry[1])))
       setOrder(res.order)
-      setInvoice(full)
+      setInvoice({
+        ...full,
+        items: (full.items ?? []).map((item) => ({
+          ...item,
+          huid: item.huid || huidBySku.get(item.sku) || item.huid,
+        })),
+      })
       if (viewInvoice) setStep('invoice')
       else {
         toast.success(`Order created · ${full.number}`)
@@ -415,17 +427,21 @@ export function ShopSaleDialog({
     businessName: settings?.businessName,
     businessGstin: settings?.gstin,
     businessAddress: settings?.address,
+    businessPhone: settings?.phone,
+    businessEmail: settings?.email,
+    purity: settings?.defaultPurity ?? 92.5,
   }
+  const previewHtml = invoice ? buildShopSaleA4Html(invoice, { show, business, templateConfig }) : ''
 
   const printInvoice = (mode: 'a4' | '80mm') => {
     if (!invoice) return
-    const html = buildShopSaleInvoiceHtml(invoice, { mode, show, business })
+    const html = buildShopSaleInvoiceHtml(invoice, { mode, show, business, templateConfig })
     if (!printHtml(html)) toast.error('The print window was blocked. Allow pop-ups, then try again.')
   }
 
   const downloadPdf = async () => {
     if (!invoice) return
-    const html = buildShopSaleInvoiceHtml(invoice, { mode: 'a4', show, business })
+    const html = buildShopSaleInvoiceHtml(invoice, { mode: 'a4', show, business, templateConfig })
     const res = await exportHtmlPdf(html, invoice.number)
     if (!res.ok && !res.cancelled) toast.error(res.error || 'Could not download the PDF')
   }
@@ -494,10 +510,6 @@ export function ShopSaleDialog({
     setShippingAddr(emptyAddress())
     setSameAsBilling(true)
   }
-
-  const qr = invoice?.publicToken && (show === 'both' || show === 'qr') ? qrSvg(publicInvoiceUrl(invoice.publicToken)) : null
-  const barcode = invoice && (show === 'both' || show === 'barcode') ? barcodeSvg(invoice.number) : null
-  const gstHalf = invoice ? Math.round((Number(invoice.gstAmount ?? 0) / 2) * 100) / 100 : 0
 
   return (
     <AppDialog
@@ -671,47 +683,7 @@ export function ShopSaleDialog({
         </div>
       ) : invoice ? (
         <div className="grid grid-cols-[1fr_220px] gap-3">
-          <div className="overflow-hidden rounded-md border bg-white text-slate-900">
-            <div className="flex items-start justify-between bg-[#0f6b56] px-4 py-3 text-white">
-              <div>
-                <div className="text-base font-semibold tracking-wide">{business.businessName || 'OPAL LINE JEWELS'}</div>
-                <div className="text-[11px] opacity-90">FINE SILVER</div>
-              </div>
-              <div className="text-right text-[11px]">
-                {business.businessGstin ? <div>GSTIN {business.businessGstin}</div> : null}
-                {business.businessAddress ? <div>{business.businessAddress}</div> : null}
-              </div>
-            </div>
-            <div className="px-4 py-3 text-xs">
-              <div className="mb-2 flex justify-between font-semibold tracking-widest">
-                <span>{invoice.billType === 'estimate' ? 'ESTIMATE' : 'TAX INVOICE'}</span>
-                <span className="font-normal tracking-normal">{invoice.number} · {invoice.date ? new Date(invoice.date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }) : ''}</span>
-              </div>
-              <div className="mb-2">Billed to: {invoice.customer}</div>
-              <table className="w-full">
-                <thead><tr className="bg-[#0f6b56] text-left text-white"><th className="px-2 py-1">#</th><th className="px-2 py-1">Product</th><th className="px-2 py-1">HUID</th><th className="px-2 py-1 text-right">Net wt</th><th className="px-2 py-1 text-right">Amount</th></tr></thead>
-                <tbody>
-                  {invoice.items.map((item, i) => (
-                    <tr key={`${item.sku}-${i}`} className="border-b">
-                      <td className="px-2 py-1">{i + 1}</td>
-                      <td className="px-2 py-1">{item.product}</td>
-                      <td className="px-2 py-1">{item.huid}</td>
-                      <td className="px-2 py-1 text-right">{Number(item.weight ?? 0).toFixed(2)}</td>
-                      <td className="px-2 py-1 text-right">{formatCurrency(item.amount, { decimals: true })}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              <div className="mt-2 text-right">CGST {formatCurrency(gstHalf, { decimals: true })} · SGST {formatCurrency(Number(invoice.gstAmount ?? 0) - gstHalf, { decimals: true })} · Discount − {formatCurrency(invoice.discount, { decimals: true })}</div>
-              <div className="mt-2 flex justify-end"><div className="bg-[#0f6b56] px-3 py-1 font-semibold text-white">Total {formatCurrency(invoice.grandTotal, { decimals: true })}</div></div>
-              {(qr || barcode) ? (
-                <div className="mt-3 flex items-end justify-between">
-                  {qr ? <div className="w-20 text-center text-[10px]" dangerouslySetInnerHTML={{ __html: `${qr}<div>Scan to view this invoice online</div>` }} /> : <span />}
-                  {barcode ? <div className="w-40 text-center text-[10px]" dangerouslySetInnerHTML={{ __html: `${barcode}<div>${invoice.number}</div>` }} /> : null}
-                </div>
-              ) : null}
-            </div>
-          </div>
+          <iframe title={`Invoice ${invoice.number}`} srcDoc={previewHtml} className="h-[70vh] w-full rounded-md border bg-white" />
           <div className="flex flex-col gap-2">
             <div className="text-[11px] font-medium tracking-wide text-muted-foreground">SHOW ON INVOICE</div>
             <div className="grid grid-cols-2 gap-1">

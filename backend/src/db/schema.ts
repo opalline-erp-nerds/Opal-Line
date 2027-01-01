@@ -237,6 +237,7 @@ export const customers = pgTable('customers', {
   phone: text('phone'),
   city: text('city'),
   province: text('province'),
+  address: text('address'),
   shopifyId: text('shopify_id').unique(),
   emailVerified: boolean('email_verified'),
   orders: integer('orders'),

@@ -380,6 +380,14 @@ test('buildManualInvoiceLines carries the variant add-on onto the invoice line',
   assert.equal(line.tax, 25.5)
 })
 
+test('buildManualInvoiceLines carries the counter HUID onto the invoice line', () => {
+  const [line] = buildManualInvoiceLines(
+    [{ title: 'Chain', sku: 'TRC-22', quantity: 1, price: 1000, huid: ' HU12AB ' }],
+    3,
+  )
+  assert.equal(line.huid, 'HU12AB')
+})
+
 test('the verification example: 5g × ₹306 + 5g × ₹20 + ₹200 add-on @ 3%', () => {
   const priced = buildPricedOrder(
     [{ title: 'Verification ring', sku: 'SKU-VERIFY', quantity: 1, price: 1884.9, priceAdjustment: 200 }],

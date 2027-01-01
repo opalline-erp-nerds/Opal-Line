@@ -499,6 +499,39 @@ const listOf = (table: any, orderCol?: any) =>
     }
   }
 
+/** Keep ERP sales marked Manual after Shopify assigns a # order name. */
+async function withInvoiceOrderMarks<T extends { shopifyOrder?: string | null }>(rows: T[]): Promise<Array<T & { orderTags: string | null; orderInternalId: string | null }>> {
+  const ids = [...new Set(rows.map((row) => String(row.shopifyOrder ?? '').trim()).filter(Boolean))]
+  const orders = ids.length > 0
+    ? await db!.select({
+        shopifyId: s.salesOrders.shopifyId,
+        tags: s.salesOrders.tags,
+        internalId: s.salesOrders.internalId,
+      }).from(s.salesOrders).where(inArray(s.salesOrders.shopifyId, ids))
+    : []
+  const byShopifyId = new Map(orders.map((order) => [String(order.shopifyId ?? ''), order]))
+  return rows.map((row) => {
+    const order = byShopifyId.get(String(row.shopifyOrder ?? '').trim())
+    return {
+      ...row,
+      orderTags: order?.tags ?? null,
+      orderInternalId: order?.internalId ?? null,
+    }
+  })
+}
+
+async function withInvoiceItemHuid<T extends { sku?: string | null; huid?: string | null }>(rows: T[]): Promise<T[]> {
+  const missing = [...new Set(rows.filter((row) => !String(row.huid ?? '').trim()).map((row) => String(row.sku ?? '').trim()).filter(Boolean))]
+  if (missing.length === 0) return rows
+  const products = await db!.select({ sku: s.products.sku, huid: s.products.huid }).from(s.products).where(inArray(s.products.sku, missing))
+  const huidBySku = new Map(products.map((product) => [String(product.sku ?? ''), String(product.huid ?? '').trim()]))
+  return rows.map((row) => {
+    if (String(row.huid ?? '').trim()) return row
+    const huid = huidBySku.get(String(row.sku ?? '').trim())
+    return huid ? { ...row, huid } : row
+  })
+}
+
 /** One `product_variants` row, as the catalogue endpoints return it. */
 type ProductVariantRow = typeof s.productVariants.$inferSelect
 
@@ -1907,14 +1940,24 @@ dbRouter.post('/products/link-suppliers', requirePermission('purchase', 'edit'),
 })
 dbRouter.get('/suppliers/:id', oneOf(s.suppliers, s.suppliers.id))
 
-dbRouter.get('/invoices', listOf(s.salesInvoices, s.salesInvoices.date))
+dbRouter.get('/invoices', async (req, res) => {
+  if (!requireDb(res)) return
+  try {
+    const result = await paginate(s.salesInvoices, req.query, s.salesInvoices.date, req)
+    result.data = await withInvoiceOrderMarks(result.data.map(stripHash))
+    res.json(result)
+  } catch (err) {
+    logger.error({ err }, 'invoice list failed')
+    res.status(500).json({ error: 'Internal server error' })
+  }
+})
 dbRouter.get('/invoices/with-items', async (req, res) => {
   if (!requireDb(res)) return
   try {
     const limit = Math.min(200, Math.max(1, num(req.query.limit, 100)))
-    const invoices = await db!.select().from(s.salesInvoices).orderBy(desc(s.salesInvoices.date)).limit(limit)
+    const invoices = await withInvoiceOrderMarks(await db!.select().from(s.salesInvoices).orderBy(desc(s.salesInvoices.date)).limit(limit))
     const ids = invoices.map((i) => i.id)
-    const items = ids.length > 0 ? await db!.select().from(s.salesInvoiceItems).where(inArray(s.salesInvoiceItems.invoiceId, ids)) : []
+    const items = ids.length > 0 ? await withInvoiceItemHuid(await db!.select().from(s.salesInvoiceItems).where(inArray(s.salesInvoiceItems.invoiceId, ids))) : []
     const byInvoice = new Map<string, typeof items>()
     for (const it of items) {
       const key = String(it.invoiceId ?? '')
@@ -1927,12 +1970,23 @@ dbRouter.get('/invoices/with-items', async (req, res) => {
     res.status(500).json({ error: 'Internal server error' })
   }
 })
-dbRouter.get('/invoices/:id', oneOf(s.salesInvoices, s.salesInvoices.id))
+dbRouter.get('/invoices/:id', async (req, res) => {
+  if (!requireDb(res)) return
+  try {
+    const rows = await db!.select().from(s.salesInvoices).where(eq(s.salesInvoices.id, routeParam(req.params.id))).limit(1)
+    if (!rows[0]) return res.status(404).json({ error: 'Not found' })
+    const [invoice] = await withInvoiceOrderMarks([stripHash(rows[0])])
+    res.json(invoice)
+  } catch (err) {
+    logger.error({ err }, 'invoice get failed')
+    res.status(500).json({ error: 'Internal server error' })
+  }
+})
 
 dbRouter.get('/invoices/:id/items', async (req, res) => {
   if (!requireDb(res)) return
   try {
-    const rows = await db!.select().from(s.salesInvoiceItems).where(eq(s.salesInvoiceItems.invoiceId, routeParam(req.params.id)))
+    const rows = await withInvoiceItemHuid(await db!.select().from(s.salesInvoiceItems).where(eq(s.salesInvoiceItems.invoiceId, routeParam(req.params.id))))
   res.json(rows)
   } catch {
     res.status(500).json({ error: 'Internal server error' })
