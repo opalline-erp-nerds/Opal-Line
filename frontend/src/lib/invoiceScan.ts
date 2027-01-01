@@ -19,6 +19,13 @@ export interface InvoiceDraftLine {
   qty: string
   netWeight: string
   makingCharge: string
+  /** Total making rupees for the line when parent and variant are priced separately. */
+  makingValue?: string
+  additiveVariant?: boolean
+  parentNetWeight?: string
+  parentMakingCharge?: string
+  variantNetWeight?: string
+  variantMakingCharge?: string
   pieceRate: string
   priceAdjustment: string
   /** Catalogue stock for this row. Null on a hand-typed line (not stock-checked). */
@@ -38,6 +45,7 @@ export function emptyInvoiceLine(): InvoiceDraftLine {
     qty: '1',
     netWeight: '',
     makingCharge: '',
+    makingValue: '',
     pieceRate: '',
     priceAdjustment: '',
     stock: null,
@@ -60,6 +68,12 @@ export function lineFromSellable(item: SellableItem): InvoiceDraftLine {
     qty: '1',
     netWeight: pieceRate ? '' : item.netWeight != null ? String(item.netWeight) : '',
     makingCharge: pieceRate ? '' : item.makingCharge != null ? String(item.makingCharge) : '',
+    makingValue: '',
+    additiveVariant: Boolean(item.additiveVariant),
+    parentNetWeight: item.parentNetWeight != null ? String(item.parentNetWeight) : '',
+    parentMakingCharge: item.parentMakingCharge != null ? String(item.parentMakingCharge) : '',
+    variantNetWeight: item.variantNetWeight != null ? String(item.variantNetWeight) : '',
+    variantMakingCharge: item.variantMakingCharge != null ? String(item.variantMakingCharge) : '',
     pieceRate: pieceRate ? String(item.fixedPieceRate) : '',
     priceAdjustment: item.priceAdjustment ? String(item.priceAdjustment) : '',
     stock: item.stock,

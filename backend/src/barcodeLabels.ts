@@ -38,6 +38,8 @@ interface LabelOptions {
   brand: string
   copies: number
   codeLength?: number
+  /** Text size multiplier from the label page. 1 keeps the reference artwork. */
+  fontScale?: number
 }
 
 const DEFAULT_OPTIONS: LabelOptions = {
@@ -292,6 +294,7 @@ export function fieldMaxWidthMm(
   design: LabelDesign,
   field: LabelFieldDesign,
   showQR: boolean,
+  textScale = 1,
 ): number {
   const quiet = qrQuietMm(design)
   let maxWidth = showQR ? field.maxWidth : design.width - field.x
@@ -306,12 +309,50 @@ export function fieldMaxWidthMm(
 
   // Only lines whose row actually crosses the QR box are pushed left of it.
   const boxTop = qrTopMm(design) - quiet
-  const capTop = field.baseline - field.capHeight * ZPL_CAP_RATIO
+  const drawnCap = field.capHeight * textScale * ZPL_CAP_RATIO
+  const capTop = field.baseline - drawnCap
   const overlap = Math.min(field.baseline, design.qr.bottom) - Math.max(capTop, boxTop)
-  if (overlap > field.capHeight * ZPL_CAP_RATIO * 0.25) {
+  if (overlap > drawnCap * 0.25) {
     maxWidth = Math.min(maxWidth, design.qr.x - quiet - field.x)
   }
   return Math.max(0, maxWidth)
+}
+
+const TEXT_SCALE_MIN = 0.7
+const TEXT_SCALE_MAX = 1.5
+const TEXT_GROW_GAP_MM = 0.28
+const TEXT_COLUMN_MM = 8
+
+export function requestedTextScale(fontScale: number | undefined): number {
+  const n = Number(fontScale)
+  const value = Number.isFinite(n) ? n : 1
+  return Math.min(TEXT_SCALE_MAX, Math.max(TEXT_SCALE_MIN, value))
+}
+
+/** Grow type only as far as the label can hold, so a larger setting stays readable. */
+export function fittedFieldTextScale(
+  design: LabelDesign,
+  field: LabelFieldDesign,
+  fontScale: number | undefined,
+): number {
+  const want = requestedTextScale(fontScale)
+  if (want <= 1) return want
+  return Math.min(want, Math.max(1, maxGrownFieldTextScale(design, field)))
+}
+
+function maxGrownFieldTextScale(design: LabelDesign, field: LabelFieldDesign): number {
+  const cap1 = field.capHeight * ZPL_CAP_RATIO
+  if (cap1 <= 0) return 1
+  let maxS = (field.baseline - 0.12) / cap1
+  const desc1 = (field.capHeight / ZPL_EM_RATIO) * (1 - CAP_HEIGHT)
+  if (desc1 > 0) maxS = Math.min(maxS, (design.height - 0.12 - field.baseline) / desc1)
+  for (const other of design.fields) {
+    if (other.kind === field.kind) continue
+    if (Math.abs(other.x - field.x) > TEXT_COLUMN_MM) continue
+    if (other.baseline >= field.baseline - 1.2) continue
+    maxS = Math.min(maxS, (field.baseline - other.baseline - TEXT_GROW_GAP_MM) / cap1)
+  }
+  return maxS
 }
 
 // Helvetica-Bold advance widths (1000 units per em) for printable ASCII. Used
@@ -1001,9 +1042,10 @@ function drawDesignLabel(
     if (!field) continue
     // The reference's `h` spans ascender to descender: the em size behind it is
     // `h / 0.925`, and `w` over that em size is the condensation it asks for.
-    const fontSizeMm = field.capHeight / ZPL_EM_RATIO
+    const textScale = fittedFieldTextScale(design, field, opts.fontScale)
+    const fontSizeMm = (field.capHeight / ZPL_EM_RATIO) * textScale
     const baseScale = field.refWidth / fontSizeMm
-    const maxWidthMm = fieldMaxWidthMm(design, field, opts.showQR !== false)
+    const maxWidthMm = fieldMaxWidthMm(design, field, opts.showQR !== false, textScale)
     const fitted = fitDesignText(measure, entry.text, mmToPt(fontSizeMm), mmToPt(maxWidthMm), baseScale)
     doc.save()
     // PDFKit positions the top of the ascender; the reference positions the

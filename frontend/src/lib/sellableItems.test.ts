@@ -85,6 +85,7 @@ test('a product with variants emits one row per variant, never the parent', () =
   assert.equal(items[0]!.productId, 'p-1')
   assert.equal(items[0]!.netWeight, 10)
   assert.equal(items[0]!.makingCharge, 20)
+  assert.equal(items[0]!.huid, null)
   // Stock is the VARIANT's count, not the parent rollup (4 + 2 ≠ 8).
   assert.equal(items[0]!.stock, 4)
   assert.equal(items[1]!.stock, 2)

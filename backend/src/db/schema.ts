@@ -478,6 +478,9 @@ export const salesInvoiceItems = pgTable('sales_invoice_items', {
   weight: numericNumber('weight'),
   silverRate: numericNumber('silver_rate'),
   makingCharge: numericNumber('making_charge'),
+  /** Total making rupees for the line. Additive variant lines store 300+40=340 here. */
+  makingValue: numericNumber('making_value'),
+  silverValue: numericNumber('silver_value'),
   tax: numericNumber('tax'),
   amount: numericNumber('amount'),
   /**

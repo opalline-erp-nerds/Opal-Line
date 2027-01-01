@@ -142,6 +142,7 @@ function App() {
             <Route path="/sales/loyalty" element={guarded('sales', <LoyaltyPage />)} />
             <Route path="/sales/returns" element={guarded('sales', <ReturnsPage />)} />
             <Route path="/sales/bookings" element={guarded('sales', <BookingsPage />)} />
+            <Route path="/sales/labels" element={guarded('sales', <BarcodeLabelsPage />)} />
 
             <Route path="/purchase/entry" element={guarded('purchase', <PurchaseEntryPage />)} />
             <Route path="/purchase/orders" element={guarded('purchase', <PurchaseOrdersPage />)} />

@@ -28,6 +28,7 @@ import { exportCsv } from '@/lib/export'
 import { formatCurrency, formatDate, todayIST } from '@/lib/format'
 import { printHtmlToPrinter } from '@/lib/printTemplate'
 import { lineTotalWeight, pickPurchaseLine } from '@/lib/purchaseLines'
+import { purchaseCostAutofill } from '@/lib/purchaseCost'
 import {
   buildPurchaseInvoicePayload,
   buildPurchaseReturnPayload,
@@ -38,7 +39,6 @@ import {
   purchaseQtyFeedback,
   purchaseDocumentHtml,
   purchaseEntryLineCost,
-  purchaseEntryLineTax,
   purchaseEntryTotals,
   purchaseIsIntraState,
   suggestDocumentNumber,
@@ -50,7 +50,7 @@ import { flattenPurchasableItems, purchasableItemOptions, resolveSellableByCode,
 import { cn } from '@/lib/utils'
 import type { Product, PurchaseInvoice, PurchaseReturn, Supplier } from '@/types'
 
-type PaymentMode = 'cash' | 'card' | 'upi' | 'bank'
+type PaymentMode = 'cash' | 'card' | 'upi' | 'bank' | 'credit'
 
 interface EntryHeader {
   supplier: string
@@ -93,6 +93,7 @@ const PAYMENTS: Array<{ value: PaymentMode; label: string }> = [
   { value: 'card', label: 'Card' },
   { value: 'upi', label: 'UPI' },
   { value: 'bank', label: 'Bank' },
+  { value: 'credit', label: 'Credit' },
 ]
 
 const BILL_TYPES = [
@@ -145,6 +146,7 @@ function blankLine(): Omit<DraftLine, 'key' | 'selected' | 'manual'> {
     qty: '1',
     weight: '',
     rate: '',
+    cost: '',
     perPieceWeight: '',
     cgstPercent: '0',
     sgstPercent: '0',
@@ -160,7 +162,7 @@ function filledFromItem(item: SellableItem, products: Product[]): Omit<DraftLine
   const pricingType = picked?.pricingType ?? item.pricingType
   const product = products.find((row) => row.id === item.productId)
   const gst = halvesOfGst(Number(product?.gst ?? 0))
-  const perPiece = pricingType === 'piece_rate' ? '' : (picked?.weight ?? '')
+  const perPiece = item.netWeight != null ? String(item.netWeight) : (picked?.weight ?? '')
   const qty = '1'
   return {
     product: picked?.product ?? item.productName,
@@ -172,6 +174,7 @@ function filledFromItem(item: SellableItem, products: Product[]): Omit<DraftLine
     qty,
     weight: perPiece ? lineTotalWeight(perPiece, qty) : '',
     rate: '',
+    cost: item.purBaseCost != null ? String(item.purBaseCost) : purchaseCostAutofill(product),
     perPieceWeight: perPiece,
     cgstPercent: gst.cgstPercent,
     sgstPercent: gst.sgstPercent,
@@ -205,6 +208,7 @@ function nextPurchaseBill(numbers: string[], date: string): string {
 
 function paymentCapture(entry: EntryHeader): { ok: true; paymentMethod: string; paymentDetail: string | null; paymentIfsc: string | null } | { ok: false; error: string } {
   if (entry.payment === 'cash') return { ok: true, paymentMethod: 'Cash', paymentDetail: null, paymentIfsc: null }
+  if (entry.payment === 'credit') return { ok: true, paymentMethod: 'Credit', paymentDetail: null, paymentIfsc: null }
   if (entry.payment === 'card') {
     const card = entry.cardNumber.replace(/\s/g, '')
     if (!/^\d{12,19}$/.test(card)) return { ok: false, error: 'Enter the card number' }
@@ -317,7 +321,7 @@ export default function PurchaseEntryPage() {
   }, [loading, invoices, returns])
 
   const sellables = useMemo(() => flattenPurchasableItems(products), [products])
-  const entryQtyFeedback = useMemo(() => purchaseQtyFeedback(lines, sellables), [lines, sellables])
+  const entryQtyFeedback = useMemo(() => purchaseQtyFeedback(lines, sellables, { limitToStock: false }), [lines, sellables])
   const returnQtyFeedback = useMemo(() => purchaseQtyFeedback(returnLines, sellables), [returnLines, sellables])
   const productOptions = useMemo(() => purchasableItemOptions(sellables), [sellables])
   const supplierOptions = useMemo(
@@ -356,7 +360,7 @@ export default function PurchaseEntryPage() {
     const update = (current: DraftLine[]) => current.map((line, lineIndex) => {
       if (lineIndex !== index) return line
       const next = { ...line, ...patch }
-      if (next.perPieceWeight && next.pricingType !== 'piece_rate' && (patch.qty !== undefined || patch.perPieceWeight !== undefined)) {
+      if (next.perPieceWeight && (patch.qty !== undefined || patch.perPieceWeight !== undefined)) {
         next.weight = lineTotalWeight(next.perPieceWeight, next.qty)
       }
       return next
@@ -466,16 +470,14 @@ export default function PurchaseEntryPage() {
         { label: 'Notes', value: entry.notes },
         { label: 'On file', value: 'Bill number, supplier, GSTIN, date, payment status, and lines. Stock is updated on save.' },
       ],
-      columns: ['Product', 'SKU', 'Qty', 'Weight', 'Rate', 'GST %', 'Amount'],
+      columns: ['Product', 'SKU', 'Qty', 'Cost', 'GST %', 'Amount'],
       rows: usable.map((line) => {
         const cost = purchaseEntryLineCost(line, sellables)
-        const tax = purchaseEntryLineTax(cost, line.cgstPercent, line.sgstPercent)
         const gst = `${line.cgstPercent || '0'} + ${line.sgstPercent || '0'}`
-        return [line.product, line.sku, line.qty, line.weight, line.rate || line.price, gst, money(cost + tax)]
+        return [line.product, line.sku, line.qty, line.cost, gst, money(cost)]
       }),
       totals: [
         { label: 'Items', value: String(totals.items) },
-        { label: 'Weight', value: grams(totals.weight) },
         { label: 'Value', value: money(totals.value) },
         { label: 'CGST', value: money(totals.cgst) },
         { label: 'SGST', value: money(totals.sgst) },
@@ -495,7 +497,7 @@ export default function PurchaseEntryPage() {
       setEntryError(payment.error)
       return
     }
-    const qtyError = firstPurchaseQtyError(purchaseQtyFeedback(lines, sellables))
+    const qtyError = firstPurchaseQtyError(purchaseQtyFeedback(lines, sellables, { limitToStock: false }))
     if (qtyError) {
       setEntryError(qtyError)
       return
@@ -554,13 +556,12 @@ export default function PurchaseEntryPage() {
         { label: 'Reason (print only)', value: returnHeader.reason },
         { label: 'Stock', value: 'Saving marks the return received and takes these quantities out of stock.' },
       ],
-      columns: ['Product', 'SKU', 'Qty', 'Weight', 'Rate', 'Amount'],
+      columns: ['Product', 'SKU', 'Qty', 'Cost', 'Amount'],
       rows: usable.map((line) => [
         line.product,
         line.sku,
         line.qty,
-        line.weight,
-        line.rate || line.price,
+        line.cost,
         money(purchaseEntryLineCost(line, sellables)),
       ]),
       totals: [
@@ -905,7 +906,6 @@ export default function PurchaseEntryPage() {
 
               <div className="flex flex-wrap gap-x-6 gap-y-1 text-sm text-muted-foreground">
                 <span>Items <strong className="text-foreground">{totals.items}</strong></span>
-                <span>Weight <strong className="text-foreground">{grams(totals.weight)}</strong></span>
                 <span>Value <strong className="text-foreground">{money(totals.value)}</strong></span>
                 <span>GST <strong className="text-foreground">{money(totals.tax)}</strong></span>
                 <span>Grand total <strong className="text-foreground">{money(totals.grandTotal)}</strong></span>
@@ -1332,8 +1332,7 @@ function LineTable({
             <th className="px-2 py-2 font-medium">Barcode</th>
             <th className="px-2 py-2 font-medium">Product name</th>
             <th className="px-2 py-2 font-medium">Qty</th>
-            <th className="px-2 py-2 font-medium">Weight (g)</th>
-            <th className="px-2 py-2 font-medium">Rate</th>
+            <th className="px-2 py-2 font-medium">Cost</th>
             <th className="px-2 py-2 text-right font-medium">Amount</th>
             <th className="px-2 py-2 font-medium">Action</th>
           </tr>
@@ -1341,9 +1340,7 @@ function LineTable({
         <tbody>
           {lines.map((line, index) => {
             const cost = purchaseEntryLineCost(line, sellables)
-            const tax = mode === 'entry' ? purchaseEntryLineTax(cost, line.cgstPercent, line.sgstPercent) : 0
             const qtyState = qtyFeedback[line.key]
-            const piece = line.pricingType === 'piece_rate'
             return (
               <tr key={line.key} className="border-t border-border/60">
                 {mode === 'return' ? (
@@ -1422,27 +1419,15 @@ function LineTable({
                   <Input
                     type="number"
                     min="0"
-                    step="0.001"
-                    value={line.weight}
-                    disabled={piece}
-                    aria-label={`Weight ${index + 1}`}
-                    className="h-8 w-20 text-right text-xs"
-                    onChange={(event) => onPatch(index, { weight: event.target.value, perPieceWeight: '' })}
-                  />
-                </td>
-                <td className="px-2 py-1.5">
-                  <Input
-                    type="number"
-                    min="0"
                     step="0.01"
-                    value={piece ? line.price : line.rate}
-                    aria-label={piece ? `Piece rate ${index + 1}` : `Rate ${index + 1}`}
-                    placeholder={piece ? '₹/pc' : '₹/g'}
+                    value={line.cost}
+                    aria-label={`Cost ${index + 1}`}
+                    placeholder="Cost"
                     className="h-8 w-24 text-right text-xs"
-                    onChange={(event) => onPatch(index, piece ? { price: event.target.value } : { rate: event.target.value })}
+                    onChange={(event) => onPatch(index, { cost: event.target.value })}
                   />
                 </td>
-                <td className="px-2 py-1.5 text-right text-xs tabular-nums">{money(cost + tax)}</td>
+                <td className="px-2 py-1.5 text-right text-xs tabular-nums">{money(cost)}</td>
                 <td className="px-2 py-1.5">
                   <Button type="button" variant="ghost" size="icon-sm" aria-label={`Remove line ${index + 1}`} onClick={() => onRemove(index)}>
                     <Trash2 className="h-3.5 w-3.5 text-red-600" />

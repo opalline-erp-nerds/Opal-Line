@@ -78,6 +78,16 @@ describe('normalizePurchaseItems', () => {
     assert.equal(line.cost, 250)
   })
 
+  it('keeps a supplied qty × cost even when the line also carries weight', () => {
+    const [line] = normalizePurchaseItems([
+      { product: 'Silver Ring', sku: '100001', qty: 2, weight: 50, rate: 0, cost: 3600, tax: 108 },
+    ])
+    assert.equal(line.qty, 2)
+    assert.equal(line.weight, 50)
+    assert.equal(line.cost, 3600)
+    assert.equal(line.amount, 3708)
+  })
+
   it('drops blank lines and floors quantity at 1', () => {
     const lines = normalizePurchaseItems([{ sku: '', product: '  ' }, { sku: 'AG-2', qty: 0 }])
     assert.equal(lines.length, 1)

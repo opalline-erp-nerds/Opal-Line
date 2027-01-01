@@ -71,72 +71,88 @@ test.describe('product codes & variants', () => {
 
     const dialog = page.getByRole('dialog')
     await expect(dialog).toBeVisible({ timeout: 10000 })
-    await dialog.getByLabel('Product title').fill(PRODUCT_NAME)
+    await dialog.getByLabel('Product name').fill(PRODUCT_NAME)
 
-    // No collection yet → no SKU: the field stays empty until the grouping
-    // that determines the prefix is selected.
-    await expect(dialog.getByLabel('Product SKU')).toHaveValue('')
-    await dialog.getByLabel('Category').selectOption('Silver Jewels')
-    await expect(dialog.getByLabel('Product SKU')).toHaveValue('')
-    await dialog.getByRole('button', { name: 'Select a collection…' }).click()
-    await page.getByRole('button', { name: 'Silver jewels', exact: true }).click()
+    // The SKU is displayed, never typed: the redesign dropped the manual
+    // "Product SKU" input in favour of a read-only chip that the backend
+    // proposes once a grouping is known.
+    const skuChip = dialog.getByText(/^SKU: /)
+    // The read-only SKU chip: `—` with no grouping, `…` while the proposal is
+    // in flight, and `PREFIX-GROUP-SEQ` once it lands.
+    const readSku = async () => (await skuChip.innerText()).replace(/^SKU:\s*/, '').trim()
+    await expect(skuChip).toHaveText('SKU: —')
 
-    // SKU minted under the saved format (collection "Silver jewels" → SIL).
-    await expect(dialog.getByLabel('Product SKU')).toHaveValue(/^TST-SIL-\d{4}$/)
+    // The Category select replaced the old Category + "Select a collection…"
+    // pair: the chosen category's collection IS the grouping that decides the
+    // SKU prefix, so switching it re-proposes the SKU.
+    await dialog.getByLabel('Category', { exact: true }).selectOption('CAT-SIL')
+    await expect(skuChip).toHaveText(/^SKU: TST-SIL-\d{4}$/, { timeout: 10000 })
 
-    // Switching the collection BEFORE saving re-proposes the SKU for that
+    // Switching the grouping BEFORE saving re-proposes the SKU for that
     // grouping's prefix, and switching back restores the original proposal.
-    await dialog.getByRole('button', { name: 'Silver jewels', exact: true }).click()
-    await page.getByRole('button', { name: 'Rings', exact: true }).click()
-    await expect(dialog.getByLabel('Product SKU')).toHaveValue(/^TST-RNG-\d{4}$/)
-    await dialog.getByRole('button', { name: 'Rings', exact: true }).click()
-    await page.getByRole('button', { name: 'Silver jewels', exact: true }).click()
-    await expect(dialog.getByLabel('Product SKU')).toHaveValue(/^TST-SIL-\d{4}$/)
+    await dialog.getByLabel('Category', { exact: true }).selectOption('CAT-RNG')
+    await expect.poll(readSku, { timeout: 10000 }).toMatch(/^TST-RNG-\d{4}$/)
+    await dialog.getByLabel('Category', { exact: true }).selectOption('CAT-SIL')
+    await expect.poll(readSku, { timeout: 10000 }).toMatch(/^TST-SIL-\d{4}$/)
 
     // Pricing inputs drive the auto price: (105 + 20) × 10g × 1.03 = 1287.5,
     // which locks the selling price field.
     await dialog.getByLabel('Silver rate').fill('105')
     await dialog.getByLabel('Net weight').fill('10')
-    await expect(dialog.getByLabel('Selling price')).toHaveValue('1287.5')
+    await dialog.getByLabel('Making charge').fill('20')
+    await expect(dialog.getByLabel('Selling price')).toHaveValue('1287.50')
 
     // ── 3. Shopify-style options → variants ──────────────────────────────
     await dialog.getByRole('button', { name: 'Add option' }).click()
     await dialog.getByLabel('Option 1 name').fill('Size')
-    const values = dialog.getByLabel('Values for Size')
-    await values.fill('S')
-    await values.press('Enter')
-    await values.fill('M')
-    await values.press('Enter')
+    // The redesign replaced the chip/token editor with a comma-separated
+    // text field (its placeholder documents the format).
+    const values = dialog.getByPlaceholder('Values, comma separated (e.g. S, M)')
+    await values.fill('S, M')
 
     // Two combinations, each with its own minted SKU (parent + value code).
     await expect(dialog.getByText('2 variants')).toBeVisible()
-    const parentSku = await dialog.getByLabel('Product SKU').inputValue()
-    await expect(dialog.getByLabel(`SKU for S`)).toHaveValue(new RegExp(`^${parentSku}-S$`))
-    await expect(dialog.getByLabel(`SKU for M`)).toHaveValue(new RegExp(`^${parentSku}-M$`))
+    const parentSku = await readSku()
+    await expect(dialog.getByLabel('SKU for Size S')).toHaveValue(new RegExp(`^${parentSku}-S$`))
+    await expect(dialog.getByLabel('SKU for Size M')).toHaveValue(new RegExp(`^${parentSku}-M$`))
 
-    // Each variant price is an ADD-ON over the product's selling price — the
-    // dialog says so verbatim ("0 sends the base price, 200 sends base + ₹200")
-    // and the field is labelled "Additional price for …". A freshly minted
-    // combination starts at 0: the base price, no add-on. Configure S = ₹200
-    // and M = ₹400 here so persistence can be proved after the round-trip.
-    await expect(dialog.getByLabel('Additional price for S')).toHaveValue('0')
-    await expect(dialog.getByLabel('Additional price for M')).toHaveValue('0')
-    await dialog.getByLabel('Additional price for S').fill('200')
-    await dialog.getByLabel('Additional price for M').fill('400')
+    // Each variant prices ITSELF from its own weight + making charge against
+    // the silver rate and GST: (rate + making) × weight × (1 + GST). The
+    // field the old dialog called "Additional price for …" is now the
+    // read-only "Total price for …", and the parent's base price must absorb
+    // none of it. A freshly minted combination starts with no weight, so its
+    // total is still "—": the base price, no add-on. Configure S = 10 g /
+    // ₹20 and M = 15 g / ₹20 here so persistence can be proved after the
+    // round-trip.
+    await expect(dialog.getByLabel('Total price for Size S')).toHaveValue('—')
+    await expect(dialog.getByLabel('Total price for Size M')).toHaveValue('—')
+    await dialog.getByLabel('Weight for Size S').fill('10')
+    await dialog.getByLabel('Making charge for Size S').fill('20')
+    await dialog.getByLabel('Weight for Size M').fill('15')
+    await dialog.getByLabel('Making charge for Size M').fill('20')
+    // (105 + 20) × 10g × 1.03 = 1287.50 for S, × 15g = 1931.25 for M.
+    await expect(dialog.getByLabel('Total price for Size S')).toHaveValue('1287.50')
+    await expect(dialog.getByLabel('Total price for Size M')).toHaveValue('1931.25')
 
-    // Recomputing the base ((105 + 30) × 10g × 1.03) changes the PARENT's
-    // selling price but must never be copied into the add-ons — each row keeps
-    // whatever the user configured (mirroring would double every variant).
-    await dialog.getByLabel('Making charge').fill('30')
-    await expect(dialog.getByLabel('Selling price')).toHaveValue('1390.5')
-    await expect(dialog.getByLabel('Additional price for S')).toHaveValue('200')
-    await expect(dialog.getByLabel('Additional price for M')).toHaveValue('400')
+    // Recomputing the parent's price (its own net weight) changes the PARENT's
+    // selling price but must never be copied into the variant rows — each row
+    // keeps whatever the user configured (mirroring would double every variant).
+    await dialog.getByLabel('Net weight').fill('12')
+    await expect(dialog.getByLabel('Selling price')).toHaveValue('1545.00')
+    await expect(dialog.getByLabel('Total price for Size S')).toHaveValue('1287.50')
+    await expect(dialog.getByLabel('Total price for Size M')).toHaveValue('1931.25')
+    await dialog.getByLabel('Net weight').fill('10')
+    await expect(dialog.getByLabel('Selling price')).toHaveValue('1287.50')
 
-    await dialog.getByLabel('Stock for S').fill('3')
-    await dialog.getByLabel('Stock for M').fill('5')
+    await dialog.getByLabel('Stock for Size S').fill('3')
+    await dialog.getByLabel('Stock for Size M').fill('5')
 
-    // No Shopify push from the test (the dev store may be unreachable).
-    await dialog.getByRole('switch').last().click()
+    // No Shopify push from the test (the dev store may be unreachable). The
+    // switch moved out of last position — address it by its own label.
+    const pushSwitch = dialog.locator('label', { hasText: 'Push to Shopify' }).getByRole('switch')
+    await expect(pushSwitch).toHaveAttribute('aria-checked', 'true')
+    await pushSwitch.click()
+    await expect(pushSwitch).toHaveAttribute('aria-checked', 'false')
     await dialog.getByRole('button', { name: 'Save' }).click()
     await expect(dialog).toHaveCount(0, { timeout: 20000 })
 
@@ -151,53 +167,68 @@ test.describe('product codes & variants', () => {
     await row.getByRole('link', { name: PRODUCT_NAME }).first().click()
     await expect(page.getByRole('heading', { level: 1 }).first()).toContainText(PRODUCT_NAME, { timeout: 20000 })
 
-    await expect(page.getByText('Variants', { exact: true })).toBeVisible()
+    // The heading above the table spells out the option set: "Variants · Size
+    // · 2 combinations" (the standalone "Variants" label is gone).
+    await expect(page.getByText(/Variants .*2 combinations/)).toBeVisible()
     const variantsTable = page.getByRole('table').filter({ hasText: `${parentSku}-S` })
-    await expect(variantsTable.getByRole('cell', { name: 'S', exact: true })).toBeVisible()
-    await expect(variantsTable.getByRole('cell', { name: 'M', exact: true })).toBeVisible()
+    await expect(variantsTable.getByRole('cell', { name: 'Size S', exact: true })).toBeVisible()
+    await expect(variantsTable.getByRole('cell', { name: 'Size M', exact: true })).toBeVisible()
     // Parent stock is the sum of the variant stocks (3 + 5).
     await expect(page.getByText('8 pcs', { exact: true }).first()).toBeVisible()
-    // The detail table shows each variant's EFFECTIVE GST-inclusive price
-    // (base + add-on × 1.03): ₹1,390.50 + ₹200 × 1.03 = ₹1,596.50 for S,
-    // + ₹400 × 1.03 = ₹1,802.50 for M.
+    // The detail table shows each variant's EFFECTIVE GST-inclusive price,
+    // which the form now derives from the variant's OWN weight + making
+    // charge: (105 + 20) × 10g × 1.03 = ₹1,287.50 for S and × 15g =
+    // ₹1,931.25 for M. The redesigned table puts Price in the 5th column
+    // (Variant | SKU | Barcode | Net Wt | Price | Available).
     // Filter by the row's SKU text: a nested `has:` locator rooted at the table
     // does not compose into a row-relative locator and matches no cells.
     const sRow = variantsTable.getByRole('row').filter({ hasText: `${parentSku}-S` })
     const mRow = variantsTable.getByRole('row').filter({ hasText: `${parentSku}-M` })
-    await expect(sRow.getByRole('cell').nth(2)).toHaveText('₹1,596.5')
-    await expect(mRow.getByRole('cell').nth(2)).toHaveText('₹1,802.5')
+    await expect(sRow.getByRole('cell').nth(4)).toHaveText('₹1,287.50')
+    await expect(mRow.getByRole('cell').nth(4)).toHaveText('₹1,931.25')
 
-    // Stored shape: the durable EX-GST delta is on `priceAdjustment`,
-    // `sellingPrice` is the effective GST-inclusive mirror, and the PARENT's
+    // Stored shape: each variant's own price is the GST-inclusive total, the
+    // delta over the parent's base rides on `priceAdjustment`, and the PARENT's
     // base price absorbed neither.
     const savedList = (await (await page.request.get('/api/v1/db/products?limit=200')).json()) as {
       data?: Array<{ id: string; name: string; sellingPrice: number }>
     }
     const savedProduct = (savedList.data ?? []).find((p) => p.name === PRODUCT_NAME)
     expect(savedProduct, 'the product must exist in the API').toBeTruthy()
-    expect(Number(savedProduct!.sellingPrice)).toBe(1390.5, 'the base price must not absorb the add-ons')
+    expect(Number(savedProduct!.sellingPrice)).toBe(1287.5, 'the base price must not absorb the variant prices')
     const storedVariants = (await (
       await page.request.get(`/api/v1/db/products/${savedProduct!.id}/variants`)
     ).json()) as { variants?: Array<{ title: string; sellingPrice: number; priceAdjustment: number }> }
-    const storedS = (storedVariants.variants ?? []).find((v) => v.title === 'S')
-    const storedM = (storedVariants.variants ?? []).find((v) => v.title === 'M')
-    expect(Number(storedS?.priceAdjustment)).toBe(200)
-    expect(Number(storedM?.priceAdjustment)).toBe(400)
-    expect(Number(storedS?.sellingPrice)).toBe(1596.5)
-    expect(Number(storedM?.sellingPrice)).toBe(1802.5)
+    // The redesign names the rows after the OPTION + value ("Size S"), not the
+    // bare value.
+    const storedS = (storedVariants.variants ?? []).find((v) => v.title === 'Size S')
+    const storedM = (storedVariants.variants ?? []).find((v) => v.title === 'Size M')
+    // S is priced exactly like the base → no delta; M's GST-inclusive delta of
+    // 643.75 is stored EX-GST (643.75 ÷ 1.03 = 625), which is what every
+    // consumer multiplies back by 1.03.
+    expect(Number(storedS?.priceAdjustment)).toBe(0)
+    expect(Number(storedM?.priceAdjustment)).toBe(625)
+    expect(Number(storedS?.sellingPrice)).toBe(1287.5)
+    expect(Number(storedM?.sellingPrice)).toBe(1931.25)
 
     // ── 5. Edit round-trip keeps options, values and variant codes ───────
-    await page.getByRole('button', { name: /Edit Product/i }).click()
+    // The detail page renamed "Edit Product" to a plain "Edit", and it opens
+    // the classic product editor (its own dialog), not the new popup form.
+    await page.getByRole('button', { name: 'Edit', exact: true }).click()
     const editDialog = page.getByRole('dialog')
     await expect(editDialog.getByLabel('Option 1 name')).toHaveValue('Size')
+    // The editor renders the option values as chips (S × / M ×), so its
+    // "Values for …" input is empty on re-open — the two combinations below
+    // are what prove the values survived.
     await expect(editDialog.getByLabel('Values for Size')).toBeVisible()
     await expect(editDialog.getByText('2 variants')).toBeVisible({ timeout: 10000 })
-    await expect(editDialog.getByLabel(`SKU for S`)).toHaveValue(new RegExp(`^${parentSku}-S$`))
-    // Add-ons reopen as the ADD-ON values (not the effective mirror), and the
-    // parent's selling price is still the untouched base.
-    await expect(editDialog.getByLabel('Selling price')).toHaveValue('1390.5')
-    await expect(editDialog.getByLabel('Additional price for S')).toHaveValue('200')
-    await expect(editDialog.getByLabel('Additional price for M')).toHaveValue('400')
+    await expect(editDialog.getByLabel(`SKU for Size S`)).toHaveValue(new RegExp(`^${parentSku}-S$`))
+    // Each variant re-opens with the price its own weight + making charge
+    // produced (the editor shows that effective price in its per-row price
+    // field), and the parent's selling price is still the untouched base.
+    await expect(editDialog.getByLabel('Selling price')).toHaveValue('1287.5')
+    await expect(editDialog.getByLabel('Additional price for Size S')).toHaveValue('1287.5')
+    await expect(editDialog.getByLabel('Additional price for Size M')).toHaveValue('1931.25')
     // A saved product's SKU is read-only: an edit never rewrites it.
     await expect(editDialog.getByLabel('Product SKU')).toHaveValue(parentSku)
     await expect(editDialog.getByLabel('Product SKU')).toHaveAttribute('readonly', '')

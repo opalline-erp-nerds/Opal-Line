@@ -16,6 +16,7 @@ import { randomBytes } from 'node:crypto'
 import { db } from './db/client'
 import * as schema from './db/schema'
 import { splitQtyAcrossVariants, type VariantWeightEntry } from './lib/variantSplit'
+import { purchaseAveragePatch } from './lib/purchaseAverageCost'
 import { enqueueShopifyJob, isListedOnShopify } from './shopifyOutbound'
 
 /** Anything the app can do to a stock balance. */
@@ -787,6 +788,9 @@ export async function applyStockMovement(input: StockMovementInput): Promise<num
       sku: schema.products.sku,
       stock: schema.products.stock,
       costPrice: schema.products.costPrice,
+      gst: schema.products.gst,
+      chargeOnTax: schema.products.chargeOnTax,
+      setup: schema.products.setup,
       shopifyId: schema.products.shopifyId,
     })
     .from(schema.products)
@@ -960,13 +964,19 @@ export async function applyStockMovement(input: StockMovementInput): Promise<num
 
   // Weighted-average cost, maintained on the way in only. Removing stock does
   // not revalue: the remaining units keep the average they were bought at.
+  // Pur base cost stays on setup; only the average moves.
   if (isInflow(type) && qty > 0 && unitCost > 0) {
-    patch.costPrice = nextCostAfterStockIn({
+    const averaged = purchaseAveragePatch({
+      setup: row.setup,
+      costPrice: row.costPrice,
+      gst: row.gst,
+      chargeOnTax: row.chargeOnTax,
       oldStock: num(row.stock),
-      oldCost: num(row.costPrice),
       addedQty: qty,
-      unitValue: unitCost,
+      unitCost,
     })
+    patch.costPrice = averaged.avgPurCost
+    patch.setup = averaged.setup
   }
 
   await client.update(schema.products).set(patch as never).where(eq(schema.products.id, row.id))

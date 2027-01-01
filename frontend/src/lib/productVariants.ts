@@ -69,9 +69,9 @@ export function variantHasOwnPricing(v: { makingCharge?: number | string | null 
 }
 
 /**
- * Independent variant price: (silver rate + making charge) × own weight, plus
- * GST. This is the same rule the backend save and reprice apply, so a variant
- * is never charged the parent product's price.
+ * Stored variant add-on price: (silver rate + making charge) × variant weight,
+ * plus GST. Blank weight or making charge is 0. This is the ADD-ON only —
+ * the parent product is added later by additiveVariantSalePrice.
  */
 export function independentVariantPrice(
   weight: number | null | undefined,
@@ -79,12 +79,13 @@ export function independentVariantPrice(
   silverRate: number | null | undefined,
   gstRate: number | null | undefined,
 ): number | null {
-  const w = Number(weight)
+  const w = Number(weight ?? 0)
   const m = Number(makingCharge ?? 0)
   const r = Number(silverRate)
   const g = Number(gstRate ?? 0)
-  if (![w, m, r, g].every(Number.isFinite) || w <= 0 || r <= 0) return null
-  return Math.round((r + m) * w * (1 + g / 100) * 100) / 100
+  if (![w, m, r, g].every(Number.isFinite) || r <= 0) return null
+  if (w <= 0 && m <= 0) return 0
+  return Math.round((r + m) * Math.max(0, w) * (1 + g / 100) * 100) / 100
 }
 
 /** Variant's own price without GST: (silver rate + making charge) × weight. */

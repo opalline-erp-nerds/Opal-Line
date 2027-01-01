@@ -2,8 +2,7 @@ import { toast, promptDialog } from '@/components/ui/confirm'
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import type { ColumnDef } from '@/lib/table'
-import { AlertTriangle, Coins, Download, FileText, MoreHorizontal, Pencil, Plus, RefreshCcw, Search, UserPlus, Users, Mail, Phone, ShoppingBag, CircleDollarSign } from 'lucide-react'
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
+import { AlertTriangle, Coins, Download, MoreHorizontal, Pencil, Plus, RefreshCcw, Search, UserPlus, Mail, Phone, ShoppingBag } from 'lucide-react'
 import { PageHeader } from '@/components/ui/page-header'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -25,7 +24,9 @@ import {
 import { backupApi, dbApi, shopifyApi } from '@/lib/api'
 import { describeSyncResult } from '@/lib/syncResult'
 import { exportTable } from '@/lib/export'
-import type { Customer, Customer360, Invoice, LoyaltyEntry, SalesOrder } from '@/types'
+import { SalesKpiStrip, salesStickyActionsMeta, salesTableCellClass, salesTableHeadClass } from '@/components/sales/sales-kpi-strip'
+import { customerMissingContact, customerRecordKeys, customerRecordMatches, invoiceBalance, lookupCustomerValue } from '@/lib/salesList'
+import type { Customer, Customer360, Invoice, LoyaltyCustomerRow, LoyaltyEntry, SalesOrder } from '@/types'
 import { formatCurrency, formatDate, formatNumber } from '@/lib/format'
 import { initials } from '@/lib/utils'
 
@@ -41,6 +42,12 @@ export default function CustomersPage() {
   const [customers, setCustomers] = useState<Customer[]>([])
   const [loading, setLoading] = useState(true)
   const [query, setQuery] = useState('')
+  const [cityFilter, setCityFilter] = useState('')
+  const [balanceFilter, setBalanceFilter] = useState('')
+  const [missingFilter, setMissingFilter] = useState('')
+  const [invoices, setInvoices] = useState<Invoice[]>([])
+  const [orders, setOrders] = useState<SalesOrder[]>([])
+  const [loyaltyRows, setLoyaltyRows] = useState<LoyaltyCustomerRow[]>([])
   const [importing, setImporting] = useState(false)
   const [syncing, setSyncing] = useState(false)
   const [piiGap, setPiiGap] = useState(0)
@@ -99,7 +106,7 @@ export default function CustomersPage() {
         if (cancelled) return
         setCustomerOrders(
           orders
-            .filter((o) => o.customer === viewCustomer.name)
+            .filter((o) => customerRecordMatches(viewCustomer, { name: o.customer, phone: o.customerPhone, email: o.customerEmail }))
             .sort((a, b) => String(b.date).localeCompare(String(a.date)))
             .slice(0, 5),
         )
@@ -111,7 +118,7 @@ export default function CustomersPage() {
         if (cancelled) return
         setCustomerInvoices(
           invoices
-            .filter((inv) => inv.customer === viewCustomer.name)
+            .filter((inv) => customerRecordMatches(viewCustomer, { name: inv.customer, phone: inv.customerPhone, email: inv.customerEmail }))
             .sort((a, b) => String(b.date).localeCompare(String(a.date))),
         )
       })
@@ -126,6 +133,9 @@ export default function CustomersPage() {
       setCustomers(d)
       setLoading(false)
     }).catch(() => setLoading(false))
+    dbApi.getInvoices().then(setInvoices).catch(() => undefined)
+    dbApi.getSalesOrders().then(setOrders).catch(() => undefined)
+    dbApi.loyaltyCustomers({ limit: 500 }).then((r) => setLoyaltyRows(r.customers ?? [])).catch(() => undefined)
     refreshPiiGap()
   }, [refreshPiiGap])
 
@@ -332,14 +342,50 @@ export default function CustomersPage() {
     }
   }
 
+  const customerMoney = useMemo(() => {
+    const balance = new Map<string, number>()
+    const gstin = new Map<string, string>()
+    for (const inv of invoices) {
+      const keys = customerRecordKeys({ name: inv.customer, phone: inv.customerPhone, email: inv.customerEmail })
+      if (keys.length === 0) continue
+      const due = invoiceBalance(inv)
+      for (const key of keys) {
+        balance.set(key, (balance.get(key) ?? 0) + due)
+        if (inv.buyerGstin && !gstin.has(key)) gstin.set(key, inv.buyerGstin)
+      }
+    }
+    const lastOrder = new Map<string, string>()
+    for (const order of orders) {
+      if (!order.date) continue
+      for (const key of customerRecordKeys({ name: order.customer, phone: order.customerPhone, email: order.customerEmail })) {
+        const prev = lastOrder.get(key)
+        if (!prev || String(order.date) > prev) lastOrder.set(key, String(order.date))
+      }
+    }
+    const loyalty = new Map(loyaltyRows.map((row) => [row.id, row.balance]))
+    return { balance, gstin, lastOrder, loyalty }
+  }, [invoices, orders, loyaltyRows])
+
+  const cityOptions = useMemo(() => {
+    const cities = [...new Set(customers.map((c) => c.city || c.province).filter(Boolean))] as string[]
+    return [{ value: '', label: 'City' }, ...cities.map((city) => ({ value: city, label: city }))]
+  }, [customers])
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
-    return customers.filter(
-      (c) => !q || c.name.toLowerCase().includes(q) || (c.email ?? '').toLowerCase().includes(q) || (c.phone ?? '').toLowerCase().includes(q),
-    )
-  }, [customers, query])
+    return customers.filter((c) => {
+      const matchQ = !q || c.name.toLowerCase().includes(q) || (c.email ?? '').toLowerCase().includes(q) || (c.phone ?? '').toLowerCase().includes(q)
+      const city = c.city || c.province || ''
+      const matchCity = !cityFilter || city === cityFilter
+      const balance = lookupCustomerValue(customerMoney.balance, c) ?? 0
+      const matchBalance = !balanceFilter || (balanceFilter === 'yes' ? balance > 0 : balance <= 0)
+      const matchMissing = !missingFilter || customerMissingContact(c)
+      return matchQ && matchCity && matchBalance && matchMissing
+    })
+  }, [customers, query, cityFilter, balanceFilter, missingFilter, customerMoney])
 
   const totalSpend = customers.reduce((a, c) => a + c.totalSpent, 0)
+  const missingContacts = customers.filter(customerMissingContact).length
 
   const columns = useMemo<ColumnDef<Customer>[]>(
     () => [
@@ -348,18 +394,14 @@ export default function CustomersPage() {
         header: 'Customer',
         meta: { headerClassName: 'min-w-[200px]' },
         cell: ({ row }) => {
-          const label = customerLabel(row.original.name, row.original.email, row.original.phone)
+          const missingName = !String(row.original.name ?? '').trim()
+          const label = missingName ? 'Name missing' : customerLabel(row.original.name, row.original.email, row.original.phone)
           return (
-            <div className="flex items-center gap-3">
-              <Avatar className="h-8 w-8">
-                <AvatarFallback className="bg-primary-100 text-primary-700">{initials(label)}</AvatarFallback>
-              </Avatar>
-              <div>
-                <p className="font-medium text-foreground">{label}</p>
-                <p className="flex items-center gap-1 text-[11px] text-muted-foreground">
-                  <Mail className="h-2.5 w-2.5" /> {row.original.email}
-                </p>
-              </div>
+            <div>
+              <p className="font-medium text-foreground">{label}</p>
+              {missingName || customerMissingContact(row.original) ? (
+                <button type="button" className="text-[11px] text-primary-700 hover:underline" onClick={(e) => { e.stopPropagation(); openEdit(row.original) }}>+ Add details</button>
+              ) : null}
             </div>
           )
         },
@@ -367,9 +409,14 @@ export default function CustomersPage() {
       {
         accessorKey: 'phone',
         header: 'Phone',
-        cell: ({ row }) => <span className="text-muted-foreground">{row.original.phone}</span>,
+        cell: ({ row }) => <span className="text-muted-foreground">{row.original.phone || 'Not available'}</span>,
       },
       { accessorKey: 'city', header: 'City', cell: ({ row }) => <span>{row.original.city || row.original.province || '—'}</span> },
+      {
+        id: 'gstin',
+        header: 'GSTIN',
+        cell: ({ row }) => <span className="text-muted-foreground">{lookupCustomerValue(customerMoney.gstin, row.original) || '—'}</span>,
+      },
       {
         accessorKey: 'orders',
         header: 'Orders',
@@ -378,54 +425,50 @@ export default function CustomersPage() {
       },
       {
         accessorKey: 'totalSpent',
-        header: 'Total Spent',
+        header: 'Total spent',
         meta: { align: 'right' as const },
-        cell: ({ row }) => <span className="font-semibold tabular-nums text-foreground">{formatCurrency(row.original.totalSpent)}</span>,
+        cell: ({ row }) => <span className="font-semibold tabular-nums text-foreground">{formatCurrency(row.original.totalSpent, { decimals: true })}</span>,
+      },
+      {
+        id: 'balance',
+        header: 'Balance',
+        meta: { align: 'right' as const },
+        cell: ({ row }) => {
+          const balance = lookupCustomerValue(customerMoney.balance, row.original) ?? 0
+          return <span className="tabular-nums">{balance > 0 ? formatCurrency(balance, { decimals: true }) : '—'}</span>
+        },
+      },
+      {
+        id: 'loyalty',
+        header: 'Loyalty',
+        meta: { align: 'right' as const },
+        cell: ({ row }) => {
+          const points = customerMoney.loyalty.get(row.original.id)
+          return <span className="tabular-nums text-muted-foreground">{points == null ? '— pts' : `${formatNumber(points)} pts`}</span>
+        },
+      },
+      {
+        id: 'lastOrder',
+        header: 'Last order',
+        cell: ({ row }) => {
+          const date = lookupCustomerValue(customerMoney.lastOrder, row.original)
+          return <span className="text-muted-foreground">{date ? formatDate(date) : '—'}</span>
+        },
       },
       {
         accessorKey: 'joined',
-        header: 'Customer Since',
+        header: 'Since',
         cell: ({ row }) => <span className="text-muted-foreground">{formatDate(row.original.joined)}</span>,
-      },
-      {
-        id: 'status',
-        header: 'Status',
-        meta: { align: 'center' as const },
-        cell: ({ row }) => <Badge variant={row.original.status === 'active' ? 'success' : 'muted'} dot>{row.original.status}</Badge>,
       },
       {
         id: 'actions',
         header: 'Actions',
-        meta: { align: 'right' as const },
+        meta: salesStickyActionsMeta,
         cell: ({ row }) => {
           const c = row.original
           return (
-            <TooltipProvider delayDuration={200}>
-            <div className="flex items-center justify-end gap-0.5">
-              <Tooltip>
-                <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon-sm" onClick={() => (window.location.href = `tel:${encodeURI(c.phone ?? '')}`)}>
-                  <Phone className="h-3.5 w-3.5" />
-                </Button>
-                </TooltipTrigger>
-                <TooltipContent>Call</TooltipContent>
-              </Tooltip>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon-sm" onClick={() => (window.location.href = `mailto:${encodeURI(c.email ?? '')}`)}>
-                  <Mail className="h-3.5 w-3.5" />
-                </Button>
-                </TooltipTrigger>
-                <TooltipContent>Email</TooltipContent>
-              </Tooltip>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                <Button variant="ghost" size="icon-sm" aria-label={`Customer 360 for ${customerLabel(c.name, c.email, c.phone)}`} onClick={() => navigate(`/sales/customers/${encodeURIComponent(c.id)}`)}>
-                  <FileText className="h-3.5 w-3.5" />
-                </Button>
-                </TooltipTrigger>
-                <TooltipContent>Customer 360</TooltipContent>
-              </Tooltip>
+            <div className="flex items-center justify-end gap-1">
+              <Button variant="outline" size="sm" onClick={() => navigate(`/sales/customers/${encodeURIComponent(c.id)}`)}>View</Button>
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button variant="ghost" size="icon-sm">
@@ -443,35 +486,33 @@ export default function CustomersPage() {
                   <DropdownMenuItem onClick={() => toggleStatus(c)}>
                     {c.status === 'inactive' ? 'Activate' : 'Deactivate'}
                   </DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => { window.location.href = `tel:${encodeURI(c.phone ?? '')}` }}>Call</DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => { window.location.href = `mailto:${encodeURI(c.email ?? '')}` }}>Email</DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
-            </TooltipProvider>
           )
         },
       },
     ],
-    [navigate],
+    [navigate, customerMoney],
   )
 
   return (
     <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
       <PageHeader
         title="Customers"
-        subtitle="Ecommerce customers who purchased through the Opal Line Shopify store."
+        subtitle="Online and counter customers."
         actions={
           <>
             <Button variant="outline" size="sm" onClick={() => exportTable('customers.csv', columns, filtered)}>
               <Download className="h-3.5 w-3.5" /> Export
             </Button>
+            <Button variant="outline" size="sm" onClick={() => csvInputRef.current?.click()} disabled={syncing}>
+              Import
+            </Button>
             <Button variant="outline" size="sm" onClick={() => syncCustomers(false)} disabled={syncing}>
               <RefreshCcw className="h-3.5 w-3.5" /> Sync Customers
-            </Button>
-            <Button variant="ghost" size="sm" onClick={() => syncCustomers(true)} disabled={syncing}>
-              {syncing ? 'Checking...' : 'Check for the CSV'}
-            </Button>
-            <Button variant="ghost" size="sm" onClick={() => csvInputRef.current?.click()} disabled={syncing}>
-              Import the CSV file
             </Button>
             <input
               ref={csvInputRef}
@@ -517,12 +558,14 @@ export default function CustomersPage() {
         </div>
       ) : null}
 
-      <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <SummaryTile icon={Users} label="Total Customers" value={String(customers.length)} sub={`${customers.filter((c) => c.status === 'active').length} active`} tint="bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300" />
-        <SummaryTile icon={Mail} label="Email Subscribers" value={String(customers.filter((c) => c.email).length)} sub="With email on file" tint="bg-info-50 text-info-700" />
-        <SummaryTile icon={ShoppingBag} label="Repeat Customers" value={String(customers.filter((c) => (c.orders ?? 0) >= 2).length)} sub="More than 1 order" tint="bg-success-50 text-success-700" />
-        <SummaryTile icon={CircleDollarSign} label="Lifetime Value" value={formatCurrency(totalSpend)} sub="All customers" tint="bg-warning-50 text-warning-700" />
-      </div>
+      <SalesKpiStrip
+        items={[
+          { label: 'Total customers', value: String(customers.length) },
+          { label: 'Repeat customers', value: String(customers.filter((c) => (c.orders ?? 0) >= 2).length) },
+          { label: 'Lifetime value', value: formatCurrency(totalSpend, { decimals: true }) },
+          { label: 'Missing contact details', value: String(missingContacts) },
+        ]}
+      />
 
       <Card>
         <CardContent className="space-y-4 p-4">
@@ -530,15 +573,32 @@ export default function CustomersPage() {
             <div className="relative min-w-[240px] flex-1">
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
-                placeholder="Search name, email, phone..."
+                placeholder="Search name, phone, number"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 className="pl-9"
               />
             </div>
-            <div className="ml-auto text-xs text-muted-foreground">
-              <span className="font-semibold text-foreground">{filtered.length}</span> of {customers.length} customers
-            </div>
+            <Select options={cityOptions} value={cityFilter} onValueChange={setCityFilter} className="w-[140px]" />
+            <Select
+              options={[
+                { value: '', label: 'Has balance' },
+                { value: 'yes', label: 'Has balance' },
+                { value: 'no', label: 'No balance' },
+              ]}
+              value={balanceFilter}
+              onValueChange={setBalanceFilter}
+              className="w-[140px]"
+            />
+            <Select
+              options={[
+                { value: '', label: 'Missing details' },
+                { value: 'yes', label: 'Missing details' },
+              ]}
+              value={missingFilter}
+              onValueChange={setMissingFilter}
+              className="w-[160px]"
+            />
           </div>
 
           {selected.length > 0 && (
@@ -558,8 +618,11 @@ export default function CustomersPage() {
             columns={columns}
             data={filtered}
             loading={loading}
+            headClassName={salesTableHeadClass}
+            cellClassName={salesTableCellClass}
             emptyMessage="No customers found"
           />
+          <p className="text-[11px] text-muted-foreground">Customer profile shows: address, purchase history, invoices, returns, payments, birthday and notes.</p>
         </CardContent>
       </Card>
 
@@ -837,23 +900,6 @@ export default function CustomersPage() {
         </div>
       </AppDialog>
     </div>
-  )
-}
-
-function SummaryTile({ icon: Icon, label, value, sub, tint }: { icon: React.ComponentType<{ className?: string }>; label: string; value: string; sub?: string; tint: string }) {
-  return (
-    <Card className="p-3 sm:p-4">
-      <div className="flex items-center gap-3">
-        <div className={`flex h-10 w-10 items-center justify-center rounded-lg ${tint}`}>
-          <Icon className="h-5 w-5" />
-        </div>
-        <div>
-          <p className="text-[11px] uppercase tracking-wide text-muted-foreground">{label}</p>
-          <p className="text-lg font-bold text-foreground">{value}</p>
-          {sub ? <p className="text-[11px] text-muted-foreground">{sub}</p> : null}
-        </div>
-      </div>
-    </Card>
   )
 }
 

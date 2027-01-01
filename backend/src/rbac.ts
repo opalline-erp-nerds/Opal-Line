@@ -27,7 +27,7 @@ export const MODULE_KEYS = MODULES.map((m) => m.key)
 export const SECTION_PATHS: Record<string, readonly string[]> = {
   dashboard: ['/', '/owner-insights'],
   'silver-rate': ['/silver-rate'],
-  sales: ['/sales/invoices', '/sales/quotations', '/sales/orders', '/sales/pipeline', '/sales/dispatch', '/sales/customers', '/sales/loyalty', '/sales/returns', '/sales/bookings'],
+  sales: ['/sales/invoices', '/sales/quotations', '/sales/orders', '/sales/pipeline', '/sales/dispatch', '/sales/customers', '/sales/loyalty', '/sales/returns', '/sales/bookings', '/sales/labels'],
   purchase: ['/purchase/entry', '/purchase/orders', '/purchase/return', '/purchase/invoices', '/purchase/report', '/suppliers/entry', '/suppliers/list', '/suppliers/ledger', '/suppliers/summary'],
   products: ['/products', '/products/new', '/products/collections', '/products/labels'],
   // Kept so every role saved before the catalogue moved to its own module still

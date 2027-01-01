@@ -16,7 +16,7 @@
 // port — the caller decides how to deliver it (file download for a ZPL-capable
 // printer / print server), so a browser can never be asked to open a socket.
 
-import { labelCode, labelScanPayload, LABEL_PRESETS, labelDesignFor, designFieldTexts, fitDesignField, fieldMaxWidthMm, type LabelDesign, type ProductLabel } from './barcodeLabels'
+import { labelCode, labelScanPayload, LABEL_PRESETS, labelDesignFor, designFieldTexts, fitDesignField, fieldMaxWidthMm, fittedFieldTextScale, type LabelDesign, type ProductLabel } from './barcodeLabels'
 
 export const ZPL_DOTS_PER_MM = 8
 export const ZPL_MAX_MM = 200
@@ -35,6 +35,8 @@ export interface ZplOptions {
   showSku?: boolean
   showCategory?: boolean
   codeLength?: number
+  /** Text size multiplier from the label page. 1 keeps the reference artwork. */
+  fontScale?: number
 }
 
 export interface ZplLabelInput extends ProductLabel {}
@@ -164,8 +166,9 @@ function zplDesignLabel(product: ZplLabelInput, options: ZplOptions, design: Lab
   for (const entry of fieldTexts) {
     const field = fields.get(entry.kind)
     if (!field) continue
-    const maxWidthMm = fieldMaxWidthMm(design, field, showQR)
-    const hw = zplFitLine(entry.text, mmToDots(maxWidthMm), field.capHeight, field.refWidth)
+    const textScale = fittedFieldTextScale(design, field, options.fontScale)
+    const maxWidthMm = fieldMaxWidthMm(design, field, showQR, textScale)
+    const hw = zplFitLine(entry.text, mmToDots(maxWidthMm), field.capHeight * textScale, field.refWidth)
     lines.push(
       `^FT${mmToDots(field.x)},${mmToDots(field.baseline)}^A0N,${hw}^FH\\^FD${zplEscape(entry.text)}^FS`,
     )
@@ -279,6 +282,7 @@ export function zplOptionsForPreset(preset: string | undefined, overrides: Parti
     showName: overrides.showName ?? true,
     showSku: overrides.showSku ?? true,
     showCategory: overrides.showCategory ?? true,
+    fontScale: overrides.fontScale ?? 1,
     ...(overrides.codeLength ?? base.codeLength ? { codeLength: overrides.codeLength ?? base.codeLength } : {}),
   }
 }

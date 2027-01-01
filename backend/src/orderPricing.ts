@@ -16,6 +16,7 @@
  */
 import { invoiceTotals, roundMoney } from './invoiceTotals'
 import { pieceRateTaxableAmount, taxableAddOn } from './variantPricing'
+import { additiveVariantSalePrice, blankAddOn } from './variantSalePricing'
 
 /** Standard GST rate for silver jewellery. */
 export const ORDER_GST_RATE = 3
@@ -36,6 +37,14 @@ export interface OrderItemInput {
   weight?: number | null
   /** Making charge per gram from the form; falls back to the catalogue when absent. */
   makingCharge?: number | null
+  /** Parent product weight (g) when this line is an additive variant sale. */
+  parentNetWeight?: number | null
+  parentMakingCharge?: number | null
+  /** Variant ADD-ON weight/making. Blank is 0. */
+  variantNetWeight?: number | null
+  variantMakingCharge?: number | null
+  additiveVariant?: boolean | null
+  makingValue?: number | null
 }
 
 /**
@@ -85,6 +94,11 @@ export interface OrderCatalogueRow {
   sellingPrice?: number | string | null
   /** Variant add-on answered for a variant-SKU row. */
   priceAdjustment?: number | string | null
+  parentNetWeight?: number | string | null
+  parentMakingCharge?: number | string | null
+  variantNetWeight?: number | string | null
+  variantMakingCharge?: number | string | null
+  additiveVariant?: boolean | null
 }
 
 /**
@@ -118,6 +132,11 @@ export function buildPricedOrder<T extends OrderItemInput>(
         makingCharge: Number(p.makingCharge ?? 0),
         pieceRate: fixedPieceRateFor(p),
         priceAdjustment: Number(p.priceAdjustment ?? 0) || 0,
+        parentNetWeight: Number(p.parentNetWeight ?? p.netWeight ?? 0),
+        parentMakingCharge: Number(p.parentMakingCharge ?? p.makingCharge ?? 0),
+        variantNetWeight: blankAddOn(p.variantNetWeight),
+        variantMakingCharge: blankAddOn(p.variantMakingCharge),
+        additiveVariant: p.additiveVariant === true,
       },
     ]),
   )
@@ -129,12 +148,21 @@ export function buildPricedOrder<T extends OrderItemInput>(
   //   amount      = silverValue + makingValue (line total, ex-GST)
   //   grandTotal  = Σ amount + 3% GST
   const lines = items.map((li) => {
-    const sku = String(li.productSku ?? li.sku ?? '').trim()
-    const product = productMap.get(sku) ?? {
+    // Prefer the sold SKU: a variant line carries sku = variant code and
+    // productSku = parent. Looking up the parent first would drop the
+    // variant add-on and bill the parent alone.
+    const soldSku = String(li.sku ?? '').trim()
+    const parentSku = String(li.productSku ?? '').trim()
+    const product = productMap.get(soldSku) ?? productMap.get(parentSku) ?? {
       netWeight: 0,
       makingCharge: 0,
       pieceRate: null as number | null,
       priceAdjustment: 0,
+      parentNetWeight: 0,
+      parentMakingCharge: 0,
+      variantNetWeight: 0,
+      variantMakingCharge: 0,
+      additiveVariant: false,
     }
     // The line's snapshot wins; a scan that omitted it still gets the add-on
     // from the variant row the catalogue looked up.
@@ -186,6 +214,35 @@ export function buildPricedOrder<T extends OrderItemInput>(
         silverValue: amount,
         makingValue: 0,
         amount,
+      }
+    }
+
+    if (product.additiveVariant || li.additiveVariant) {
+      const priced = additiveVariantSalePrice({
+        silverRate,
+        qty,
+        parentWeight: product.parentNetWeight || li.parentNetWeight,
+        parentMaking: product.parentMakingCharge || li.parentMakingCharge,
+        variantWeight: product.variantNetWeight ?? li.variantNetWeight,
+        variantMaking: product.variantMakingCharge ?? li.variantMakingCharge,
+      })
+      return {
+        ...li,
+        price: priced.unitTotal,
+        priceAdjustment: 0,
+        quantity: qty,
+        netWeight: priced.unitWeight,
+        makingCharge: 0,
+        weight: priced.weight,
+        silverRate,
+        silverValue: priced.silver,
+        makingValue: priced.making,
+        amount: priced.taxable,
+        parentNetWeight: priced.parent.weight,
+        parentMakingCharge: priced.parent.makingCharge,
+        variantNetWeight: priced.variant.weight,
+        variantMakingCharge: priced.variant.makingCharge,
+        additiveVariant: true,
       }
     }
 

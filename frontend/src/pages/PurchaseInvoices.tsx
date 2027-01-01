@@ -14,7 +14,6 @@ import {
   Search,
   Trash2,
   Wallet,
-  Weight,
 } from 'lucide-react'
 import { PageHeader } from '@/components/ui/page-header'
 import { Button } from '@/components/ui/button'
@@ -31,15 +30,11 @@ import { AppDialog } from '@/components/ui/app-dialog'
 import { dbApi } from '@/lib/api'
 import { exportTable } from '@/lib/export'
 import type { InventoryLocation, Product, PurchaseInvoice, PurchaseInvoiceDetail, Supplier } from '@/types'
-import { formatCurrency, formatDate, formatNumber, formatWeight, todayIST } from '@/lib/format'
-import { flattenPurchasableItems, purchasableItemOptions, type SellableItem } from '@/lib/sellableItems'
+import { formatCurrency, formatDate, formatNumber, todayIST } from '@/lib/format'
+import { flattenPurchasableItems, purchasableItemOptions } from '@/lib/sellableItems'
 import {
-  isPieceRateShaped,
   lineTotalWeight,
   pickPurchaseLine,
-  pieceRateAmount,
-  pieceRateFromTotal,
-  purchaseLinePricing,
   unitPrice,
 } from '@/lib/purchaseLines'
 
@@ -71,11 +66,11 @@ interface DraftLine {
   variantId: string | null
   /** '' = not resolved yet; see {@link purchaseLinePricing}. */
   pricingType: '' | 'piece_rate' | 'weight_based'
-  /** ₹/pc for a piece-rate line; ignored for weight-based ones. */
-  price: string
   qty: string
+  /** Kept so a save still records qty × net weight. Not shown on the form. */
   weight: string
-  rate: string
+  /** Unit cost for this bill. Opens from the saved line, or Pur base cost. */
+  cost: string
   tax: string
 }
 
@@ -86,10 +81,9 @@ function emptyLine(): DraftLine {
     productId: null,
     variantId: null,
     pricingType: '',
-    price: '',
     qty: '1',
     weight: '',
-    rate: '',
+    cost: '',
     tax: '0',
   }
 }
@@ -97,16 +91,12 @@ function emptyLine(): DraftLine {
 /** A "custom" option lets a line be typed in when the SKU is not in the catalog. */
 const CUSTOM_SKU = '__custom__'
 
-/**
- * Line cost. Weight-based is `weight × rate` — the stored weight is the
- * line's TOTAL grams. Piece Rate has no grams at all: it is qty × ₹/pc, and
- * falling back to a weight is exactly how a ₹500 item got billed as silver.
- */
-function lineCost(line: DraftLine, sellables: SellableItem[]): number {
-  if (purchaseLinePricing(line, sellables) === 'piece_rate') return pieceRateAmount(line.qty, line.price)
-  const weight = Number(line.weight) || 0
-  const rate = Number(line.rate) || 0
-  return Math.round(weight * rate * 100) / 100
+/** Line cost before GST: quantity × the bill's unit Cost. */
+function lineCost(line: DraftLine): number {
+  const qty = Math.max(1, Math.floor(Number(line.qty) || 1))
+  const unit = Number(line.cost)
+  if (!Number.isFinite(unit) || unit < 0) return 0
+  return Math.round(qty * unit * 100) / 100
 }
 
 export default function PurchaseInvoicesPage() {
@@ -194,8 +184,6 @@ export default function PurchaseInvoicesPage() {
   const outstanding = invoices
     .filter((i) => i.status !== 'paid' && i.status !== 'cancelled')
     .reduce((a, i) => a + (i.balance ?? i.total), 0)
-  const totalWeight = invoices.reduce((a, i) => a + i.weight, 0)
-
   const openView = useCallback(async (id: string) => {
     setViewLoading(true)
     try {
@@ -242,12 +230,10 @@ export default function PurchaseInvoicesPage() {
               variantId: it.variantId ?? null,
               // Resolved from the catalogue on demand — see purchaseLinePricing.
               pricingType: '' as const,
-              // Per-piece price, so a piece-rate line reopens at the exact
-              // money it already stored instead of being repriced.
-              price: pieceRateFromTotal(it.cost, it.qty),
               qty: String(it.qty),
               weight: String(it.weight),
-              rate: String(it.rate),
+              // Saved cost is the line total. The form edits the unit cost.
+              cost: String(unitPrice(it.cost, it.qty) || ''),
               tax: String(it.tax),
             }))
           : [emptyLine()]
@@ -268,21 +254,33 @@ export default function PurchaseInvoicesPage() {
         if (i !== index) return l
         if (sku === CUSTOM_SKU) return { ...l, sku: '' }
         // Re-picking the code already on the line must not touch anything typed
-        // after it — the agreed weight, rate and GST used to be rewritten here.
+        // after it — the agreed cost and GST used to be rewritten here.
         if (l.sku === sku) return l
         const pick = pickPurchaseLine(sellables, sku)
         // An unknown code keeps the line's own name so a hand-typed row survives.
         if (!pick) return { ...l, sku }
-        // This table's Weight column is the line's TOTAL grams (the server
-        // costs it as weight × rate), while the catalogue knows per-piece
-        // grams — so a qty-3 line opens at 3 × netWeight, not one piece.
-        return { ...l, ...pick, weight: lineTotalWeight(pick.weight, l.qty) }
+        const item = sellables.find((row) => row.sku === sku)
+        const perPiece = item?.netWeight != null ? String(item.netWeight) : pick.weight
+        return {
+          ...l,
+          ...pick,
+          weight: perPiece ? lineTotalWeight(perPiece, l.qty) : '',
+          cost: item?.purBaseCost != null ? String(item.purBaseCost) : l.cost,
+        }
       }),
     )
   }
 
   const setLine = (index: number, patch: Partial<DraftLine>) => {
-    setLines((prev) => prev.map((l, i) => (i === index ? { ...l, ...patch } : l)))
+    setLines((prev) => prev.map((l, i) => {
+      if (i !== index) return l
+      const next = { ...l, ...patch }
+      if (patch.qty !== undefined) {
+        const item = sellables.find((row) => row.sku === next.sku)
+        if (item?.netWeight) next.weight = lineTotalWeight(String(item.netWeight), next.qty)
+      }
+      return next
+    }))
   }
 
   const removeLine = (index: number) => {
@@ -291,9 +289,8 @@ export default function PurchaseInvoicesPage() {
 
   // Live totals + GST split preview, mirroring what the server computes.
   const totals = useMemo(() => {
-    const cost = lines.reduce((a, l) => a + lineCost(l, sellables), 0)
+    const cost = lines.reduce((a, l) => a + lineCost(l), 0)
     const tax = lines.reduce((a, l) => a + (Number(l.tax) || 0), 0)
-    const weight = lines.reduce((a, l) => a + (Number(l.weight) || 0), 0)
     const roundedCost = Math.round(cost * 100) / 100
     const roundedTax = Math.round(tax * 100) / 100
     const tcsRate = Number(header.tcsRate) || 0
@@ -301,14 +298,13 @@ export default function PurchaseInvoicesPage() {
     return {
       cost: roundedCost,
       tax: roundedTax,
-      weight: Math.round(weight * 100) / 100,
       total: Math.round((roundedCost + roundedTax) * 100) / 100,
       tcs,
       cgst: Math.round((roundedTax / 2) * 100) / 100,
       sgst: Math.round((roundedTax / 2) * 100) / 100,
       igst: roundedTax,
     }
-  }, [lines, header.tcsRate, sellables])
+  }, [lines, header.tcsRate])
 
   const supplierState = stateFromGstin(header.supplierGstin.trim())
   const businessState = stateFromGstin(businessGstin)
@@ -345,19 +341,20 @@ export default function PurchaseInvoicesPage() {
       // Goods may be delivered to a branch rather than the main store.
       locationId: locationId || undefined,
       items: usable.map((l) => {
-        const pieceRate = purchaseLinePricing(l, sellables) === 'piece_rate'
+        const qty = Math.max(1, Math.floor(Number(l.qty) || 1))
+        const item = sellables.find((row) => row.sku === l.sku)
+        const weight = item?.netWeight
+          ? Number(lineTotalWeight(String(item.netWeight), qty)) || 0
+          : Number(l.weight) || 0
         return {
           product: l.product.trim(),
           sku: l.sku.trim(),
           productId: l.productId,
           variantId: l.variantId,
-          qty: Math.max(1, Math.floor(Number(l.qty) || 1)),
-          // A piece-rate line has no weight/rate pair: it sends zeros and its
-          // fixed ₹/pc total, which the server takes as the cost instead of
-          // re-deriving it from grams of silver.
-          weight: pieceRate ? 0 : Number(l.weight) || 0,
-          rate: pieceRate ? 0 : Number(l.rate) || 0,
-          cost: lineCost(l, sellables),
+          qty,
+          weight,
+          rate: 0,
+          cost: lineCost(l),
           tax: Number(l.tax) || 0,
         }
       }),
@@ -470,18 +467,6 @@ export default function PurchaseInvoicesPage() {
         cell: ({ row }) => <span className="font-medium text-foreground">{row.original.supplier}</span>,
       },
       {
-        accessorKey: 'weight',
-        header: 'Weight',
-        meta: { align: 'right' as const },
-        cell: ({ row }) => <span className="tabular-nums text-muted-foreground">{formatWeight(row.original.weight)}</span>,
-      },
-      {
-        accessorKey: 'rate',
-        header: 'Rate / gm',
-        meta: { align: 'right' as const },
-        cell: ({ row }) => <span className="tabular-nums text-muted-foreground">₹{row.original.rate.toFixed(1)}</span>,
-      },
-      {
         accessorKey: 'tax',
         header: 'GST',
         meta: { align: 'right' as const },
@@ -592,11 +577,10 @@ export default function PurchaseInvoicesPage() {
 
       <Card>
         <CardContent className="space-y-4 p-4 sm:p-5">
-          <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+          <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-3">
             <MiniCard icon={Receipt} label="Total Invoices" value={formatNumber(invoices.length)} sub="All time" tint="bg-primary-50 text-primary-700 dark:bg-primary-50/60 dark:text-primary-300" />
             <MiniCard icon={Wallet} label="Total Value" value={formatCurrency(invoices.reduce((a, i) => a + i.total, 0))} sub="Including GST" tint="bg-info-50 text-info-700" />
             <MiniCard icon={Wallet} label="Outstanding" value={formatCurrency(outstanding)} sub="Not yet paid" tint="bg-warning-50 text-warning-700" />
-            <MiniCard icon={Weight} label="Silver Received" value={formatWeight(totalWeight)} sub="Gross weight" tint="bg-success-50 text-success-700" />
           </div>
 
           <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
@@ -708,7 +692,6 @@ export default function PurchaseInvoicesPage() {
                   <Badge variant={statusBadge[viewInvoice.status]?.variant ?? 'muted'} dot>{statusBadge[viewInvoice.status]?.label ?? viewInvoice.status}</Badge>
                 </div>
                 <div className="flex justify-between"><span className="text-muted-foreground">Supplier GSTIN</span><span className="font-mono text-xs">{viewInvoice.supplierGstin || '—'}</span></div>
-                <div className="flex justify-between"><span className="text-muted-foreground">Weight</span><span>{formatWeight(viewInvoice.weight)}</span></div>
               </div>
 
               <div className="overflow-hidden rounded-md border border-border/60">
@@ -718,38 +701,23 @@ export default function PurchaseInvoicesPage() {
                       <th className="px-3 py-2 font-medium">Item</th>
                       <th className="px-3 py-2 font-medium">SKU</th>
                       <th className="px-3 py-2 text-right font-medium">Qty</th>
-                      <th className="px-3 py-2 text-right font-medium">Weight</th>
-                      <th className="px-3 py-2 text-right font-medium">Rate</th>
+                      <th className="px-3 py-2 text-right font-medium">Cost</th>
                       <th className="px-3 py-2 text-right font-medium">Amount</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {viewInvoice.lines.map((it, idx) => {
-                      const pieceRate = isPieceRateShaped(it.weight, it.rate, it.cost)
-                      return (
+                    {viewInvoice.lines.map((it, idx) => (
                       <tr key={`${it.sku}-${idx}`} className="border-b border-border/40 last:border-0">
-                        <td className="px-3 py-2">
-                          {it.product || '—'}
-                          {pieceRate ? (
-                            // No grams on a piece-rate line — say the ₹/pc out loud.
-                            <span className="block text-[11px] text-muted-foreground">
-                              ₹{unitPrice(it.cost, it.qty).toFixed(2)}/pc
-                            </span>
-                          ) : null}
-                        </td>
+                        <td className="px-3 py-2">{it.product || '—'}</td>
                         <td className="px-3 py-2 font-mono text-xs">{it.sku || '—'}</td>
                         <td className="px-3 py-2 text-right tabular-nums">{it.qty}</td>
-                        <td className="px-3 py-2 text-right tabular-nums">{it.weight > 0 ? formatWeight(it.weight) : '—'}</td>
-                        <td className="px-3 py-2 text-right tabular-nums">
-                          {pieceRate ? '—' : `₹${it.rate.toFixed(2)}`}
-                        </td>
+                        <td className="px-3 py-2 text-right tabular-nums">{formatCurrency(unitPrice(it.cost, it.qty), { decimals: true })}</td>
                         <td className="px-3 py-2 text-right font-medium tabular-nums">{formatCurrency(it.amount)}</td>
                       </tr>
-                      )
-                    })}
+                    ))}
                     {viewInvoice.lines.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="px-3 py-6 text-center text-sm text-muted-foreground">
+                        <td colSpan={5} className="px-3 py-6 text-center text-sm text-muted-foreground">
                           No line items on this invoice.
                         </td>
                       </tr>
@@ -860,17 +828,14 @@ export default function PurchaseInvoicesPage() {
                     <tr className="border-b border-border/60 text-left text-xs uppercase tracking-wide text-muted-foreground">
                       <th className="min-w-[190px] px-3 py-2 font-medium">Product / SKU</th>
                       <th className="w-20 px-2 py-2 text-right font-medium">Qty</th>
-                      <th className="w-28 px-2 py-2 text-right font-medium">Weight (gm)</th>
-                      <th className="w-28 px-2 py-2 text-right font-medium">Rate / gm</th>
+                      <th className="w-28 px-2 py-2 text-right font-medium">Cost</th>
                       <th className="w-28 px-2 py-2 text-right font-medium">GST (₹)</th>
                       <th className="w-24 px-2 py-2 text-right font-medium">Amount</th>
                       <th className="w-10 px-2 py-2"></th>
                     </tr>
                   </thead>
                   <tbody>
-                    {lines.map((line, index) => {
-                      const pieceRate = purchaseLinePricing(line, sellables) === 'piece_rate'
-                      return (
+                    {lines.map((line, index) => (
                       <tr key={index} className="border-b border-border/40 last:border-0">
                         <td className="px-2 py-1.5">
                           <SearchableSelect
@@ -899,49 +864,18 @@ export default function PurchaseInvoicesPage() {
                             className="h-8 text-right text-xs"
                           />
                         </td>
-                        {pieceRate ? (
-                          // A piece-rate item has no grams: one wide cell carries
-                          // the ₹/pc price instead of a weight × rate pair.
-                          <td className="px-2 py-1.5" colSpan={2}>
-                            <div className="flex items-center justify-end gap-1.5">
-                              <span className="text-[11px] text-muted-foreground">Price</span>
-                              <Input
-                                type="number"
-                                min="0"
-                                step="0.01"
-                                value={line.price}
-                                onChange={(e) => setLine(index, { price: e.target.value })}
-                                placeholder="0.00"
-                                aria-label="Price per piece"
-                                className="h-8 w-24 text-right text-xs"
-                              />
-                              <span className="text-[11px] text-muted-foreground">₹/pc</span>
-                            </div>
-                          </td>
-                        ) : (
-                          <>
-                            <td className="px-2 py-1.5">
-                              <Input
-                                type="number"
-                                min="0"
-                                step="0.001"
-                                value={line.weight}
-                                onChange={(e) => setLine(index, { weight: e.target.value })}
-                                className="h-8 text-right text-xs"
-                              />
-                            </td>
-                            <td className="px-2 py-1.5">
-                              <Input
-                                type="number"
-                                min="0"
-                                step="0.01"
-                                value={line.rate}
-                                onChange={(e) => setLine(index, { rate: e.target.value })}
-                                className="h-8 text-right text-xs"
-                              />
-                            </td>
-                          </>
-                        )}
+                        <td className="px-2 py-1.5">
+                          <Input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            value={line.cost}
+                            onChange={(e) => setLine(index, { cost: e.target.value })}
+                            placeholder="0.00"
+                            aria-label="Cost"
+                            className="h-8 text-right text-xs"
+                          />
+                        </td>
                         <td className="px-2 py-1.5">
                           <Input
                             type="number"
@@ -953,7 +887,7 @@ export default function PurchaseInvoicesPage() {
                           />
                         </td>
                         <td className="px-2 py-1.5 text-right tabular-nums text-xs">
-                          {formatCurrency(lineCost(line, sellables) + (Number(line.tax) || 0))}
+                          {formatCurrency(lineCost(line) + (Number(line.tax) || 0))}
                         </td>
                         <td className="px-2 py-1.5 text-right">
                           <Button variant="ghost" size="icon-sm" onClick={() => removeLine(index)} aria-label="Remove line">
@@ -961,8 +895,7 @@ export default function PurchaseInvoicesPage() {
                           </Button>
                         </td>
                       </tr>
-                      )
-                    })}
+                    ))}
                   </tbody>
                 </table>
               </div>
@@ -979,7 +912,6 @@ export default function PurchaseInvoicesPage() {
                 />
               </Field>
               <div className="space-y-1 rounded-md border border-border/60 p-3 text-sm">
-                <div className="flex justify-between"><span className="text-muted-foreground">Weight</span><span className="tabular-nums">{formatWeight(totals.weight)}</span></div>
                 <div className="flex justify-between"><span className="text-muted-foreground">Cost</span><span className="tabular-nums">{formatCurrency(totals.cost, { decimals: true })}</span></div>
                 <div className="flex justify-between">
                   <span className="text-muted-foreground">GST</span>

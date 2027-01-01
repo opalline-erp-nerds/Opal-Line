@@ -342,6 +342,7 @@ export function invoicePrintDoc(
       weight: i.weight,
       silverRate: i.silverRate,
       makingCharge: i.makingCharge,
+      makingValue: i.makingValue,
       tax: i.tax,
       amount: i.amount,
       huid: i.huid ?? null,
@@ -669,7 +670,10 @@ function buildSalesInvoiceHtml(doc: PrintDoc, config: PrintDesignerConfig, extra
   const totalQty = items.reduce((a, i) => a + (Number(i.qty) || 0), 0)
   const weightCell = (v: unknown) => (Number(v) > 0 ? Number(v).toFixed(2) : '—')
   const money = (v: unknown) => (Number(v) > 0 ? `₹${fmt(Number(v))}` : '—')
-  const makingCell = (weight: unknown, charge: unknown) => {
+  const makingCell = (weight: unknown, charge: unknown, storedMaking?: unknown) => {
+    if (storedMaking != null && storedMaking !== '' && Number.isFinite(Number(storedMaking)) && Number(storedMaking) > 0) {
+      return `₹${fmt(Number(storedMaking))}`
+    }
     const grams = Number(weight) || 0
     const perGram = Number(charge) || 0
     return grams > 0 && perGram > 0 ? `₹${fmt(Math.round(grams * perGram * 100) / 100)}` : '—'
@@ -715,7 +719,7 @@ function buildSalesInvoiceHtml(doc: PrintDoc, config: PrintDesignerConfig, extra
       <td class="num">${Number(i.qty) || 0}</td>
       ${c.showWeight ? `<td class="num">${weightCell(i.weight)}</td>` : ''}
       ${c.showRate ? `<td class="num">${money(i.silverRate)}</td>` : ''}
-      ${c.showRate ? `<td class="num">${makingCell(i.weight, i.makingCharge)}</td>` : ''}
+      ${c.showRate ? `<td class="num">${makingCell(i.weight, i.makingCharge, i.makingValue)}</td>` : ''}
       <td class="num">₹${fmt(lineTaxable)}</td>
     </tr>`
   }).join('')
@@ -990,7 +994,9 @@ export function buildPrintHtml(doc: PrintDoc, config: PrintDesignerConfig, extra
       const imgCell = extras.showImages
         ? `<td style="padding:6px 8px;${cellBorder}width:56px;">${imgSrc ? `<img src="${escapeHtml(imgSrc)}" alt="" style="width:48px;height:48px;object-fit:cover;border-radius:4px;border:1px solid #e5e7eb;" onerror="this.style.display='none'"/>` : ''}</td>`
         : ''
-      const lineMakingValue = (Number(i.weight) || 0) * (Number(i.makingCharge) || 0)
+      const lineMakingValue = i.makingValue != null && Number(i.makingValue) > 0
+        ? Number(i.makingValue)
+        : (Number(i.weight) || 0) * (Number(i.makingCharge) || 0)
       // Name both money columns explicitly. The old single "Amount (₹)"
       // column showed the GST-inclusive figure while the Detail screen showed
       // the ex-GST one — the same rupee figure meant two different things.

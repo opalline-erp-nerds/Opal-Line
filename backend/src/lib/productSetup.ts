@@ -59,10 +59,10 @@ export interface ProductSetup {
   agentCommission: number | null
   points: number | null
   pointsRequired: boolean
-  /** Add Product form: Adjustable Size product type (hides Options & variants). */
-  adjustableSize: boolean
-  /** Product size; automatically "Free Size" when Adjustable Size is selected. */
-  size: string
+  /** Pre-tax purchase base cost. Purchases must not rewrite this. */
+  purBaseCost: number | null
+  /** Weighted-average purchase cost, updated when a purchase is saved. */
+  avgPurCost: number | null
 }
 
 export const EMPTY_PRODUCT_SETUP: ProductSetup = {
@@ -109,8 +109,8 @@ export const EMPTY_PRODUCT_SETUP: ProductSetup = {
   agentCommission: null,
   points: null,
   pointsRequired: false,
-  adjustableSize: false,
-  size: '',
+  purBaseCost: null,
+  avgPurCost: null,
 }
 
 export type ProductSetupResult =
@@ -152,6 +152,8 @@ const NUMBER_FIELDS: Array<[keyof ProductSetup, string, number, number]> = [
   ['length', 'Length', 0, 1_000_000],
   ['agentCommission', 'Agent com %', 0, 100],
   ['points', 'Points', 0, 100_000_000],
+  ['purBaseCost', 'Pur base cost', 0, 1_000_000_000],
+  ['avgPurCost', 'Avg pur cost', 0, 1_000_000_000],
 ]
 
 const BOOLEAN_FIELDS: Array<[keyof ProductSetup, string]> = [

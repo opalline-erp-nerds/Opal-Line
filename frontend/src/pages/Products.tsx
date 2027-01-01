@@ -45,8 +45,8 @@ import { dbApi, shopifyApi, backupApi } from '@/lib/api'
 import { exportTable } from '@/lib/export'
 import type { Product, ProductVariant } from '@/types'
 import { formatCurrency, formatWeight } from '@/lib/format'
-import { variantPriceExGst } from '@/lib/productVariants'
-import { priceRange } from '@/lib/productView'
+import { variantEffectivePrice, variantHasOwnPricing } from '@/lib/productVariants'
+import { additiveVariantSalePrice } from '@/lib/variantSalePricing'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { cn } from '@/lib/utils'
 import { productImageSrc } from '@/lib/product-image'
@@ -812,12 +812,17 @@ export default function ProductsPage() {
                     </TableHeader>
                     <TableBody>
                       {(expandedProduct.variants ?? []).map((v: ProductVariant) => {
-                        const rate = silverRate?.rate ?? expandedProduct.silverRate
-                        const price = variantPriceExGst(
-                          v.grossWeight ?? expandedProduct.netWeight,
-                          v.makingCharge ?? expandedProduct.makingCharge,
-                          rate,
-                        )
+                        const own = variantHasOwnPricing(v)
+                        const price = own
+                          ? additiveVariantSalePrice({
+                              silverRate: expandedProduct.silverRate,
+                              gstRate: expandedProduct.gst ?? 3,
+                              parentWeight: expandedProduct.netWeight,
+                              parentMaking: expandedProduct.makingCharge,
+                              variantWeight: v.grossWeight,
+                              variantMaking: v.makingCharge,
+                            }).unitTotal
+                          : variantEffectivePrice(expandedProduct.sellingPrice, v)
                         return (
                           <TableRow key={v.id}>
                             <TableCell className="font-medium text-foreground">{v.title ?? v.name ?? '—'}</TableCell>

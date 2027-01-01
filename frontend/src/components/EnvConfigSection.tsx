@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { Check, ListChecks, Loader2, Plug, Save, SlidersHorizontal, X, Zap } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -62,12 +62,45 @@ const GROUP_TESTS: Partial<Record<string, () => Promise<GroupTestResult>>> = {
   },
 }
 
+export interface EnvConfigSectionProps {
+  /** Env groups this card owns. Omit to render every group. */
+  groups?: readonly string[]
+  /** Card heading. */
+  title?: string
+  /** Sub-heading under the title. */
+  description?: string
+  /** Icon beside the title. */
+  icon?: ReactNode
+  /** Status badge rendered beside the title (e.g. "Connected"). */
+  badge?: ReactNode
+  /** Live status / extra test UI rendered above the field grid. */
+  children?: ReactNode
+  /** Hide "Test All" — a single-integration card has its own Test button. */
+  showTestAll?: boolean
+  /** Hide each group's inline Test button — for cards whose own content
+   *  already carries the right test (so nothing is offered twice). */
+  showGroupTests?: boolean
+}
+
 /**
  * "Configuration" panel — every env-backed setting editable from the UI.
  * Secrets show masked and are re-encrypted server-side on save; submitting
  * the mask back is a no-op so the whole form can be saved at once.
+ *
+ * `groups` scopes one instance to a subset of integrations, which is how the
+ * Connections page keeps each integration's badge, fields, Test and Save
+ * together in ONE card instead of splitting them across two panels.
  */
-export function EnvConfigSection() {
+export function EnvConfigSection({
+  groups,
+  title = 'Configuration',
+  description,
+  icon,
+  badge,
+  children,
+  showTestAll = true,
+  showGroupTests = true,
+}: EnvConfigSectionProps) {
   const [data, setData] = useState<EnvConfigData | null>(null)
   const [values, setValues] = useState<Record<string, string>>({})
   const [loading, setLoading] = useState(true)
@@ -91,6 +124,9 @@ export function EnvConfigSection() {
     let passed = 0
     let failed = 0
     for (const group of GROUP_ORDER) {
+      // Only this card's own groups: a scoped card must not run (or report)
+      // tests for integrations it does not own.
+      if (groups && !groups.includes(group)) continue
       const fn = GROUP_TESTS[group]
       if (!fn) continue
       setTestingGroup(group)
@@ -149,12 +185,24 @@ export function EnvConfigSection() {
     queueMicrotask(load)
   }, [load])
 
+  // Scoped to this card's own groups: a card must never rewrite the settings
+  // another card owns from a stale copy of them.
+  const owned = (group: string) => !groups || groups.includes(group)
+  const visibleDefs = (data?.defs ?? []).filter((d) => owned(d.group))
+  const dirty = data
+    ? visibleDefs.some((def) => values[def.key] !== data.values[def.key])
+    : false
+
   const save = async () => {
     setSaving(true)
     setError('')
     setSavedMsg(null)
     try {
-      const r = await envConfigApi.update(values)
+      // Only this card's own keys travel: a scoped card must not rewrite the
+      // settings another card owns from a stale copy of them.
+      const ownedKeys = new Set(visibleDefs.map((d) => d.key))
+      const payload = Object.fromEntries(Object.entries(values).filter(([k]) => ownedKeys.has(k)))
+      const r = await envConfigApi.update(payload)
       setSavedMsg(`Saved ${r.updated.length} setting(s)${r.skipped.length ? ` · ${r.skipped.length} unchanged` : ''}`)
       // Reload so masked secrets re-mask and any new values appear
       load()
@@ -166,8 +214,6 @@ export function EnvConfigSection() {
     }
   }
 
-  const dirty = data ? Object.entries(values).some(([k, v]) => v !== data.values[k]) : false
-
   if (loading) {
     return (
       <Card>
@@ -178,10 +224,10 @@ export function EnvConfigSection() {
     )
   }
 
-  const groups = new Map<string, EnvConfigDef[]>()
+  const byGroup = new Map<string, EnvConfigDef[]>()
   for (const def of data?.defs ?? []) {
-    if (!groups.has(def.group)) groups.set(def.group, [])
-    groups.get(def.group)!.push(def)
+    if (!byGroup.has(def.group)) byGroup.set(def.group, [])
+    byGroup.get(def.group)!.push(def)
   }
 
   return (
@@ -189,11 +235,15 @@ export function EnvConfigSection() {
       <CardContent className="space-y-5 p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <SlidersHorizontal className="h-4 w-4 text-muted-foreground" />
+            {icon ?? <SlidersHorizontal className="h-4 w-4 text-muted-foreground" />}
             <div>
-              <h3 className="font-semibold text-foreground">Configuration</h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="font-semibold text-foreground">{title}</h3>
+                {badge}
+              </div>
               <p className="text-xs text-muted-foreground">
-                Every deployment setting, editable here — values are saved to the server .env (secrets encrypted). No backend access needed.
+                {description ??
+                  'Every deployment setting, editable here — values are saved to the server .env (secrets encrypted). No backend access needed.'}
               </p>
             </div>
           </div>
@@ -210,10 +260,12 @@ export function EnvConfigSection() {
                 {allSummary.passed} passed{allSummary.failed > 0 ? ` · ${allSummary.failed} failed / not configured` : ' · all good'}
               </span>
             )}
-            <Button size="sm" variant="outline" onClick={runAllTests} disabled={saving || loading || testingAll || testingGroup !== null}>
-              {testingAll ? <Loader2 className="h-4 w-4 animate-spin" /> : <ListChecks className="h-4 w-4" />}
-              {testingAll ? 'Testing all...' : 'Test All'}
-            </Button>
+            {showTestAll && (
+              <Button size="sm" variant="outline" onClick={runAllTests} disabled={saving || loading || testingAll || testingGroup !== null}>
+                {testingAll ? <Loader2 className="h-4 w-4 animate-spin" /> : <ListChecks className="h-4 w-4" />}
+                {testingAll ? 'Testing all...' : 'Test All'}
+              </Button>
+            )}
             <Button size="sm" onClick={save} disabled={saving || loading}>
               {saving ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
               {saving ? 'Saving...' : 'Save Configuration'}
@@ -225,15 +277,17 @@ export function EnvConfigSection() {
           <p className="text-xs font-medium text-amber-600 dark:text-amber-400">You have unsaved changes — tests use the last saved values, so save first.</p>
         )}
 
+        {children}
+
         <div className="grid gap-4 lg:grid-cols-2">
-          {GROUP_ORDER.filter((g) => groups.has(g)).map((group) => (
+          {GROUP_ORDER.filter((g) => owned(g) && byGroup.has(g)).map((group) => (
             <div key={group} className="rounded-lg border p-4">
               <div className="mb-3 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Plug className="h-3.5 w-3.5 text-muted-foreground" />
                   <h4 className="text-sm font-semibold text-foreground">{GROUP_LABELS[group] ?? group}</h4>
                 </div>
-                {GROUP_TESTS[group] ? (
+                {GROUP_TESTS[group] && showGroupTests ? (
                   <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={() => runGroupTest(group)} disabled={testingGroup !== null || testingAll}>
                     {testingGroup === group ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5" />}
                     {testingGroup === group ? 'Testing...' : 'Test'}
@@ -247,7 +301,7 @@ export function EnvConfigSection() {
                 </p>
               )}
               <div className="space-y-3">
-                {groups.get(group)!.map((def) => (
+                {byGroup.get(group)!.map((def) => (
                   <EnvField
                     key={def.key}
                     def={def}
