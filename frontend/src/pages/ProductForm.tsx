@@ -1042,6 +1042,8 @@ export default function ProductFormPage() {
       pointsRequired: form.pointsRequired,
       purBaseCost: num(form.purBaseCost),
       avgPurCost: savedAvgPurCost,
+      adjustableSize,
+      size: adjustableSize ? 'Free Size' : '',
     }
 
     const url = imageUrl.trim()
@@ -1119,7 +1121,7 @@ export default function ProductFormPage() {
               makeVariantSku(saved.sku, v.optionValues) || generateVariantSku(saved.sku, v.optionValues, taken)
             taken.add(variantSku.toUpperCase())
           }
-          const totalText = variantTotalPrice(v.weight, v.makingCharge, form.silverRate)
+          const totalText = variantTotalPrice(v.weight, v.makingCharge, form.silverRate, form.tax)
           const total = totalText === '—' ? null : Number(totalText)
           // Store the ADD-ON price only (variant weight/making). The parent is
           // added at sale/push time and must never be written back here.
@@ -1205,6 +1207,7 @@ export default function ProductFormPage() {
   const avgCostValue = savedAvgPurCost ?? pricing.avgPurchaseCost
   const avgPurCost = pricingMoneyText(avgCostValue)
   const pricingSelling = num(pieceRateOn ? pieceRate : form.salesRate)
+  const pricingMrp = num(form.mrp)
   const calcSalesMargin =
     avgCostValue != null && pricingSelling != null && pricingSelling > 0
       ? String(Math.round(((pricingSelling - avgCostValue) / pricingSelling) * 10000) / 100)
@@ -1936,7 +1939,7 @@ export default function ProductFormPage() {
                                     <td className="px-1.5 py-1">
                                       <Input
                                         readOnly
-                                        value={variantTotalPrice(variant.weight, variant.makingCharge, form.silverRate)}
+                                        value={variantTotalPrice(variant.weight, variant.makingCharge, form.silverRate, form.tax)}
                                         aria-label={`Total price for ${variant.title}`}
                                         className="h-7 w-full min-w-0 rounded-md bg-white px-1.5 text-[12px] text-[#1d2b27] shadow-none"
                                       />

@@ -961,6 +961,10 @@ export interface ProductSetup {
   purBaseCost?: number | null
   /** Weighted-average purchase cost, updated when a purchase is saved. */
   avgPurCost?: number | null
+  /** Add Product form: Adjustable Size product type (hides Options & variants). */
+  adjustableSize: boolean
+  /** Product size; automatically "Free Size" when Adjustable Size is selected. */
+  size: string
 }
 
 export interface Product {

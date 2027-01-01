@@ -71,8 +71,7 @@ import { exportTable } from '@/lib/export'
 import type { Customer, Customer360, InventoryLocation, OrderEvent, OrderFullDetail, OrderStatus, Product, ProductVariant, SalesOrder } from '@/types'
 import { cn } from '@/lib/utils'
 import { formatCurrency, formatDate, formatDateTime, formatWeight, todayIST } from '@/lib/format'
-import { perUnitLinePrice, orderLinesTotal } from '@/lib/orderPricing'
-import { additiveVariantSalePrice } from '@/lib/variantSalePricing'
+import { orderLinesTotal } from '@/lib/orderPricing'
 
 const statusMeta: Record<OrderStatus, { label: string; variant: 'success' | 'warning' | 'danger' | 'muted' | 'info' | 'brand' }> = {
   imported: { label: 'Imported', variant: 'info' },
@@ -1282,44 +1281,6 @@ export default function SalesOrdersPage() {
       }
       return [...prev, { key: crypto.randomUUID(), ...fresh }]
     })
-  }
-
-  /**
-   * Per-unit price for a line at the current silver rate. A manually
-   * overridden total weight enters as its per-unit equivalent (total ÷ qty),
-   * so the price can never disagree with the weight on the same line.
-   *
-   * A Piece Rate line answers with its fixed ₹/pc instead: its unit price does
-   * not depend on weight at all — a 200 g ₹2,000 toy would otherwise re-price
-   * itself as 200 × (rate + making) the moment qty or weight is touched.
-   */
-  const lineUnitPrice = (li: OrderLineItem): number | undefined => {
-    if (li.additiveVariant) {
-      return additiveVariantSalePrice({
-        silverRate,
-        parentWeight: li.parentNetWeight,
-        parentMaking: li.parentMakingCharge,
-        variantWeight: li.variantNetWeight,
-        variantMaking: li.variantMakingCharge,
-      }).unitTotal
-    }
-    // The add-on is EX-GST and rides ON TOP of the recomputed GST-inclusive
-    // base, so a live-rate or qty edit must add `addOn × 1.03` — never replace
-    // the base or add the raw add-on twice.
-    const addOn = li.priceAdjustment ?? 0
-    const gstInclusiveAddOn = Math.round((addOn * 1.03) * 100) / 100
-    const base = li.pieceRate && li.pieceRate > 0
-      ? li.pieceRate
-      : perUnitLinePrice({
-          silverRate,
-          netWeight:
-            li.qty > 0 && li.totalWeight != null && li.totalWeight > 0
-              ? li.totalWeight / li.qty
-              : li.netWeight,
-          makingCharge: li.makingCharge,
-          fallback: null,
-        })
-    return base == null ? undefined : Math.round((base + gstInclusiveAddOn) * 100) / 100
   }
 
   const updateLineItem = (key: string, patch: Partial<OrderLineItem>) => {
