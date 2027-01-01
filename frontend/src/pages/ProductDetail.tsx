@@ -14,7 +14,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ProductDialog } from '@/components/product-dialog'
 import { productImageGallery } from '@/lib/product-image'
-import { hasRealOptions, variantEffectivePrice } from '@/lib/productVariants'
+import { hasRealOptions, variantEffectivePrice, variantPriceExGst } from '@/lib/productVariants'
 import { rowLocationLabel } from '@/lib/locations'
 import {
   priceRange,
@@ -106,16 +106,18 @@ export default function ProductDetailPage() {
     return variants.map((variant) => {
       const stock = Math.floor(Number(variant.stock) || 0)
       const reorder = variantReorderLevel(product, variant)
+      const weight = variantNetWeight(product, variant)
       return {
         variant,
         stock,
         reorder,
         status: stockStatus(stock, reorder),
-        weight: variantNetWeight(product, variant),
+        weight,
         price: variantEffectivePrice(product.sellingPrice, variant),
+        ownPrice: variantPriceExGst(weight, variant.makingCharge ?? product.makingCharge, rate),
       }
     })
-  }, [product, variants])
+  }, [product, variants, rate])
 
   if (loading) {
     return (
@@ -145,7 +147,9 @@ export default function ProductDetailPage() {
     )
   }
 
-  const prices = variantRows.length > 0 ? variantRows.map((row) => row.price) : [product.sellingPrice]
+  const prices = variantRows.length > 0
+    ? variantRows.map((row) => row.ownPrice).filter((n): n is number => n != null)
+    : [product.sellingPrice]
   const weights = variantRows.length > 0 ? variantRows.map((row) => row.weight) : [product.netWeight]
   const priceSpan = priceRange(prices)
   const weightSpan = priceRange(weights)
@@ -267,7 +271,7 @@ export default function ProductDetailPage() {
                     <td className="px-3 py-1.5 font-mono">{row.variant.sku}</td>
                     <td className="px-3 py-1.5 font-mono">{row.variant.barcode || '—'}</td>
                     <td className="px-3 py-1.5 text-right tabular-nums">{formatWeight(row.weight).replace(' gm', ' g')}</td>
-                    <td className="px-3 py-1.5 text-right tabular-nums">{formatCurrency(row.price, { decimals: true })}</td>
+                    <td className="px-3 py-1.5 text-right tabular-nums">{formatCurrency(row.ownPrice, { decimals: true })}</td>
                     <td className="px-3 py-1.5">
                       <div className="flex items-center justify-end gap-1.5">
                         <span className={cn(

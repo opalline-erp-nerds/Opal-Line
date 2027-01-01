@@ -1,7 +1,7 @@
 import { toast } from '@/components/ui/confirm'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ColumnDef } from '@/lib/table'
-import { Building2, Loader2, MapPin, Package, Pencil, Plus, Search, Warehouse } from 'lucide-react'
+import { AlertCircle, Building2, Loader2, MapPin, Package, Pencil, Plus, Search, Warehouse } from 'lucide-react'
 import { PageHeader } from '@/components/ui/page-header'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -42,6 +42,7 @@ export default function StockLocationsPage() {
   const [storeLocationsError, setStoreLocationsError] = useState('')
   const [summary, setSummary] = useState<Record<string, LocationStockSummary>>({})
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
   const [query, setQuery] = useState('')
 
   const load = useCallback(() => {
@@ -49,8 +50,9 @@ export default function StockLocationsPage() {
       .then(([l, s]) => {
         setLocations(l)
         setSummary(s ?? {})
+        setError('')
       })
-      .catch(() => undefined)
+      .catch(() => setError('Locations could not be loaded. Check the connection and try again.'))
       .finally(() => setLoading(false))
     // The store's locations power the mapping dropdown. A failure (no store
     // connection, revoked scope) must not take the page down — it degrades to
@@ -77,14 +79,31 @@ export default function StockLocationsPage() {
     )
   }, [locations, query])
 
+  // Header totals add up the same rows the table shows. Balances whose
+  // location row is missing are reported separately instead of being
+  // silently folded into a total the user cannot see.
   const totals = useMemo(
     () =>
-      Object.values(summary).reduce(
-        (acc, s) => ({ products: acc.products + s.products, quantity: acc.quantity + s.quantity, valueAtCost: acc.valueAtCost + s.valueAtCost }),
+      locations.reduce(
+        (acc, l) => {
+          const s = summary[l.id]
+          if (!s) return acc
+          return { products: acc.products + s.products, quantity: acc.quantity + s.quantity, valueAtCost: acc.valueAtCost + s.valueAtCost }
+        },
         { products: 0, quantity: 0, valueAtCost: 0 },
       ),
-    [summary],
+    [locations, summary],
   )
+
+  const unlisted = useMemo(() => {
+    const known = new Set(locations.map((l) => l.id))
+    return Object.entries(summary)
+      .filter(([id]) => !known.has(id))
+      .reduce(
+        (acc, [, s]) => ({ quantity: acc.quantity + s.quantity, valueAtCost: acc.valueAtCost + s.valueAtCost }),
+        { quantity: 0, valueAtCost: 0 },
+      )
+  }, [locations, summary])
 
   // Edit a location's details — stock stays attached to the location id, so
   // renaming never moves units.
@@ -285,7 +304,20 @@ export default function StockLocationsPage() {
             </div>
           </div>
 
-          <DataTable columns={columns} data={filtered} loading={loading} emptyMessage="No locations match your search" />
+          {error ? (
+            <p role="alert" className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50/60 px-3 py-2 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-950/30 dark:text-red-400">
+              <AlertCircle className="h-4 w-4 shrink-0" /> {error}
+            </p>
+          ) : null}
+
+          {unlisted.quantity !== 0 || unlisted.valueAtCost !== 0 ? (
+            <p className="rounded-lg border border-amber-200 bg-amber-50/60 px-3 py-2 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-950/20 dark:text-amber-300">
+              {formatNumber(unlisted.quantity)} units ({formatCurrency(unlisted.valueAtCost)} at cost) sit on a location
+              that no longer has a location record, so they are not listed below. Ask an admin to check these balances.
+            </p>
+          ) : null}
+
+          <DataTable columns={columns} data={filtered} loading={loading} emptyMessage={error ? 'Locations could not be loaded' : 'No locations match your search'} />
         </CardContent>
       </Card>
 
@@ -374,6 +406,7 @@ function NewLocationDialog({ onCreated }: { onCreated: () => void }) {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [products, setProducts] = useState<Product[]>([])
+  const [productsError, setProductsError] = useState('')
   const [form, setForm] = useState({ name: '', type: 'store', city: '', manager: '' })
   // Product id -> counted quantity, as typed.
   const [counts, setCounts] = useState<Record<string, string>>({})
@@ -382,7 +415,12 @@ function NewLocationDialog({ onCreated }: { onCreated: () => void }) {
   useEffect(() => {
     if (!showCounts || products.length > 0) return
     queueMicrotask(() => {
-      dbApi.getProducts().then(setProducts).catch(() => undefined)
+      dbApi.getProducts()
+        .then((rows) => {
+          setProducts(rows)
+          setProductsError('')
+        })
+        .catch(() => setProductsError('Products could not be loaded right now.'))
     })
   }, [showCounts, products.length])
 
@@ -513,7 +551,9 @@ function NewLocationDialog({ onCreated }: { onCreated: () => void }) {
 
             {showCounts ? (
               <div className="mt-3 max-h-[260px] space-y-1.5 overflow-y-auto">
-                {products.length === 0 ? (
+                {productsError ? (
+                  <p role="alert" className="text-xs text-red-600 dark:text-red-400">{productsError}</p>
+                ) : products.length === 0 ? (
                   <p className="text-xs text-muted-foreground">Loading products…</p>
                 ) : (
                   products.map((p) => (

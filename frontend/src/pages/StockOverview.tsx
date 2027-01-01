@@ -1,7 +1,7 @@
 ﻿import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import type { ColumnDef } from '@/lib/table'
-import { Boxes, Clock, Download, Gem, Lightbulb, Package, PackageX, Search, TrendingUp, Weight } from 'lucide-react'
+import { AlertCircle, Boxes, Clock, Download, Gem, Lightbulb, Package, PackageX, Search, TrendingUp, Weight } from 'lucide-react'
 import { PageHeader } from '@/components/ui/page-header'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -16,11 +16,9 @@ import { exportTable } from '@/lib/export'
 import type {
   Product,
   ReorderSuggestion,
-  SilverRate,
   StockAgingBucket,
   StockAgingBucketKey,
   StockAgingRow,
-  StockCategory,
 } from '@/types'
 import { formatCurrency, formatDate, formatNumber, formatWeight } from '@/lib/format'
 import { agingBadgeVariant, filterAgingRows, formatDaysInStock } from '@/lib/stockAging'
@@ -30,7 +28,9 @@ interface OverviewStats {
   totalProducts: number
   totalQuantity: number
   totalWeight: number
-  inventoryValue: number
+  /** Stock value at weighted-average cost. */
+  inventoryValueAtCost: number
+  /** In-stock products at or below reorder level (out-of-stock counted separately). */
   lowStock: number
   outOfStock: number
 }
@@ -44,24 +44,20 @@ const stockVariant: Record<string, { label: string; variant: 'success' | 'warnin
 export default function StockOverviewPage() {
   const navigate = useNavigate()
   const [products, setProducts] = useState<Product[]>([])
-  const [categories, setCategories] = useState<StockCategory[]>([])
-  const [overview, setOverview] = useState<OverviewStats | null>(null)
-  const [rate, setRate] = useState<SilverRate | null>(null)
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState('')
   const [stockStatus, setStockStatus] = useState('')
 
   useEffect(() => {
-    Promise.all([dbApi.getProducts(), dbApi.getStockCategories(), dbApi.getInventoryOverview(), dbApi.getSilverRate().catch(() => null)]).then(
-      ([p, c, o, r]) => {
+    dbApi.getProducts()
+      .then((p) => {
         setProducts(p)
-        setCategories(c)
-        setOverview(o)
-        setRate(r)
-        setLoading(false)
-      },
-    ).catch(() => setLoading(false))
+        setError('')
+      })
+      .catch(() => setError('Stock overview could not be loaded. Check the connection and try again.'))
+      .finally(() => setLoading(false))
   }, [])
 
   const filtered = useMemo(() => {
@@ -75,7 +71,34 @@ export default function StockOverviewPage() {
     })
   }, [products, query, category, stockStatus])
 
+  // Every card and the category list read the same product rows, so the
+  // numbers on this page agree with each other. Value is always at cost.
+  const stats = useMemo<OverviewStats>(() => {
+    const totalQuantity = products.reduce((a, p) => a + Number(p.stock ?? 0), 0)
+    return {
+      totalProducts: products.length,
+      totalQuantity,
+      totalWeight: products.reduce((a, p) => a + Number(p.stock ?? 0) * Number(p.netWeight ?? 0), 0),
+      inventoryValueAtCost: products.reduce((a, p) => a + Number(p.stock ?? 0) * Number(p.costPrice ?? 0), 0),
+      lowStock: products.filter((p) => p.stock > 0 && p.stock <= p.reorderLevel).length,
+      outOfStock: products.filter((p) => p.stock === 0).length,
+    }
+  }, [products])
+
+  const categories = useMemo(() => {
+    const byCategory = new Map<string, { category: string; qty: number; value: number }>()
+    for (const p of products) {
+      const name = String(p.category ?? '').trim() || 'Uncategorised'
+      const cur = byCategory.get(name) ?? { category: name, qty: 0, value: 0 }
+      cur.qty += Number(p.stock ?? 0)
+      cur.value += Number(p.stock ?? 0) * Number(p.costPrice ?? 0)
+      byCategory.set(name, cur)
+    }
+    return [...byCategory.values()].sort((a, b) => b.qty - a.qty)
+  }, [products])
+
   const maxCategoryQty = useMemo(() => Math.max(...categories.map((c) => c.qty), 1), [categories])
+  const ready = !loading && !error
 
   const columns = useMemo<ColumnDef<Product>[]>(
     () => [
@@ -110,9 +133,9 @@ export default function StockOverviewPage() {
         meta: { align: 'right' as const },
       },
       {
-        accessorKey: 'sellingPrice',
-        header: 'Stock Value',
-        cell: ({ row }) => <span className="font-semibold tabular-nums text-foreground">{formatCurrency(row.original.stock * row.original.sellingPrice)}</span>,
+        id: 'stockValueAtCost',
+        header: 'Stock Value (Cost)',
+        cell: ({ row }) => <span className="font-semibold tabular-nums text-foreground">{formatCurrency(row.original.stock * Number(row.original.costPrice ?? 0))}</span>,
         meta: { align: 'right' as const },
       },
       {
@@ -146,13 +169,19 @@ export default function StockOverviewPage() {
         }
       />
 
+      {error ? (
+        <p role="alert" className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50/60 px-4 py-3 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-950/30 dark:text-red-400">
+          <AlertCircle className="h-4 w-4 shrink-0" /> {error}
+        </p>
+      ) : null}
+
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-        <StatCard icon={Boxes} title="Total Products" value={overview ? formatNumber(overview.totalProducts) : '—'} accent="teal" support="SKUs in catalogue" />
-        <StatCard icon={Package} title="Total Quantity" value={overview ? `${formatNumber(overview.totalQuantity)} pcs` : '—'} accent="blue" support="All locations" />
-        <StatCard icon={Weight} title="Total Weight" value={overview ? formatWeight(overview.totalWeight) : '—'} accent="green" support="Net weight" />
-        <StatCard icon={TrendingUp} title="Inventory Value" value={overview ? formatCurrency(overview.inventoryValue) : '—'} accent="orange" support={rate ? `@ ₹${rate.rate.toFixed(2)}/g` : '@ current rate'} />
-        <StatCard icon={PackageX} title="Low Stock" value={overview ? String(overview.lowStock) : '—'} accent="red" support="Below reorder" />
-        <StatCard icon={PackageX} title="Out of Stock" value={overview ? String(overview.outOfStock) : '—'} accent="slate" support="Zero quantity" />
+        <StatCard icon={Boxes} title="Total Products" value={ready ? formatNumber(stats.totalProducts) : '—'} accent="teal" support="SKUs in catalogue" />
+        <StatCard icon={Package} title="Total Quantity" value={ready ? `${formatNumber(stats.totalQuantity)} pcs` : '—'} accent="blue" support="All locations" />
+        <StatCard icon={Weight} title="Total Weight" value={ready ? formatWeight(stats.totalWeight) : '—'} accent="green" support="Net weight" />
+        <StatCard icon={TrendingUp} title="Inventory Value" value={ready ? formatCurrency(stats.inventoryValueAtCost) : '—'} accent="orange" support="At cost" />
+        <StatCard icon={PackageX} title="Low Stock" value={ready ? String(stats.lowStock) : '—'} accent="red" support="In stock, at or below reorder" />
+        <StatCard icon={PackageX} title="Out of Stock" value={ready ? String(stats.outOfStock) : '—'} accent="slate" support="Zero quantity" />
       </div>
 
       <ReorderSuggestionsCard />
@@ -160,7 +189,7 @@ export default function StockOverviewPage() {
       <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
         <Card className="lg:col-span-1">
           <CardHeader>
-            <CardTitle className="text-sm">Category-wise Stock</CardTitle>
+            <CardTitle className="text-sm">Category-wise Stock (at cost)</CardTitle>
           </CardHeader>
           <CardContent className="space-y-4">
             {loading && categories.length === 0 ? (
@@ -171,7 +200,7 @@ export default function StockOverviewPage() {
                   <div className="flex items-baseline justify-between gap-2 text-[13px]">
                     <p className="font-medium text-foreground">{c.category}</p>
                     <p className="tabular-nums text-muted-foreground">
-                      {formatNumber(c.qty)} pcs · {formatCurrency(c.value, { compact: true })}
+                      {formatNumber(c.qty)} pcs · {formatCurrency(c.value, { compact: true })} at cost
                     </p>
                   </div>
                   <Progress value={(c.qty / maxCategoryQty) * 100} className="h-1.5" />
@@ -240,12 +269,16 @@ export default function StockOverviewPage() {
 function ReorderSuggestionsCard() {
   const [suggestions, setSuggestions] = useState<ReorderSuggestion[]>([])
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
   const [open, setOpen] = useState(false)
 
   useEffect(() => {
     dbApi.reorderSuggestions()
-      .then((r) => setSuggestions(r.data ?? []))
-      .catch(() => setSuggestions([]))
+      .then((r) => {
+        setSuggestions(r.data ?? [])
+        setError('')
+      })
+      .catch(() => setError('Reorder suggestions could not be loaded right now.'))
       .finally(() => setLoading(false))
   }, [])
 
@@ -268,6 +301,8 @@ function ReorderSuggestionsCard() {
         <CardContent>
           {loading ? (
             <p className="text-xs text-muted-foreground">Analysing 90-day sales velocity…</p>
+          ) : error ? (
+            <p role="alert" className="text-xs text-red-600 dark:text-red-400">{error}</p>
           ) : suggestions.length === 0 ? (
             <p className="text-xs text-muted-foreground">No reorder needed — stock levels look healthy across the catalogue.</p>
           ) : (

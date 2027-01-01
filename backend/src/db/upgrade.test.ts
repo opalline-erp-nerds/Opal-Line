@@ -212,6 +212,9 @@ test('upgrade restores the full purchase schema on a pre-purchase database', asy
       // IDs became the stored reference carry display names. One resolves to
       // the seeded default location; the other names a location that no longer
       // exists, which the upgrade must preserve exactly as it found it.
+      // Emulate an install that predates the default-store rename: legacy
+      // transfers store the old display name 'Main Store'.
+      await sql.unsafe(`update inventory_locations set name = 'Main Store' where id = 'LOC-DEFAULT'`)
       await sql.unsafe(
         `insert into stock_transfers (id, number, "from", "to", sku, qty, status, date)
          values ('upgrade-legacy-trf', 'ST-LEGACY-UPGRADE', 'Main Store', 'Vanished Warehouse', 'UPGRADE-SKU', 1, 'in-transit', now())`,

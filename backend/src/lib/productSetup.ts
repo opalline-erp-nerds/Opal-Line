@@ -63,6 +63,10 @@ export interface ProductSetup {
   purBaseCost: number | null
   /** Weighted-average purchase cost, updated when a purchase is saved. */
   avgPurCost: number | null
+  /** Add Product form: Adjustable Size product type (hides Options & variants). */
+  adjustableSize: boolean
+  /** Product size; automatically "Free Size" when Adjustable Size is selected. */
+  size: string
 }
 
 export const EMPTY_PRODUCT_SETUP: ProductSetup = {
@@ -111,6 +115,8 @@ export const EMPTY_PRODUCT_SETUP: ProductSetup = {
   pointsRequired: false,
   purBaseCost: null,
   avgPurCost: null,
+  adjustableSize: false,
+  size: '',
 }
 
 export type ProductSetupResult =
@@ -132,6 +138,7 @@ const TEXT_FIELDS: Array<[keyof ProductSetup, string, number]> = [
   ['storageSection', 'Section', 60],
   ['shelf', 'Shelf', 60],
   ['billType', 'Bill type', 20],
+  ['size', 'Size', 60],
 ]
 
 const NUMBER_FIELDS: Array<[keyof ProductSetup, string, number, number]> = [
@@ -167,6 +174,7 @@ const BOOLEAN_FIELDS: Array<[keyof ProductSetup, string]> = [
   ['outOfStock', 'Out of stock'],
   ['topDeals', 'Top deals'],
   ['pointsRequired', 'Pts req'],
+  ['adjustableSize', 'Adjustable size'],
 ]
 
 /** Validate and normalise a stored/submitted setup value. */
@@ -209,6 +217,9 @@ export function normalizeProductSetup(value: unknown): ProductSetupResult {
     if (typeof field !== 'boolean') return { ok: false, error: `${label} must be yes or no` }
     ;(setup as unknown as Record<string, unknown>)[key] = field
   }
+
+  // Adjustable Size always carries the Free Size product size.
+  if (setup.adjustableSize && !setup.size) setup.size = 'Free Size'
 
   const purchaseBy = raw.purchaseBy
   if (purchaseBy !== undefined && purchaseBy !== null) {

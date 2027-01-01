@@ -98,6 +98,8 @@ export function SupplierDialog({
       open={open}
       onOpenChange={onOpenChange}
       size="sm"
+      overlayClassName="z-[80]"
+      className="z-[80]"
       isDirty={open && JSON.stringify(form) !== baseline}
       title={title}
       description={description}
@@ -189,7 +191,7 @@ export function SupplierDialog({
             />
           </Field>
 
-          {error ? <p className="text-sm text-red-600 dark:text-red-400">{error}</p> : null}
+          {error ? <p role="alert" className="text-sm text-red-600 dark:text-red-400">{error}</p> : null}
         </div>
     </AppDialog>
   )

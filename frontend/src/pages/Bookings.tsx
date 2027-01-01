@@ -128,7 +128,7 @@ const DEFAULT_STORE_ID = 'LOC-DEFAULT'
 /** Fallback label when the locations list cannot be loaded (e.g. no inventory.view). */
 const DEFAULT_STORE_FALLBACK: InventoryLocation = {
   id: DEFAULT_STORE_ID,
-  name: 'Main Store',
+  name: 'Main Store - Colaba (Default)',
   type: 'store',
   city: '',
   manager: '',

@@ -55,6 +55,8 @@ export default function StockCountPage() {
   // A count is taken at ONE location. The backend adjusts that location's
   // balance, so the user has to say which shop they are standing in.
   const [locations, setLocations] = useState<InventoryLocation[]>([])
+  const [locationsError, setLocationsError] = useState('')
+  const [levelsError, setLevelsError] = useState('')
   const [locationId, setLocationId] = useState('')
   // Stock on hand AT the chosen location: keyed by product id for the
   // product-level total AND by `productId::variantId` for each variant's own
@@ -79,13 +81,20 @@ export default function StockCountPage() {
     queueMicrotask(() => {
       dbApi.getInventoryLocations()
         .then((locs) => {
-          if (cancelled || !locs.length) return
+          if (cancelled) return
           setLocations(locs)
+          if (!locs.length) {
+            setLocationsError('No locations are set up yet. Create a location before counting stock.')
+            return
+          }
+          setLocationsError('')
           // Default to the first location so the field is never blank and a
           // count can never be filed against the wrong shop by accident.
           setLocationId((prev) => prev || locs[0].id)
         })
-        .catch(() => undefined)
+        .catch(() => {
+          if (!cancelled) setLocationsError('Locations could not be loaded. Apply is disabled until a location is loaded.')
+        })
     })
     return () => { cancelled = true }
   }, [])
@@ -98,6 +107,7 @@ export default function StockCountPage() {
       if (!locationId) {
         setLevels({})
         levelsRef.current = {}
+        setLevelsError('')
         return
       }
       dbApi.getStockLevels()
@@ -116,11 +126,13 @@ export default function StockCountPage() {
           }
           levelsRef.current = next
           setLevels(next)
+          setLevelsError('')
         })
         .catch(() => {
           if (!cancelled) {
             setLevels({})
             levelsRef.current = {}
+            setLevelsError('Stock at the selected location could not be loaded. Apply is disabled so stock is not overwritten.')
           }
         })
     })
@@ -173,8 +185,10 @@ export default function StockCountPage() {
           counted: prefillCounted(modeRef.current, baselineOf(`${p.id}::${p.variantId}`)),
         })
       } else {
-        const variantSet = await dbApi.getProductVariants(p.id).catch(() => null)
-        const variants = variantSet?.variants ?? []
+        const variantSet = await dbApi.getProductVariants(p.id).catch(() => {
+          throw new Error('Variants could not be loaded for this product.')
+        })
+        const variants = variantSet.variants ?? []
         if (variants.length > 1) {
           // A multi-variant product is counted ONE ROW PER VARIANT: a single
           // product-level number could never say which variant was physically
@@ -216,8 +230,17 @@ export default function StockCountPage() {
 
   const submit = async () => {
     if (items.length === 0) return
+    if (!locationId) {
+      setError('Choose the location you are counting before applying.')
+      return
+    }
+    if (levelsError) {
+      setError(levelsError)
+      return
+    }
     setSaving(true)
     setSavedMsg('')
+    setError('')
     try {
       const res = await dbApi.applyStockCount(
         // Each row carries its own variant when it has one, so a multi-variant
@@ -228,14 +251,23 @@ export default function StockCountPage() {
         locationId,
       )
       const where = locations.find((l) => l.id === locationId)?.name ?? 'the selected location'
-      let msg = `Applied ${res.applied} item(s) (${mode === 'set' ? 'set stock' : 'adjust stock'}) at ${where}.`
-      if (res.shopifyPush) {
-        msg += res.shopifyPush.ok
-          ? ` Pushed ${res.shopifyPush.updated} stock level(s) to Shopify.`
-          : ` Shopify push failed: ${res.shopifyPush.errors?.[0] ?? 'unknown error'}`
+      // Backend error text starts with the row key (product id or
+      // product::variant). Keep failed rows on the sheet; clear applied rows.
+      const failedKeys = new Set(res.errors.map((e) => e.split(':')[0]?.trim()).filter(Boolean))
+      const failed = items.filter((x) => failedKeys.has(x.key))
+      if (res.errors.length > 0) {
+        setError(`${res.errors.length} item(s) could not be applied: ${res.errors.join('; ')}`)
       }
-      setSavedMsg(msg)
-      setItems([])
+      if (res.applied > 0) {
+        let msg = `Applied ${res.applied} item(s) (${mode === 'set' ? 'set stock' : 'adjust stock'}) at ${where}.`
+        if (res.shopifyPush) {
+          msg += res.shopifyPush.ok
+            ? ` Pushed ${res.shopifyPush.updated} stock level(s) to Shopify.`
+            : ` Shopify push failed: ${res.shopifyPush.errors?.[0] ?? 'unknown error'}`
+        }
+        setSavedMsg(msg)
+      }
+      setItems(failed)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Apply failed')
     } finally {
@@ -259,7 +291,7 @@ export default function StockCountPage() {
         title="Scan Stock Count"
         subtitle="Scan a product's QR label (or type its SKU) to count stock quickly, then apply."
         actions={
-          <Button onClick={() => void submit()} disabled={saving || items.length === 0}>
+          <Button onClick={() => void submit()} disabled={saving || items.length === 0 || !locationId || Boolean(levelsError)}>
             <Save className="h-4 w-4" />
             Apply Count ({items.length})
           </Button>
@@ -297,7 +329,7 @@ export default function StockCountPage() {
                 options={locations.map((l) => ({ value: l.id, label: formatLocationLabel(l) }))}
                 value={locationId}
                 onValueChange={setLocationId}
-                placeholder="Select location"
+                placeholder={locationsError ? 'Locations unavailable' : 'Select location'}
               />
             </div>
             <div>
@@ -321,6 +353,18 @@ export default function StockCountPage() {
             </div>
           </div>
 
+          {locationsError && (
+            <div role="alert" className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-500/40 dark:bg-red-950/30">
+              <AlertCircle className="h-4 w-4" />
+              {locationsError}
+            </div>
+          )}
+          {levelsError && (
+            <div role="alert" className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-500/40 dark:bg-red-950/30">
+              <AlertCircle className="h-4 w-4" />
+              {levelsError}
+            </div>
+          )}
           {error && (
             <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-500/40 dark:bg-red-950/30">
               <AlertCircle className="h-4 w-4" />
@@ -477,8 +521,13 @@ function StockReconciliation() {
   }
 
   const totals = data?.totals
+  // Product-level balances are unattributed stock on a product with no
+  // variants. They are shown inside "Unattributed" so the totals read:
+  // ledger total = attributed + unattributed + orphaned.
+  const unattributedTotal = (totals?.unattributedUnits ?? 0) + (totals?.productLevelUnits ?? 0)
   const hasFindings =
     (data?.unattributed.length ?? 0) > 0 ||
+    (data?.productLevel.length ?? 0) > 0 ||
     (data?.orphaned.length ?? 0) > 0 ||
     !(data?.consistency.ok ?? true)
 
@@ -490,7 +539,8 @@ function StockReconciliation() {
             <p className="text-sm font-semibold">Stock reconciliation</p>
             <p className="text-xs text-muted-foreground">
               Every balance must be either attributed to a variant or openly unattributed:{' '}
-              <span className="font-medium text-foreground">product stock = attributed + unattributed</span>. Nothing here
+              <span className="font-medium text-foreground">product stock = attributed + unattributed</span>, and{' '}
+              <span className="font-medium text-foreground">ledger total = attributed + unattributed + orphaned</span>. Nothing here
               changes stock on its own.
             </p>
           </div>
@@ -514,20 +564,17 @@ function StockReconciliation() {
           <p className="text-sm text-muted-foreground">Loading reconciliation…</p>
         ) : !data ? null : (
           <>
-            <div className="grid grid-cols-2 gap-2 text-sm sm:grid-cols-5">
+            <div className="grid grid-cols-2 gap-2 text-sm sm:grid-cols-4">
               <div className="rounded-md border bg-card p-2.5">
                 <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Attributed</p>
                 <p className="font-semibold tabular-nums text-foreground">{totals?.attributedUnits ?? 0}</p>
               </div>
               <div className="rounded-md border bg-card p-2.5">
                 <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Unattributed</p>
-                <p className={`font-semibold tabular-nums ${totals && totals.unattributedUnits > 0 ? 'text-warning-600 dark:text-warning-500' : 'text-foreground'}`}>
-                  {totals?.unattributedUnits ?? 0}
+                <p className={`font-semibold tabular-nums ${unattributedTotal > 0 ? 'text-warning-600 dark:text-warning-500' : 'text-foreground'}`}>
+                  {unattributedTotal}
                 </p>
-              </div>
-              <div className="rounded-md border bg-card p-2.5">
-                <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Product-level</p>
-                <p className="font-semibold tabular-nums text-foreground">{totals?.productLevelUnits ?? 0}</p>
+                <p className="text-[10px] text-muted-foreground">includes product-level: {totals?.productLevelUnits ?? 0}</p>
               </div>
               <div className="rounded-md border bg-card p-2.5">
                 <p className="text-[11px] uppercase tracking-wide text-muted-foreground">Orphaned</p>
@@ -638,6 +685,31 @@ function StockReconciliation() {
                     </div>
                   )
                 })}
+              </div>
+            ) : null}
+
+            {data.productLevel.length > 0 ? (
+              <div className="space-y-2">
+                <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                  Product-level balances — products with no variants (shown under Unattributed)
+                </p>
+                {data.productLevel.map((row) => (
+                  <div key={`${row.productId}::${row.locationId}`} className="rounded-lg border p-3 text-sm">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="font-medium text-foreground">
+                          {row.productName}{' '}
+                          <span className="font-mono text-xs text-muted-foreground">({row.productSku})</span>
+                        </p>
+                        <p className="text-xs text-muted-foreground">
+                          {row.locationName ?? row.locationId} ·{' '}
+                          <span className="font-semibold">{row.qty} pcs</span>
+                        </p>
+                      </div>
+                      <Badge variant="muted">No variants</Badge>
+                    </div>
+                  </div>
+                ))}
               </div>
             ) : null}
 

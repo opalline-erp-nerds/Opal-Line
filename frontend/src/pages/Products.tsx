@@ -45,7 +45,8 @@ import { dbApi, shopifyApi, backupApi } from '@/lib/api'
 import { exportTable } from '@/lib/export'
 import type { Product, ProductVariant } from '@/types'
 import { formatCurrency, formatWeight } from '@/lib/format'
-import { variantEffectivePrice, variantHasOwnPricing } from '@/lib/productVariants'
+import { variantEffectivePrice, variantHasOwnPricing, variantPriceExGst } from '@/lib/productVariants'
+import { priceRange } from '@/lib/productView'
 import { additiveVariantSalePrice } from '@/lib/variantSalePricing'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { cn } from '@/lib/utils'
@@ -356,7 +357,20 @@ export default function ProductsPage() {
       { accessorKey: 'makingCharge', header: 'Making', cell: ({ row }) => <span className="tabular-nums text-muted-foreground">{row.original.makingCharge != null ? `${row.original.makingCharge} ₹/g` : '—'}</span>, meta: { align: 'right' as const, headerClassName: 'w-[5%]' } },
       { accessorKey: 'silverRate', header: 'Silver Rate', cell: ({ row }) => <span className="tabular-nums text-muted-foreground">₹{row.original.silverRate?.toFixed(2) ?? '—'}/g</span>, meta: { align: 'right' as const, headerClassName: 'w-[6%]' } },
       { id: 'previousSilverRate', header: 'Previous Silver Rate', cell: () => <PreviousSilverRate previousRate={silverRate?.previousRate} />, meta: { align: 'right' as const, headerClassName: 'w-[7%]' } },
-      { accessorKey: 'sellingPrice', header: 'Selling Price', cell: ({ row }) => <span className="font-semibold tabular-nums text-foreground">{formatCurrency(row.original.sellingPrice)}</span>, meta: { align: 'right' as const, headerClassName: 'w-[6.5%]' } },
+      { accessorKey: 'sellingPrice', header: 'Selling Price', cell: ({ row }) => {
+          const product = row.original
+          const rate = silverRate?.rate ?? product.silverRate
+          const variantPrices = (product.variants ?? [])
+            .map((v: ProductVariant) => variantPriceExGst(v.grossWeight ?? product.netWeight, v.makingCharge ?? product.makingCharge, rate))
+            .filter((n): n is number => n != null)
+          const span = priceRange(variantPrices)
+          const label = span
+            ? span.min === span.max
+              ? formatCurrency(span.min, { decimals: true })
+              : `${formatCurrency(span.min, { decimals: true })} – ${formatCurrency(span.max, { decimals: true })}`
+            : formatCurrency(product.sellingPrice)
+          return <span className="font-semibold tabular-nums text-foreground">{label}</span>
+        }, meta: { align: 'right' as const, headerClassName: 'w-[6.5%]' } },
       {
         id: 'lastDayPrice',
         header: 'Last Day Price',
@@ -818,7 +832,7 @@ export default function ProductsPage() {
                             <TableCell className="font-mono text-xs">{v.sku}</TableCell>
                             <TableCell className="font-mono text-xs">{v.barcode ?? '—'}</TableCell>
                             <TableCell className="text-right tabular-nums">{Math.floor(Number(v.stock) || 0)} pcs</TableCell>
-                            <TableCell className="text-right font-semibold tabular-nums">{formatCurrency(price)}</TableCell>
+                            <TableCell className="text-right font-semibold tabular-nums">{formatCurrency(price, { decimals: true })}</TableCell>
                           </TableRow>
                         )
                       })}

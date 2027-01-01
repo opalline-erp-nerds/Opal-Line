@@ -741,7 +741,7 @@ export function ProductDialog({ open, onOpenChange, mode, product, onSaved, prod
                   locationId: 'LOC-DEFAULT',
                   name: locs.find((l) => l.id === 'LOC-DEFAULT')
                     ? formatLocationLabel(locs.find((l) => l.id === 'LOC-DEFAULT'))
-                    : 'Main Store',
+                    : 'Main Store - Colaba (Default)',
                   original: seed,
                   value: String(seed),
                 },

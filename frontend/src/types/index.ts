@@ -961,6 +961,10 @@ export interface ProductSetup {
   purBaseCost?: number | null
   /** Weighted-average purchase cost, updated when a purchase is saved. */
   avgPurCost?: number | null
+  /** Add Product form: Adjustable Size product type (hides Options & variants). */
+  adjustableSize: boolean
+  /** Product size; automatically "Free Size" when Adjustable Size is selected. */
+  size: string
 }
 
 export interface Product {
@@ -1079,6 +1083,8 @@ export interface ProductVariant {
   grossWeight?: number | null
   /** Per-variant making charge (₹/g) for independently priced rows. */
   makingCharge?: number | null
+  /** Per-variant GST % (defaults to the product's GST %). */
+  gst?: number | null
   stock?: number | null
   reorderLevel?: number | null
   status?: string | null
