@@ -2,6 +2,7 @@ import { toast } from '@/components/ui/confirm'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { ColumnDef } from '@/lib/table'
 import {
+  AlertCircle,
   ArrowDownToLine,
   ArrowLeftRight,
   ArrowUpFromLine,
@@ -42,6 +43,7 @@ export default function StockTransfersPage() {
   const [locations, setLocations] = useState<InventoryLocation[]>([])
   const [products, setProducts] = useState<Product[]>([])
   const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
 
@@ -60,13 +62,19 @@ export default function StockTransfersPage() {
         setTransfers(t)
         setLocations(l)
         setProducts(p)
-        setLoading(false)
+        setLoadError('')
       },
-    ).catch(() => setLoading(false))
+    ).catch(() => setLoadError('Transfers could not be loaded. Check the connection and try again.'))
+      .finally(() => setLoading(false))
   }, [])
 
   const load = useCallback(() => {
-    dbApi.getStockTransfers().then(setTransfers).catch(() => {})
+    dbApi.getStockTransfers()
+      .then((t) => {
+        setTransfers(t)
+        setLoadError('')
+      })
+      .catch(() => setLoadError('Transfers could not be refreshed. Check the connection and try again.'))
   }, [])
 
   const counts = useMemo(
@@ -101,9 +109,9 @@ export default function StockTransfersPage() {
     return transfers.filter((t) => {
       const matchQ =
         !q ||
-        t.number.toLowerCase().includes(q) ||
-        t.product.toLowerCase().includes(q) ||
-        t.sku.toLowerCase().includes(q) ||
+        String(t.number ?? '').toLowerCase().includes(q) ||
+        String(t.product ?? '').toLowerCase().includes(q) ||
+        String(t.sku ?? '').toLowerCase().includes(q) ||
         String(t.variantTitle ?? '').toLowerCase().includes(q) ||
         String(t.variantSku ?? '').toLowerCase().includes(q) ||
         locationLabel(t.from, t.fromLocation).toLowerCase().includes(q) ||
@@ -118,6 +126,7 @@ export default function StockTransfersPage() {
 
   const selectedProduct = products.find((p) => p.id === form.product)
   const selectedVariant = variants.find((v) => v.id === form.variant) ?? null
+  const [variantsError, setVariantsError] = useState('')
   // A product with more than one variant cannot be moved "as a whole": which
   // colour left the shelf would be a guess. Exactly one variant means the
   // choice is already made for the user.
@@ -138,11 +147,17 @@ export default function StockTransfersPage() {
           if (cancelled) return
           const list = r.variants ?? []
           setVariants(list)
+          setVariantsError('')
           if (list.length === 1) {
             setForm((f) => (f.product === productId ? { ...f, variant: list[0]!.id } : f))
           }
         })
-        .catch(() => { if (!cancelled) setVariants([]) })
+        .catch(() => {
+          if (!cancelled) {
+            setVariants([])
+            setVariantsError('Variants could not be loaded for this product.')
+          }
+        })
     })
     return () => { cancelled = true }
   }, [form.product])
@@ -152,6 +167,7 @@ export default function StockTransfersPage() {
   // total across variants (which is what made a Red transfer read White's
   // balance before).
   const [levels, setLevels] = useState<Array<{ locationId: string; qty: number }>>([])
+  const [levelsError, setLevelsError] = useState('')
   const selectedSku = selectedProduct?.sku
   const levelVariantId = form.variant
 
@@ -160,23 +176,32 @@ export default function StockTransfersPage() {
     queueMicrotask(() => {
       if (!selectedSku) {
         setLevels([])
+        setLevelsError('')
         return
       }
       dbApi.getStockLevels(selectedSku, levelVariantId || undefined).then((rows) => {
-        if (!cancelled) setLevels(rows.map((r) => ({ locationId: r.locationId, qty: r.qty })))
-      }).catch(() => { if (!cancelled) setLevels([]) })
+        if (!cancelled) {
+          setLevels(rows.map((r) => ({ locationId: r.locationId, qty: r.qty })))
+          setLevelsError('')
+        }
+      }).catch(() => {
+        if (!cancelled) {
+          setLevels([])
+          setLevelsError('Source stock could not be loaded. Availability is unknown.')
+        }
+      })
     })
     return () => { cancelled = true }
   }, [selectedSku, levelVariantId])
 
   const availableAtSource = useMemo(() => {
-    if (!selectedProduct || !form.from) return null
+    if (!selectedProduct || !form.from || levelsError) return null
     // Nothing can be said about availability until the variant is chosen:
     // showing the product total there would invite an over-transfer.
     if (needsVariant && !form.variant) return null
     // form.from is the location's ID, the same key the stock-levels API uses.
     return levels.find((x) => x.locationId === form.from)?.qty ?? 0
-  }, [selectedProduct, form.from, form.variant, needsVariant, levels])
+  }, [selectedProduct, form.from, form.variant, needsVariant, levels, levelsError])
 
   const handleCreate = async () => {
     const product = products.find((p) => p.id === form.product)
@@ -227,7 +252,6 @@ export default function StockTransfersPage() {
       load()
     } catch (e) {
       toast.error(e instanceof Error ? e.message : 'Failed to update transfer')
-      throw e
     }
   }, [load])
 
@@ -374,7 +398,7 @@ export default function StockTransfersPage() {
         header: 'Status',
         meta: { align: 'center' as const },
         cell: ({ row }) => {
-          const s = statusVariant[row.original.status]
+          const s = statusVariant[row.original.status] ?? { label: row.original.status ?? 'Unknown', variant: 'muted' as const }
           return <Badge variant={s.variant} dot>{s.label}</Badge>
         },
       },
@@ -532,6 +556,7 @@ export default function StockTransfersPage() {
                       value={form.product}
                       onValueChange={(v) => {
                         setVariants([])
+                        setVariantsError('')
                         setForm((f) => ({ ...f, product: v, variant: '' }))
                       }}
                       placeholder="Select product"
@@ -556,7 +581,9 @@ export default function StockTransfersPage() {
                       }
                       disabled={!form.product || variants.length <= 1}
                     />
-                    {needsVariant && !form.variant ? (
+                    {variantsError ? (
+                      <p role="alert" className="text-xs text-destructive">{variantsError}</p>
+                    ) : needsVariant && !form.variant ? (
                       <p className="text-xs text-destructive">This product has {variants.length} variants — choose the one to move.</p>
                     ) : selectedVariant ? (
                       <p className="text-xs text-muted-foreground">
@@ -572,7 +599,7 @@ export default function StockTransfersPage() {
                         options={locations.map((l) => {
                           // Per-VARIANT balance at each location; unknown until
                           // the variant is chosen (never the product total).
-                          const held = needsVariant && !form.variant
+                          const held = levelsError || (needsVariant && !form.variant)
                             ? null
                             : levels.find((x) => x.locationId === l.id)?.qty ?? 0
                           return {
@@ -625,7 +652,9 @@ export default function StockTransfersPage() {
                       value={form.qty}
                       onChange={(e) => setForm((f) => ({ ...f, qty: e.target.value }))}
                     />
-                    {availableAtSource != null ? (
+                    {levelsError ? (
+                      <p role="alert" className="text-xs text-destructive">{levelsError}</p>
+                    ) : availableAtSource != null ? (
                       form.qty && Number(form.qty) > availableAtSource ? (
                         <p className="text-xs text-destructive">
                           Only {availableAtSource} pcs{selectedVariant ? ` of ${selectedVariant.sku}` : ''} at the source — this transfer would take {form.qty}.
@@ -710,7 +739,7 @@ export default function StockTransfersPage() {
                   <div className="grid grid-cols-1 gap-x-4 gap-y-2.5 text-sm sm:grid-cols-3">
                     <DetailField label="Weight" value={formatWeight(detail.weight)} />
                     <DetailField label="Transfer" value={`${detail.number}`} mono />
-                    <DetailField label="Status" value={statusVariant[detail.status].label} />
+                    <DetailField label="Status" value={statusVariant[detail.status]?.label ?? detail.status ?? '—'} />
                   </div>
 
                   <div className="grid grid-cols-1 gap-x-4 gap-y-2.5 text-sm sm:grid-cols-3">
@@ -806,6 +835,12 @@ export default function StockTransfersPage() {
         }
       />
 
+      {loadError ? (
+        <p role="alert" className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50/60 px-4 py-3 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-950/30 dark:text-red-400">
+          <AlertCircle className="h-4 w-4 shrink-0" /> {loadError}
+        </p>
+      ) : null}
+
       <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <StatCard icon={ArrowUpFromLine} title="Pending" value={String(counts.pending)} accent="orange" support="Awaiting dispatch" />
         <StatCard icon={Truck} title="In Transit" value={String(counts.transit)} accent="blue" support="On the move" />
@@ -846,7 +881,7 @@ export default function StockTransfersPage() {
             columns={columns}
             data={filtered}
             loading={loading}
-            emptyMessage="No transfers match your filters"
+            emptyMessage={loadError ? 'Transfers could not be loaded' : 'No transfers match your filters'}
           />
         </CardContent>
       </Card>

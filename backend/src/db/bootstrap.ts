@@ -1868,7 +1868,11 @@ async function applyUpgrades(sql: postgres.Sql): Promise<void> {
          ALTER TABLE products ALTER COLUMN created_at TYPE timestamp USING created_at::timestamp;
        END IF;
      END $$`,
-    `INSERT INTO inventory_locations (id, name, type) VALUES ('LOC-DEFAULT', 'Main Store', 'store') ON CONFLICT DO NOTHING`,
+    `INSERT INTO inventory_locations (id, name, type) VALUES ('LOC-DEFAULT', 'Main Store - Colaba (Default)', 'store') ON CONFLICT DO NOTHING`,
+    // Existing installs keep the old default display name. Rename the row only:
+    // the id, stock balances, ledger rows and Shopify mapping are untouched.
+    // Guarded by the old name so a later rename done in the UI is not undone.
+    `UPDATE inventory_locations SET name = 'Main Store - Colaba (Default)' WHERE id = 'LOC-DEFAULT' AND name = 'Main Store'`,
       `CREATE TABLE IF NOT EXISTS loyalty_transactions (
         id text PRIMARY KEY,
         customer_id text NOT NULL,

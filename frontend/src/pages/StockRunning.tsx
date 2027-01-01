@@ -189,7 +189,7 @@ export default function StockRunningPage() {
         header: 'Demand',
         meta: { align: 'center' as const },
         cell: ({ row }) => {
-          const b = demandBadge[row.original.demandLevel]
+          const b = demandBadge[row.original.demandLevel] ?? { label: row.original.demandLevel ?? '—', variant: 'muted' as const }
           return <Badge variant={b.variant} dot>{b.label}</Badge>
         },
       },

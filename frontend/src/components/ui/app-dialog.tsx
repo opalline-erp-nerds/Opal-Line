@@ -75,6 +75,7 @@ export interface AppDialogProps {
    */
   isDirty?: boolean
   className?: string
+  overlayClassName?: string
   bodyClassName?: string
   /** Extra classes for the fixed footer bar (e.g. `no-print` in print dialogs). */
   footerClassName?: string
@@ -93,6 +94,7 @@ export function AppDialog({
   hideClose,
   isDirty,
   className,
+  overlayClassName,
   bodyClassName,
   footerClassName,
 }: AppDialogProps) {
@@ -116,6 +118,7 @@ export function AppDialog({
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
         hideClose={hideClose}
+        overlayClassName={overlayClassName}
         className={cn(
           // flex column with a scrollable middle: header/footer never scroll
           // away, and the p-0/gap-0 overrides neutralise the primitive's

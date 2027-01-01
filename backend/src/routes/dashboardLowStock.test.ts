@@ -23,6 +23,56 @@ import type { Server } from 'node:http'
 const testUrl = process.env.DASHBOARD_TEST_DATABASE_URL?.trim()
 
 test(
+  'low stock and stock categories deny a user without the inventory view permission',
+  { skip: testUrl ? false : 'DASHBOARD_TEST_DATABASE_URL is not set' },
+  async () => {
+    process.env.DATABASE_URL = testUrl as string
+
+    const express = (await import('express')).default
+    const { db, schema } = await import('../db/client')
+    const { dashboardRouter } = await import('./dashboard')
+    assert.ok(db, 'test database client did not initialize')
+
+    const marker = `low-denied-${Date.now()}`
+    const userId = `${marker}-user`
+
+    let server: Server | null = null
+    try {
+      await db!.insert(schema.users).values({
+        id: userId,
+        name: 'Low Stock Denied Tester',
+        email: `${marker}@test.local`,
+        role: `${marker}-no-access`,
+        status: 'active',
+      })
+
+      const app = express()
+      app.use((req, _res, next) => {
+        ;(req as { userId?: string }).userId = req.header('x-test-user') ?? undefined
+        next()
+      })
+      app.use(dashboardRouter)
+      server = app.listen(0)
+      const port = Number((server.address() as { port: number }).port)
+      const get = async (path: string, headers: Record<string, string> = {}) => {
+        const res = await fetch(`http://127.0.0.1:${port}${path}`, { headers })
+        return { status: res.status, body: (await res.json()) as any }
+      }
+
+      for (const path of ['/dashboard/low-stock', '/dashboard/stock-categories']) {
+        const res = await get(path, { 'x-test-user': userId })
+        assert.equal(res.status, 403, `${path} denies a user without inventory view`)
+        assert.equal(res.body.error, 'Access denied')
+      }
+    } finally {
+      const { inArray } = await import('drizzle-orm')
+      await db!.delete(schema.users).where(inArray(schema.users.id, [userId]))
+      server?.close()
+    }
+  },
+)
+
+test(
   'low stock uses the shared default reorder level across every dashboard surface',
   { skip: testUrl ? false : 'DASHBOARD_TEST_DATABASE_URL is not set' },
   async () => {
@@ -76,7 +126,7 @@ test(
         return { status: res.status, body: (await res.json()) as any }
       }
 
-      const baseLow = await get('/dashboard/low-stock')
+      const baseLow = await get('/dashboard/low-stock', { 'x-test-user': userId })
       assert.equal(baseLow.status, 200)
       const baseKpis = await get('/dashboard/kpis?period=last30')
       assert.equal(baseKpis.status, 200)
@@ -98,7 +148,7 @@ test(
       ])
 
       // ── Dashboard table: default level, out-of-stock first ───────────────
-      const rows = (await get('/dashboard/low-stock')).body as Array<{
+      const rows = (await get('/dashboard/low-stock', { 'x-test-user': userId })).body as Array<{
         id: string
         stock: number
         reorderLevel: number

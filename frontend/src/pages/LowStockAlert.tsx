@@ -2,7 +2,7 @@ import { confirmDialog } from '@/components/ui/confirm'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import type { ColumnDef } from '@/lib/table'
-import { AlertTriangle, CheckCircle2, FilePlus2, Gem, Loader2, PackageX, Plus, Search, ShoppingBag } from 'lucide-react'
+import { AlertCircle, AlertTriangle, CheckCircle2, FilePlus2, Gem, Loader2, PackageX, Plus, Search, ShoppingBag } from 'lucide-react'
 import { PageHeader } from '@/components/ui/page-header'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
@@ -40,17 +40,19 @@ export default function LowStockAlertPage() {
   const navigate = useNavigate()
   const [rows, setRows] = useState<Row[]>([])
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
   const [query, setQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
   const [orderQty, setOrderQty] = useState('')
   const [orderTarget, setOrderTarget] = useState<Row | null>(null)
-  const [allNotified, setAllNotified] = useState(false)
   const [autoPoBusy, setAutoPoBusy] = useState(false)
-  const [autoPoMsg, setAutoPoMsg] = useState<string | null>(null)
+  const [autoPoNote, setAutoPoNote] = useState<{ tone: 'success' | 'error'; text: string } | null>(null)
 
   useEffect(() => {
     Promise.all([dbApi.getLowStock(), dbApi.getProducts()]).then(([low, products]) => {
-      const priceMap = new Map(products.map((p: Product) => [p.id, p.sellingPrice]))
+      // Reorder cost is valued at weighted-average cost, the same basis as
+      // Stock Overview, Stock Locations and Stock Running.
+      const costMap = new Map(products.map((p: Product) => [p.id, Number(p.costPrice ?? 0)]))
       const combined = low.map<Row>((item: LowStockItem) => ({
         id: item.id,
         product: item.product,
@@ -58,11 +60,15 @@ export default function LowStockAlertPage() {
         stock: item.stock,
         reorderLevel: item.reorderLevel,
         status: item.stock === 0 ? 'out' : item.status,
-        price: priceMap.get(item.id) ?? 0,
+        price: costMap.get(item.id) ?? 0,
       }))
       setRows(combined)
+      setError('')
       setLoading(false)
-    }).catch(() => setLoading(false))
+    }).catch(() => {
+      setError('Low stock list could not be loaded. Check the connection and try again.')
+      setLoading(false)
+    })
   }, [])
 
   const filtered = useMemo(() => {
@@ -152,7 +158,7 @@ export default function LowStockAlertPage() {
       },
       {
         id: 'cost',
-        header: 'Reorder Cost',
+        header: 'Reorder Cost (at cost)',
         meta: { align: 'right' as const },
         cell: ({ row }) => {
           const needed = Math.max(0, row.original.reorderLevel * 2 - row.original.stock)
@@ -201,9 +207,9 @@ export default function LowStockAlertPage() {
               setAutoPoBusy(true)
               try {
                 const r = await dbApi.createPOsFromReorder()
-                setAutoPoMsg(`Created ${r.created.length} draft PO(s) covering ${r.products} product(s) — review them in Purchase Orders.`)
+                setAutoPoNote({ tone: 'success', text: `Created ${r.created.length} draft PO(s) covering ${r.products} product(s) — review them in Purchase Orders.` })
               } catch (err) {
-                setAutoPoMsg(err instanceof Error ? err.message : 'Auto-PO failed')
+                setAutoPoNote({ tone: 'error', text: err instanceof Error ? err.message : 'Auto-PO failed' })
               } finally {
                 setAutoPoBusy(false)
               }
@@ -214,18 +220,23 @@ export default function LowStockAlertPage() {
             <Button variant="outline" size="sm" onClick={() => navigate('/purchase/orders')}>
               <ShoppingBag className="h-3.5 w-3.5" /> Create Bulk PO
             </Button>
-            <Button size="sm" onClick={() => setAllNotified(true)} disabled={allNotified}>
-              <CheckCircle2 className="h-4 w-4" /> {allNotified ? 'All Notified' : 'Mark All Notified'}
-            </Button>
           </>
         }
       />
 
-      {autoPoMsg && (
+      {error ? (
+        <p role="alert" className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50/60 px-4 py-3 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-950/30 dark:text-red-400">
+          <AlertCircle className="h-4 w-4 shrink-0" /> {error}
+        </p>
+      ) : null}
+
+      {autoPoNote && (
         <Card>
-          <CardContent className="flex items-center gap-2 p-3 text-sm">
-            <CheckCircle2 className="h-4 w-4 text-success-600" />
-            <span className="text-success-800">{autoPoMsg}</span>
+          <CardContent className={`flex items-center gap-2 p-3 text-sm ${autoPoNote.tone === 'error' ? 'text-red-700 dark:text-red-400' : 'text-success-800 dark:text-success-400'}`}>
+            {autoPoNote.tone === 'error'
+              ? <AlertCircle className="h-4 w-4 text-red-600 dark:text-red-400" />
+              : <CheckCircle2 className="h-4 w-4 text-success-600" />}
+            <span role={autoPoNote.tone === 'error' ? 'alert' : undefined}>{autoPoNote.text}</span>
           </CardContent>
         </Card>
       )}
@@ -234,7 +245,7 @@ export default function LowStockAlertPage() {
         <StatCard icon={AlertTriangle} title="Critical" value={String(counts.critical)} accent="red" support="Below reorder level" />
         <StatCard icon={PackageX} title="Low" value={String(counts.low)} accent="orange" support="Approaching reorder" />
         <StatCard icon={PackageX} title="Out of Stock" value={String(counts.out)} accent="slate" support="Zero quantity" />
-        <StatCard icon={ShoppingBag} title="Reorder Cost" value={formatCurrency(reorderCost)} accent="blue" support="To 2× reorder level" />
+        <StatCard icon={ShoppingBag} title="Reorder Cost (at cost)" value={formatCurrency(reorderCost)} accent="blue" support="At cost, to 2× reorder level" />
       </div>
 
       <Card>
@@ -269,7 +280,7 @@ export default function LowStockAlertPage() {
             columns={columns}
             data={filtered}
             loading={loading}
-            emptyMessage="No products need reordering right now"
+            emptyMessage={error ? 'Low stock list could not be loaded' : 'No products need reordering right now'}
           />
         </CardContent>
       </Card>
