@@ -59,6 +59,8 @@ interface StatCardProps {
   /** Retained for call-site compatibility; the cards are always light. */
   variant?: 'default' | 'gradient'
   className?: string
+  /** Tighter card for one-screen layouts: less padding, smaller number and icon box. */
+  compact?: boolean
 }
 
 export function StatCard({
@@ -74,6 +76,7 @@ export function StatCard({
   sparklineColor = '#008F78',
   snapshot = false,
   className,
+  compact = false,
 }: StatCardProps) {
   const styles = accentStyles[accent]
   const showSparkline = snapshot || (sparkline != null && sparkline.length > 0)
@@ -81,20 +84,28 @@ export function StatCard({
   return (
     <div
       className={cn(
-        'group flex min-h-[124px] flex-col rounded-2xl border border-border/70 bg-card p-5 shadow-kpi transition-all hover:-translate-y-px hover:shadow-card-hover',
+        'group flex flex-col rounded-2xl border border-border/70 bg-card shadow-kpi transition-all hover:-translate-y-px hover:shadow-card-hover',
+        compact ? 'min-h-0 gap-1 p-1.5' : 'min-h-[124px] p-5',
         className,
       )}
     >
       <div className="flex items-start justify-between gap-2">
-        <p className="truncate pr-2 text-[13.5px] font-semibold text-foreground/80">{title}</p>
-        <div className={cn('flex h-9 w-9 shrink-0 items-center justify-center rounded-[11px]', styles.icon)}>
-          <Icon className="h-[17px] w-[17px]" />
+        <p className={cn('truncate pr-2 font-semibold text-foreground/80', compact ? 'text-xs' : 'text-[13.5px]')}>{title}</p>
+        <div className={cn(
+          'flex shrink-0 items-center justify-center',
+          compact ? 'h-6 w-6 rounded-lg' : 'h-9 w-9 rounded-[11px]',
+          styles.icon,
+        )}>
+          <Icon className={compact ? 'h-3 w-3' : 'h-[17px] w-[17px]'} />
         </div>
       </div>
-      <p className="mt-2.5 truncate text-[29px] font-bold leading-tight tracking-tight text-foreground">
+      <p className={cn(
+        'truncate font-bold leading-tight tracking-tight text-foreground',
+        compact ? 'mt-1 text-xl' : 'mt-2.5 text-[29px]',
+      )}>
         {value}
       </p>
-      <div className="mt-auto flex items-end justify-between gap-3 pt-3">
+      <div className={cn('mt-auto flex items-end justify-between', compact ? 'gap-1.5 pt-1.5' : 'gap-3 pt-3')}>
         <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           {trend && trend !== 'flat' ? (
             <span

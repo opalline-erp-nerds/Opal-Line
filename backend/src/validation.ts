@@ -237,6 +237,8 @@ export const productVariantSchema = z.object({
   title: z.string().min(1, 'Variant title is required').max(255),
   optionValues: z.array(z.string().min(1).max(100)).min(1),
   sku: z.string().min(1, 'Variant SKU is required').max(100),
+  /** Optional client-supplied barcode; must equal the variant SKU from the product form. */
+  barcode: z.string().max(64).optional(),
   /** Effective price (base + add-on). Recomputed server-side on save. */
   sellingPrice: z.number().min(0).optional(),
   /** Shopify-style "Add to price (₹)" — the durable delta. */

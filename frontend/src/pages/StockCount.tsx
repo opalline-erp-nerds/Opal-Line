@@ -286,8 +286,9 @@ export default function StockCountPage() {
   }, 0)
 
   return (
-    <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
+    <div className="mx-auto flex h-full min-h-0 w-full max-w-[1600px] flex-col gap-2.5 overflow-hidden px-5 py-3 sm:py-4 lg:px-7">
       <PageHeader
+        className="shrink-0 space-y-1.5 [&_nav]:pb-0"
         title="Scan Stock Count"
         subtitle="Scan a product's QR label (or type its SKU) to count stock quickly, then apply."
         actions={
@@ -298,9 +299,10 @@ export default function StockCountPage() {
         }
       />
 
-      <Card>
-        <CardContent className="space-y-4 p-5">
-          <div className="grid gap-3 sm:grid-cols-[1fr_auto]">
+      <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-2 gap-3 lg:grid-cols-3 lg:grid-rows-1">
+      <Card className="flex min-h-0 flex-col lg:col-span-2">
+        <CardContent className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-4">
+          <div className="grid shrink-0 gap-3 sm:grid-cols-[1fr_auto]">
             <div>
               <Label htmlFor="scan-input">QR / SKU</Label>
               <div className="relative mt-1">
@@ -354,33 +356,33 @@ export default function StockCountPage() {
           </div>
 
           {locationsError && (
-            <div role="alert" className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-500/40 dark:bg-red-950/30">
+            <div role="alert" className="flex shrink-0 items-center gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-500/40 dark:bg-red-950/30">
               <AlertCircle className="h-4 w-4" />
               {locationsError}
             </div>
           )}
           {levelsError && (
-            <div role="alert" className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-500/40 dark:bg-red-950/30">
+            <div role="alert" className="flex shrink-0 items-center gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-500/40 dark:bg-red-950/30">
               <AlertCircle className="h-4 w-4" />
               {levelsError}
             </div>
           )}
           {error && (
-            <div className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-500/40 dark:bg-red-950/30">
+            <div className="flex shrink-0 items-center gap-2 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-500/40 dark:bg-red-950/30">
               <AlertCircle className="h-4 w-4" />
               {error}
             </div>
           )}
           {savedMsg && (
-            <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 dark:bg-emerald-950/40 p-3 text-sm text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-950/30">
+            <div className="flex shrink-0 items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 dark:bg-emerald-950/40 p-3 text-sm text-emerald-700 dark:border-emerald-500/40 dark:bg-emerald-950/30">
               <CheckCircle2 className="h-4 w-4" />
               {savedMsg}
             </div>
           )}
 
-          <div className="overflow-x-auto rounded-lg border">
-            <Table>
-              <TableHeader>
+          <div className="min-h-0 flex-1 overflow-auto rounded-lg border">
+            <Table className={items.length === 0 ? 'h-full' : undefined}>
+              <TableHeader className="sticky top-0 z-10 bg-card">
                 <TableRow>
                   <TableHead>Product</TableHead>
                   <TableHead>Variant</TableHead>
@@ -394,7 +396,7 @@ export default function StockCountPage() {
               <TableBody>
                 {items.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={7} className="py-10 text-center text-sm text-muted-foreground">
+                    <TableCell colSpan={7} className="h-full py-10 text-center align-middle text-sm text-muted-foreground">
                       Nothing scanned yet — scan an item to begin.
                     </TableCell>
                   </TableRow>
@@ -445,7 +447,7 @@ export default function StockCountPage() {
           </div>
 
           {items.length > 0 && (
-            <p className="text-xs text-muted-foreground">
+            <p className="shrink-0 text-xs text-muted-foreground">
               {items.length} item(s) · total variance{' '}
               <span className={totalVariance < 0 ? 'font-semibold text-red-600 dark:text-red-400' : totalVariance > 0 ? 'font-semibold text-emerald-600' : ''}>
                 {totalVariance > 0 ? '+' : ''}
@@ -458,6 +460,7 @@ export default function StockCountPage() {
       </Card>
 
       <StockReconciliation />
+      </div>
     </div>
   )
 }
@@ -532,8 +535,8 @@ function StockReconciliation() {
     !(data?.consistency.ok ?? true)
 
   return (
-    <Card>
-      <CardContent className="space-y-4 p-5">
+    <Card className="flex min-h-0 flex-col overflow-hidden">
+      <CardContent className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <p className="text-sm font-semibold">Stock reconciliation</p>

@@ -28,6 +28,8 @@ interface DataTableProps<TData extends RowData> {
   data: TData[]
   loading?: boolean
   emptyMessage?: string
+  /** Extra classes for the empty-state cell. */
+  emptyClassName?: string
   className?: string
   /** Extra classes for the table's scroll container (used when the table fills its parent). */
   tableContainerClassName?: string
@@ -66,6 +68,7 @@ function DataTableInner<TData extends RowData>({
   data,
   loading,
   emptyMessage = 'No records found',
+  emptyClassName,
   className,
   tableContainerClassName,
   tableClassName,
@@ -262,7 +265,7 @@ function DataTableInner<TData extends RowData>({
             ))
           ) : (
             <TableRow>
-              <TableCell colSpan={columns.length} className="h-24 text-center text-sm text-muted-foreground">
+              <TableCell colSpan={columns.length} className={cn('h-24 text-center text-sm text-muted-foreground', emptyClassName)}>
                 {emptyMessage}
               </TableCell>
             </TableRow>

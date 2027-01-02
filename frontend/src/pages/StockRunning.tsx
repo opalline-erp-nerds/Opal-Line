@@ -234,8 +234,9 @@ export default function StockRunningPage() {
   const atRiskCount = data?.products.filter(p => p.daysOfStock > 0 && p.daysOfStock <= 7).length || 0
 
   return (
-    <div className="mx-auto w-full max-w-[1800px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
+    <div className="mx-auto flex h-full min-h-0 w-full max-w-[1800px] flex-col gap-2.5 overflow-hidden px-5 py-3 sm:py-4 lg:px-7">
       <PageHeader
+        className="shrink-0 space-y-1.5 [&_nav]:pb-0"
         title="Stock Running / Demand Analytics"
         subtitle="Track which products sell fastest, forecast stockouts, and prioritize reorders."
         actions={
@@ -251,41 +252,41 @@ export default function StockRunningPage() {
       />
 
       {error ? (
-        <p role="alert" className="rounded-lg border border-red-200 bg-red-50/60 px-4 py-3 text-sm text-red-700 dark:border-red-500/30">
+        <p role="alert" className="shrink-0 rounded-lg border border-red-200 bg-red-50/60 px-4 py-3 text-sm text-red-700 dark:border-red-500/30">
           {error}
         </p>
       ) : null}
 
-      <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-3 lg:grid-cols-5">
+      <div className="grid shrink-0 grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-5">
         <Card>
-          <CardContent className="p-5">
-            <p className="text-sm text-muted-foreground">Products Analyzed</p>
-            <p className="mt-1 text-2xl font-bold tabular-nums text-foreground flex items-center gap-1"><Boxes className="h-5 w-5" /> {data?.summary.totalProducts || 0}</p>
+          <CardContent className="p-2">
+            <p className="text-xs text-muted-foreground">Products Analyzed</p>
+            <p className="mt-0.5 text-xl font-bold tabular-nums text-foreground flex items-center gap-1"><Boxes className="h-5 w-5" /> {data?.summary.totalProducts || 0}</p>
           </CardContent>
         </Card>
         <Card>
-          <CardContent className="p-5">
-            <p className="text-sm text-muted-foreground">High Demand</p>
-            <p className="mt-1 text-2xl font-bold tabular-nums text-success-600 flex items-center gap-1"><TrendingUp className="h-5 w-5" /> {highDemandCount}</p>
+          <CardContent className="p-2">
+            <p className="text-xs text-muted-foreground">High Demand</p>
+            <p className="mt-0.5 text-xl font-bold tabular-nums text-success-600 flex items-center gap-1"><TrendingUp className="h-5 w-5" /> {highDemandCount}</p>
           </CardContent>
         </Card>
         <Card>
-          <CardContent className="p-5">
-            <p className="text-sm text-muted-foreground">Medium Demand</p>
-            <p className="mt-1 text-2xl font-bold tabular-nums text-warning-600 flex items-center gap-1"><ArrowUpRight className="h-5 w-5" /> {mediumDemandCount}</p>
+          <CardContent className="p-2">
+            <p className="text-xs text-muted-foreground">Medium Demand</p>
+            <p className="mt-0.5 text-xl font-bold tabular-nums text-warning-600 flex items-center gap-1"><ArrowUpRight className="h-5 w-5" /> {mediumDemandCount}</p>
           </CardContent>
         </Card>
         <Card>
-          <CardContent className="p-5">
-            <p className="text-sm text-muted-foreground">At Risk (≤7 days)</p>
-            <p className="mt-1 text-2xl font-bold tabular-nums text-destructive flex items-center gap-1"><AlertTriangle className="h-5 w-5" /> {atRiskCount}</p>
+          <CardContent className="p-2">
+            <p className="text-xs text-muted-foreground">At Risk (≤7 days)</p>
+            <p className="mt-0.5 text-xl font-bold tabular-nums text-destructive flex items-center gap-1"><AlertTriangle className="h-5 w-5" /> {atRiskCount}</p>
           </CardContent>
         </Card>
         <Card>
-          <CardContent className="p-5">
-            <p className="text-sm text-muted-foreground">Inventory Value at Cost</p>
-            <p className="mt-1 text-2xl font-bold tabular-nums text-foreground">{formatCurrency(data?.summary.totalStockValueAtCost || 0)}</p>
-            <p className="mt-1 text-[11px] text-muted-foreground">
+          <CardContent className="p-2">
+            <p className="text-xs text-muted-foreground">Inventory Value at Cost</p>
+            <p className="mt-0.5 text-xl font-bold tabular-nums text-foreground">{formatCurrency(data?.summary.totalStockValueAtCost || 0)}</p>
+            <p className="mt-0.5 text-[11px] text-muted-foreground">
               Retail {formatCurrency(data?.summary.totalStockValue || 0)} · margin {formatCurrency(data?.summary.totalPotentialMargin || 0)}
             </p>
           </CardContent>
@@ -293,8 +294,8 @@ export default function StockRunningPage() {
       </div>
 
       {groupByLocation ? (
-        <Card>
-          <CardHeader>
+        <Card className="flex max-h-[220px] min-h-0 shrink-0 flex-col">
+          <CardHeader className="shrink-0 py-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <CardTitle className="text-sm">Stock by location</CardTitle>
@@ -305,8 +306,11 @@ export default function StockRunningPage() {
               </Button>
             </div>
           </CardHeader>
-          <CardContent>
+          <CardContent className="flex min-h-0 flex-1 flex-col p-4 pt-0">
             <DataTable
+              className="flex min-h-0 min-w-0 flex-1 flex-col"
+              tableContainerClassName="min-h-0 flex-1 overflow-auto"
+              stickyHeader
               columns={locationColumns}
               data={(data?.byLocation ?? []).filter((l) => {
                 const q = query.trim().toLowerCase()
@@ -319,47 +323,47 @@ export default function StockRunningPage() {
         </Card>
       ) : null}
 
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-        <Card>
-          <CardHeader className="flex-row items-center justify-between space-y-0">
+      <div className="grid h-[320px] shrink-0 grid-cols-2 gap-4">
+        <Card className="flex min-h-0 flex-col overflow-hidden">
+          <CardHeader className="flex shrink-0 flex-row items-center justify-between space-y-0 px-4 py-3">
             <div>
               <CardTitle className="text-sm">Top Products by Demand</CardTitle>
               <p className="mt-0.5 text-[11px] text-muted-foreground">Average units sold per day (top 10)</p>
             </div>
           </CardHeader>
-          <CardContent>
+          <CardContent className="flex min-h-0 flex-1 items-center justify-center px-4 pb-3 pt-0">
             {loading ? (
-              <div className="flex h-[260px] items-center justify-center text-muted-foreground">Loading chart...</div>
+              <div className="flex h-full items-center justify-center text-muted-foreground">Loading chart...</div>
             ) : data && data.products.length > 0 ? (
               <StockDemandBarChart products={data.products} />
             ) : (
-              <div className="flex h-[260px] items-center justify-center text-muted-foreground">No data to display</div>
+              <div className="flex h-full items-center justify-center text-muted-foreground">No data to display</div>
             )}
           </CardContent>
         </Card>
 
-        <Card>
-          <CardHeader className="flex-row items-center justify-between space-y-0">
+        <Card className="flex min-h-0 flex-col overflow-hidden">
+          <CardHeader className="flex shrink-0 flex-row items-center justify-between space-y-0 px-4 py-3">
             <div>
               <CardTitle className="text-sm">Demand Distribution</CardTitle>
               <p className="mt-0.5 text-[11px] text-muted-foreground">Products grouped by sales velocity</p>
             </div>
           </CardHeader>
-          <CardContent>
+          <CardContent className="flex min-h-0 flex-1 items-center justify-center px-4 pb-3 pt-0">
             {loading ? (
-              <div className="flex h-[200px] items-center justify-center text-muted-foreground">Loading chart...</div>
+              <div className="flex h-full items-center justify-center text-muted-foreground">Loading chart...</div>
             ) : data && data.products.length > 0 ? (
               <StockDemandDonut products={data.products} />
             ) : (
-              <div className="flex h-[200px] items-center justify-center text-muted-foreground">No data to display</div>
+              <div className="flex h-full items-center justify-center text-muted-foreground">No data to display</div>
             )}
           </CardContent>
         </Card>
       </div>
 
-      <Card>
-        <CardContent className="p-3 sm:p-4">
-          <div className="flex flex-col sm:flex-row gap-3 mb-4">
+      <Card className="flex min-h-0 flex-1 flex-col">
+        <CardContent className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-3 sm:p-4">
+          <div className="flex shrink-0 flex-col gap-2 sm:flex-row sm:gap-3">
             <div className="relative flex-1">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
               <Input placeholder="Search product name or SKU..." value={query} onChange={(e) => setQuery(e.target.value)} className="pl-9" />
@@ -368,15 +372,21 @@ export default function StockRunningPage() {
           </div>
 
           {loading ? (
-            <div className="flex h-80 items-center justify-center text-muted-foreground">Loading demand analytics...</div>
+            <div className="flex min-h-0 flex-1 items-center justify-center text-muted-foreground">Loading demand analytics...</div>
           ) : filteredProducts.length === 0 ? (
-            <div className="text-center py-12 text-muted-foreground">No products match the current filters</div>
+            <div className="flex min-h-0 flex-1 items-center justify-center text-center text-muted-foreground">No products match the current filters</div>
           ) : (
-            <DataTable columns={columns} data={filteredProducts} />
+            <DataTable
+              className="flex min-h-0 min-w-0 flex-1 flex-col"
+              tableContainerClassName="min-h-0 flex-1 overflow-auto"
+              stickyHeader
+              columns={columns}
+              data={filteredProducts}
+            />
           )}
 
           {filteredProducts.length > 0 && (
-            <div className="mt-6 pt-4 border-t">
+            <div className="shrink-0 border-t pt-3">
               <h4 className="font-semibold mb-3">Quick Actions</h4>
               <div className="flex flex-wrap gap-3">
                 {atRiskCount > 0 && (

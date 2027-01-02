@@ -63,7 +63,7 @@ function SectionPillsRow({ className }: SectionPillsProps) {
             to={item.path}
             aria-current={active ? 'page' : undefined}
             className={cn(
-              'flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 text-[12px] font-medium shadow-sm transition-colors',
+              'flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-[12px] font-medium shadow-sm transition-colors',
               active
                 ? 'border-primary bg-primary text-primary-foreground'
                 : 'border-border/70 bg-card text-muted-foreground hover:border-primary-200 hover:bg-primary-50 hover:text-primary-700',

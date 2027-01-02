@@ -253,8 +253,9 @@ export default function StockLocationsPage() {
   )
 
   return (
-    <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
+    <div className="mx-auto flex h-full min-h-0 w-full max-w-[1600px] flex-col gap-2.5 overflow-hidden px-5 py-3 sm:py-4 lg:px-7">
       <PageHeader
+        className="shrink-0 space-y-1.5 [&_nav]:pb-0"
         title="Stock Locations"
         subtitle="Every store, warehouse and workshop, and how much stock each one holds."
         actions={
@@ -286,9 +287,9 @@ export default function StockLocationsPage() {
         }
       />
 
-      <Card>
-        <CardContent className="space-y-4 p-4">
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-2.5">
+      <Card className="flex min-h-0 flex-1 flex-col">
+        <CardContent className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-4">
+          <div className="flex shrink-0 flex-col gap-2 sm:flex-row sm:items-center sm:gap-2.5">
             <div className="relative min-w-[240px] flex-1">
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input placeholder="Search location, city, manager..." value={query} onChange={(e) => setQuery(e.target.value)} className="pl-9" />
@@ -305,19 +306,29 @@ export default function StockLocationsPage() {
           </div>
 
           {error ? (
-            <p role="alert" className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50/60 px-3 py-2 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-950/30 dark:text-red-400">
+            <p role="alert" className="flex shrink-0 items-center gap-2 rounded-lg border border-red-200 bg-red-50/60 px-3 py-2 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-950/30 dark:text-red-400">
               <AlertCircle className="h-4 w-4 shrink-0" /> {error}
             </p>
           ) : null}
 
           {unlisted.quantity !== 0 || unlisted.valueAtCost !== 0 ? (
-            <p className="rounded-lg border border-amber-200 bg-amber-50/60 px-3 py-2 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-950/20 dark:text-amber-300">
+            <p className="shrink-0 rounded-lg border border-amber-200 bg-amber-50/60 px-3 py-2 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-950/20 dark:text-amber-300">
               {formatNumber(unlisted.quantity)} units ({formatCurrency(unlisted.valueAtCost)} at cost) sit on a location
               that no longer has a location record, so they are not listed below. Ask an admin to check these balances.
             </p>
           ) : null}
 
-          <DataTable columns={columns} data={filtered} loading={loading} emptyMessage={error ? 'Locations could not be loaded' : 'No locations match your search'} />
+          <DataTable
+            className="flex min-h-0 min-w-0 flex-1 flex-col"
+            tableContainerClassName="min-h-0 flex-1 overflow-auto"
+            tableClassName={!loading && filtered.length === 0 ? 'h-full' : undefined}
+            emptyClassName="h-full text-center align-middle"
+            stickyHeader
+            columns={columns}
+            data={filtered}
+            loading={loading}
+            emptyMessage={error ? 'Locations could not be loaded' : 'No locations match your search'}
+          />
         </CardContent>
       </Card>
 

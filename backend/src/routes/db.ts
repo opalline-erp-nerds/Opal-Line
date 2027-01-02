@@ -7780,6 +7780,24 @@ dbRouter.put('/products/:id/variants', requireAnyPermission(['products', 'invent
       if (seenSku.has(sku)) return res.status(400).json({ error: `Duplicate variant SKU: ${v.sku}`, field: 'sku' })
       seenSku.add(sku)
     }
+    // Client-supplied variant barcodes (the product form sends SKU = barcode):
+    // validate the format, uniqueness within the set, and against every
+    // product and other variant before the transaction starts.
+    const seenBarcode = new Set<string>()
+    for (const v of variants) {
+      const code = normalizeBarcode(v.barcode)
+      if (!code) continue
+      const formatError = barcodeFormatError(code)
+      if (formatError) return res.status(400).json({ error: formatError, field: 'barcode' })
+      const key = code.toUpperCase()
+      if (seenBarcode.has(key)) {
+        return res.status(400).json({ error: `Duplicate variant barcode: ${code}`, field: 'barcode' })
+      }
+      seenBarcode.add(key)
+      if (await barcodeInUse(db!, code, { variantId: v.id?.trim() })) {
+        return res.status(400).json({ error: duplicateBarcodeMessage(code), field: 'barcode' })
+      }
+    }
     const skuList = variants.map((v) => v.sku.trim())
     const [skuClash] = await db!
       .select({ sku: s.products.sku })
@@ -7869,7 +7887,9 @@ dbRouter.put('/products/:id/variants', requireAnyPermission(['products', 'invent
           silverRate > 0
             ? variantAddOnSellingPrice(silverRate, weight, making, gstRate || 3)
             : null
-        effectivePrice = roundMoney(Number(computed ?? v.sellingPrice ?? previousPrice ?? 0) || 0)
+        // A sent sellingPrice is the form's editable Final price and wins.
+        // Callers that send none keep the calculated price.
+        effectivePrice = roundMoney(Number(v.sellingPrice ?? computed ?? previousPrice ?? 0) || 0)
         addOn = 0
       } else {
         // The dialog now sends BOTH fields. The explicit delta always wins;
@@ -7891,7 +7911,7 @@ dbRouter.put('/products/:id/variants', requireAnyPermission(['products', 'invent
         title: v.title.trim(),
         optionValues: v.optionValues,
         sku: v.sku.trim(),
-        barcode: (v.id?.trim() && prevBarcodeById.get(v.id.trim())) || prevBarcodeBySku.get(skuKey) || null,
+        barcode: normalizeBarcode(v.barcode) || (v.id?.trim() && prevBarcodeById.get(v.id.trim())) || prevBarcodeBySku.get(skuKey) || null,
         sellingPrice: effectivePrice,
         priceAdjustment: addOn,
         compareAtPrice: v.compareAtPrice ?? null,
