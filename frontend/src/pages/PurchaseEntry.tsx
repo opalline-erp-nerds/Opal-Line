@@ -50,7 +50,7 @@ import { flattenPurchasableItems, purchasableItemOptions, resolveSellableByCode,
 import { cn } from '@/lib/utils'
 import type { Product, PurchaseInvoice, PurchaseReturn, Supplier } from '@/types'
 
-type PaymentMode = 'cash' | 'card' | 'upi' | 'bank' | 'credit'
+type PaymentMode = 'cash' | 'bank' | 'credit'
 
 interface EntryHeader {
   supplier: string
@@ -65,8 +65,6 @@ interface EntryHeader {
   payment: PaymentMode
   status: PurchaseBillStatus | ''
   paidAmount: string
-  cardNumber: string
-  upiTxnId: string
   bankAccount: string
   bankIfsc: string
 }
@@ -90,8 +88,6 @@ interface DraftLine extends PurchaseEntryLine {
 
 const PAYMENTS: Array<{ value: PaymentMode; label: string }> = [
   { value: 'cash', label: 'Cash' },
-  { value: 'card', label: 'Card' },
-  { value: 'upi', label: 'UPI' },
   { value: 'bank', label: 'Bank' },
   { value: 'credit', label: 'Credit' },
 ]
@@ -195,8 +191,6 @@ function blankEntry(number: string): EntryHeader {
     payment: 'cash',
     status: '',
     paidAmount: '',
-    cardNumber: '',
-    upiTxnId: '',
     bankAccount: '',
     bankIfsc: '',
   }
@@ -209,16 +203,6 @@ function nextPurchaseBill(numbers: string[], date: string): string {
 function paymentCapture(entry: EntryHeader): { ok: true; paymentMethod: string; paymentDetail: string | null; paymentIfsc: string | null } | { ok: false; error: string } {
   if (entry.payment === 'cash') return { ok: true, paymentMethod: 'Cash', paymentDetail: null, paymentIfsc: null }
   if (entry.payment === 'credit') return { ok: true, paymentMethod: 'Credit', paymentDetail: null, paymentIfsc: null }
-  if (entry.payment === 'card') {
-    const card = entry.cardNumber.replace(/\s/g, '')
-    if (!/^\d{12,19}$/.test(card)) return { ok: false, error: 'Enter the card number' }
-    return { ok: true, paymentMethod: 'Card', paymentDetail: card, paymentIfsc: null }
-  }
-  if (entry.payment === 'upi') {
-    const txn = entry.upiTxnId.trim()
-    if (!txn) return { ok: false, error: 'Enter the UPI transaction ID' }
-    return { ok: true, paymentMethod: 'UPI', paymentDetail: txn.slice(0, 64), paymentIfsc: null }
-  }
   const account = entry.bankAccount.replace(/\s/g, '')
   const ifsc = entry.bankIfsc.trim().toUpperCase()
   if (!/^\d{6,18}$/.test(account)) return { ok: false, error: 'Enter the bank account number' }
@@ -464,8 +448,6 @@ export default function PurchaseEntryPage() {
         { label: 'Bill type', value: entry.billType },
         { label: 'Payment status', value: BILL_STATUSES.find((row) => row.value === entry.status)?.label ?? '' },
         { label: 'Payment', value: PAYMENTS.find((row) => row.value === entry.payment)?.label ?? entry.payment },
-        ...(entry.payment === 'card' ? [{ label: 'Card no', value: entry.cardNumber }] : []),
-        ...(entry.payment === 'upi' ? [{ label: 'UPI transaction ID', value: entry.upiTxnId }] : []),
         ...(entry.payment === 'bank' ? [{ label: 'Bank account', value: entry.bankAccount }, { label: 'IFSC', value: entry.bankIfsc }] : []),
         { label: 'Notes', value: entry.notes },
         { label: 'On file', value: 'Bill number, supplier, GSTIN, date, payment status, and lines. Stock is updated on save.' },
@@ -815,29 +797,6 @@ export default function PurchaseEntryPage() {
                     ))}
                   </div>
                 </div>
-                {entry.payment === 'card' ? (
-                  <Field label="Card number">
-                    <Input
-                      value={entry.cardNumber}
-                      inputMode="numeric"
-                      autoComplete="off"
-                      placeholder="Enter card number"
-                      aria-label="Card number"
-                      onChange={(event) => setEntry((header) => ({ ...header, cardNumber: event.target.value }))}
-                    />
-                  </Field>
-                ) : null}
-                {entry.payment === 'upi' ? (
-                  <Field label="UPI transaction ID">
-                    <Input
-                      value={entry.upiTxnId}
-                      autoComplete="off"
-                      placeholder="Enter UPI transaction ID"
-                      aria-label="UPI transaction ID"
-                      onChange={(event) => setEntry((header) => ({ ...header, upiTxnId: event.target.value }))}
-                    />
-                  </Field>
-                ) : null}
                 {entry.payment === 'bank' ? (
                   <>
                     <Field label="Bank account number">

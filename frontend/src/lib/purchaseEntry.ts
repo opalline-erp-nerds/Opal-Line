@@ -10,8 +10,8 @@ import { escapeHtml } from '@/lib/utils'
  * Money matches the server: a line is qty × Cost, and the invoice tax is a
  * rupee amount the server splits into CGST+SGST or IGST. Cost opens from the
  * product's Pur base cost and can be edited on this bill only. Bill type,
- * notes, and return reason are print-only. Payment method, card / UPI / bank
- * detail, Credit, and payment status are saved.
+ * notes, and return reason are print-only. Payment method, bank detail,
+ * Credit, and payment status are saved.
  */
 
 /** Same rounding the purchase routes use (`Math.round(n * 100) / 100`). */
