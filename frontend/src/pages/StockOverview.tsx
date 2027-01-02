@@ -153,8 +153,9 @@ export default function StockOverviewPage() {
   )
 
   return (
-    <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
+    <div className="mx-auto flex h-full min-h-0 w-full max-w-[1600px] flex-col gap-3 overflow-hidden px-5 py-3 sm:py-4 lg:px-7">
       <PageHeader
+        className="shrink-0"
         title="Stock Overview"
         subtitle="Live view of product stock levels, weights and valuation across all locations."
         actions={
@@ -170,28 +171,29 @@ export default function StockOverviewPage() {
       />
 
       {error ? (
-        <p role="alert" className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50/60 px-4 py-3 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-950/30 dark:text-red-400">
+        <p role="alert" className="flex shrink-0 items-center gap-2 rounded-lg border border-red-200 bg-red-50/60 px-4 py-3 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-950/30 dark:text-red-400">
           <AlertCircle className="h-4 w-4 shrink-0" /> {error}
         </p>
       ) : null}
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-        <StatCard icon={Boxes} title="Total Products" value={ready ? formatNumber(stats.totalProducts) : '—'} accent="teal" support="SKUs in catalogue" />
-        <StatCard icon={Package} title="Total Quantity" value={ready ? `${formatNumber(stats.totalQuantity)} pcs` : '—'} accent="blue" support="All locations" />
-        <StatCard icon={Weight} title="Total Weight" value={ready ? formatWeight(stats.totalWeight) : '—'} accent="green" support="Net weight" />
-        <StatCard icon={TrendingUp} title="Inventory Value" value={ready ? formatCurrency(stats.inventoryValueAtCost) : '—'} accent="orange" support="At cost" />
-        <StatCard icon={PackageX} title="Low Stock" value={ready ? String(stats.lowStock) : '—'} accent="red" support="In stock, at or below reorder" />
-        <StatCard icon={PackageX} title="Out of Stock" value={ready ? String(stats.outOfStock) : '—'} accent="slate" support="Zero quantity" />
+      <div className="grid shrink-0 grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-6">
+        <StatCard compact icon={Boxes} title="Total Products" value={ready ? formatNumber(stats.totalProducts) : '—'} accent="teal" support="SKUs in catalogue" />
+        <StatCard compact icon={Package} title="Total Quantity" value={ready ? `${formatNumber(stats.totalQuantity)} pcs` : '—'} accent="blue" support="All locations" />
+        <StatCard compact icon={Weight} title="Total Weight" value={ready ? formatWeight(stats.totalWeight) : '—'} accent="green" support="Net weight" />
+        <StatCard compact icon={TrendingUp} title="Inventory Value" value={ready ? formatCurrency(stats.inventoryValueAtCost) : '—'} accent="orange" support="At cost" />
+        <StatCard compact icon={PackageX} title="Low Stock" value={ready ? String(stats.lowStock) : '—'} accent="red" support="In stock, at or below reorder" />
+        <StatCard compact icon={PackageX} title="Out of Stock" value={ready ? String(stats.outOfStock) : '—'} accent="slate" support="Zero quantity" />
       </div>
 
       <ReorderSuggestionsCard />
 
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-        <Card className="lg:col-span-1">
-          <CardHeader>
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-3">
+        <div className="flex min-h-0 flex-col gap-4 md:col-span-1">
+        <Card className="flex min-h-0 flex-1 flex-col">
+          <CardHeader className="shrink-0 px-4 py-3">
             <CardTitle className="text-sm">Category-wise Stock (at cost)</CardTitle>
           </CardHeader>
-          <CardContent className="space-y-4">
+          <CardContent className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pb-4">
             {loading && categories.length === 0 ? (
               <div className="h-5 w-full animate-pulse rounded bg-muted" />
             ) : (
@@ -209,16 +211,18 @@ export default function StockOverviewPage() {
             )}
           </CardContent>
         </Card>
+        <AgingUnsoldStockCard />
+        </div>
 
-        <Card className="lg:col-span-2">
-          <CardHeader className="flex-row items-center justify-between space-y-0">
+        <Card className="flex min-h-0 flex-1 flex-col md:col-span-2">
+          <CardHeader className="shrink-0 flex-row items-center justify-between space-y-0 px-4 py-3">
             <CardTitle className="text-sm">Products Stock Levels</CardTitle>
             <span className="text-xs text-muted-foreground">
               <span className="font-semibold text-foreground">{filtered.length}</span> of {products.length} products
             </span>
           </CardHeader>
-          <CardContent className="space-y-4 p-4 pt-0">
-            <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
+          <CardContent className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-4 pt-0">
+            <div className="flex shrink-0 flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
               <div className="relative min-w-[220px] flex-1">
                 <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
                 <Input
@@ -251,6 +255,9 @@ export default function StockOverviewPage() {
             </div>
 
             <DataTable
+              className="flex min-h-0 flex-1 flex-col"
+              tableContainerClassName="min-h-0 flex-1 overflow-auto"
+              stickyHeader
               columns={columns}
               data={filtered}
               loading={loading}
@@ -259,8 +266,6 @@ export default function StockOverviewPage() {
           </CardContent>
         </Card>
       </div>
-
-      <AgingUnsoldStockCard />
     </div>
   )
 }
@@ -290,15 +295,15 @@ function ReorderSuggestionsCard() {
         : <Badge variant="muted">Monitor</Badge>
 
   return (
-    <Card>
-      <CardHeader className="flex-row items-center justify-between space-y-0">
+    <Card className="shrink-0">
+      <CardHeader className="flex-row items-center justify-between space-y-0 px-4 py-2.5">
         <CardTitle className="flex items-center gap-2 text-sm"><Lightbulb className="h-4 w-4 text-amber-500 dark:text-amber-400" /> Smart Reorder Suggestions</CardTitle>
         <button type="button" className="text-xs text-muted-foreground hover:text-foreground" onClick={() => setOpen((o) => !o)}>
           {open ? 'Hide' : `Show (${suggestions.length})`}
         </button>
       </CardHeader>
       {open && (
-        <CardContent>
+        <CardContent className="px-4 pb-3 pt-0">
           {loading ? (
             <p className="text-xs text-muted-foreground">Analysing 90-day sales velocity…</p>
           ) : error ? (
@@ -306,7 +311,7 @@ function ReorderSuggestionsCard() {
           ) : suggestions.length === 0 ? (
             <p className="text-xs text-muted-foreground">No reorder needed — stock levels look healthy across the catalogue.</p>
           ) : (
-            <div className="overflow-x-auto">
+            <div className="max-h-40 overflow-auto">
               <table className="w-full text-xs">
                 <thead>
                   <tr className="border-b text-left text-muted-foreground">
@@ -438,8 +443,8 @@ function AgingUnsoldStockCard() {
   )
 
   return (
-    <Card>
-      <CardHeader className="flex-row items-center justify-between space-y-0">
+    <Card className="flex min-h-0 flex-1 flex-col">
+      <CardHeader className="shrink-0 flex-row items-center justify-between space-y-0 px-4 py-3">
         <CardTitle className="flex items-center gap-2 text-sm">
           <Clock className="h-4 w-4 text-warning-600 dark:text-warning-400" /> Aging Unsold Stock
         </CardTitle>
@@ -458,7 +463,7 @@ function AgingUnsoldStockCard() {
         </div>
       </CardHeader>
       {open && (
-        <CardContent className="space-y-4">
+        <CardContent className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4 pt-0">
           <p className="text-xs text-muted-foreground">
             
             {totals ? ` ${formatNumber(totals.products)} in-stock products · ${formatNumber(totals.neverSold)} never sold.` : ''}

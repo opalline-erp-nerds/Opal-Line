@@ -196,8 +196,9 @@ export default function LowStockAlertPage() {
   )
 
   return (
-    <div className="mx-auto w-full max-w-[1600px] space-y-5 px-5 py-5 sm:py-6 lg:px-7">
+    <div className="mx-auto flex h-full min-h-0 w-full max-w-[1600px] flex-col gap-2.5 overflow-hidden px-5 py-3 sm:py-4 lg:px-7">
       <PageHeader
+        className="shrink-0 space-y-1.5 [&_nav]:pb-0"
         title="Low Stock Alert"
         subtitle="Products running below their reorder level that need restocking."
         actions={
@@ -225,13 +226,13 @@ export default function LowStockAlertPage() {
       />
 
       {error ? (
-        <p role="alert" className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50/60 px-4 py-3 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-950/30 dark:text-red-400">
+        <p role="alert" className="flex shrink-0 items-center gap-2 rounded-lg border border-red-200 bg-red-50/60 px-4 py-3 text-sm text-red-700 dark:border-red-500/30 dark:bg-red-950/30 dark:text-red-400">
           <AlertCircle className="h-4 w-4 shrink-0" /> {error}
         </p>
       ) : null}
 
       {autoPoNote && (
-        <Card>
+        <Card className="shrink-0">
           <CardContent className={`flex items-center gap-2 p-3 text-sm ${autoPoNote.tone === 'error' ? 'text-red-700 dark:text-red-400' : 'text-success-800 dark:text-success-400'}`}>
             {autoPoNote.tone === 'error'
               ? <AlertCircle className="h-4 w-4 text-red-600 dark:text-red-400" />
@@ -241,16 +242,16 @@ export default function LowStockAlertPage() {
         </Card>
       )}
 
-      <div className="grid grid-cols-2 gap-3 sm:gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <StatCard icon={AlertTriangle} title="Critical" value={String(counts.critical)} accent="red" support="Below reorder level" />
-        <StatCard icon={PackageX} title="Low" value={String(counts.low)} accent="orange" support="Approaching reorder" />
-        <StatCard icon={PackageX} title="Out of Stock" value={String(counts.out)} accent="slate" support="Zero quantity" />
-        <StatCard icon={ShoppingBag} title="Reorder Cost (at cost)" value={formatCurrency(reorderCost)} accent="blue" support="At cost, to 2× reorder level" />
+      <div className="grid shrink-0 grid-cols-2 gap-1.5 sm:grid-cols-4">
+        <StatCard compact icon={AlertTriangle} title="Critical" value={String(counts.critical)} accent="red" support="Below reorder level" />
+        <StatCard compact icon={PackageX} title="Low" value={String(counts.low)} accent="orange" support="Approaching reorder" />
+        <StatCard compact icon={PackageX} title="Out of Stock" value={String(counts.out)} accent="slate" support="Zero quantity" />
+        <StatCard compact icon={ShoppingBag} title="Reorder Cost (at cost)" value={formatCurrency(reorderCost)} accent="blue" support="At cost, to 2× reorder level" />
       </div>
 
-      <Card>
-        <CardContent className="space-y-4 p-4">
-          <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
+      <Card className="flex min-h-0 flex-1 flex-col">
+        <CardContent className="flex min-h-0 flex-1 flex-col gap-3 overflow-hidden p-4">
+          <div className="flex shrink-0 flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5">
             <div className="relative min-w-[240px] flex-1">
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
               <Input
@@ -277,6 +278,11 @@ export default function LowStockAlertPage() {
           </div>
 
           <DataTable
+            className="flex min-h-0 min-w-0 flex-1 flex-col"
+            tableContainerClassName="min-h-0 flex-1 overflow-auto"
+            tableClassName={!loading && filtered.length === 0 ? 'h-full' : undefined}
+            emptyClassName="h-full text-center align-middle"
+            stickyHeader
             columns={columns}
             data={filtered}
             loading={loading}
@@ -285,7 +291,7 @@ export default function LowStockAlertPage() {
         </CardContent>
       </Card>
 
-      <div className="rounded-lg border bg-card px-4 py-3 text-xs text-muted-foreground">
+      <div className="shrink-0 rounded-lg border bg-card px-4 py-2 text-xs text-muted-foreground">
         <p className="flex items-center gap-1.5">
           <Link to="/products" className="font-medium text-primary hover:underline">
             <span className="inline-flex items-center gap-1">View all products <span aria-hidden>→</span></span>
